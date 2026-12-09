@@ -11,8 +11,6 @@
 #define APOGEE_MIN_TIME_AFTER_LAUNCH 10200 //minimum time after launch to check for apogee in ms, safety feature
 #define APOGEE_HEIGHT_COUNT          10 //number of times height must be below threshold to deploy drogue
 
-#define PYRO_ACTIVE_TIME 1000 //time to keep pyro channel active in ms
-
 #define MAIN_HEIGHT_DEPLOY     500 //distance above ground to deploy main
 #define MAIN_TIME_AFTER_DROGUE 2000 //minimum time after drogue deployment before the altimeter failsafe may deploy main
 
@@ -20,9 +18,6 @@
 #define LANDED_TIME_AFTER_MAIN  60000 //minimum time after main deployment to consider landed in ms
 
 #define BARO_FAILSAFE_TIMEOUT 2000 //time without a successful altimeter read before deployment falls back to timers
-
-#define DROGUE_CHUTE PIN_PYRO_0
-#define MAIN_CHUTE   PIN_PYRO_1
 
 typedef enum
 {

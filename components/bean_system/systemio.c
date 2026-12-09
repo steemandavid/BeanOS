@@ -1,8 +1,39 @@
 #include "systemio.h"
 #include "bean_context.h"
 #include "esp_check.h"
+#include "driver/gpio.h"
 static char tag[] = "systemio";
 static i2c_master_bus_handle_t s_i2c_bus;
+
+esp_err_t io_lock_pyros(void)
+{
+    const gpio_num_t pins[] = { PIN_PYRO_0, PIN_PYRO_1, PIN_PYRO_2, PIN_PYRO_3 };
+    esp_err_t result        = ESP_OK;
+
+    // Keep going after an error: one bad pin must not leave the others floating
+    for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); i++)
+    {
+        gpio_config_t config = {
+            .pin_bit_mask = 1ULL << pins[i],
+            .mode         = GPIO_MODE_OUTPUT,
+            .pull_up_en   = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_ENABLE,
+            .intr_type    = GPIO_INTR_DISABLE,
+        };
+        // The output register is written before the pin becomes an output, so it never drives high.
+        // The latch survives a software reset; release it only after the register is low.
+        esp_err_t err = gpio_set_level(pins[i], 0);
+        err           = (err != ESP_OK) ? err : gpio_config(&config);
+        err           = (err != ESP_OK) ? err : gpio_hold_dis(pins[i]);
+        err           = (err != ESP_OK) ? err : gpio_hold_en(pins[i]);
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(tag, "Pyro pin %d could not be locked: %s", (int)pins[i], esp_err_to_name(err));
+            result = err;
+        }
+    }
+    return result;
+}
 
 esp_err_t io_init()
 {

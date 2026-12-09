@@ -6,5 +6,9 @@
 #include "hal/gpio_types.h"
 #include "driver/i2c_master.h"
 
+// Drives all four pyro outputs low and latches the pads (SAF-01, SAF-02). Must be the first call in app_main.
+// While latched, a later gpio_set_level() on a pyro pin has no effect. V1 and V2 never release the latch.
+esp_err_t io_lock_pyros(void);
+
 esp_err_t io_init();
 esp_err_t io_get_i2c_bus(i2c_master_bus_handle_t *out_bus);

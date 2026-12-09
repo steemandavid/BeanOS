@@ -12,7 +12,6 @@
 #include "bean_bits.h"
 #include "esp_timer.h"
 #include "esp_check.h"
-#include "driver/gpio.h"
 
 #define DUAL_DEPLOYMENT 0 // set to 1 to enable dual deployment, 0 for single deployment
 
@@ -25,10 +24,6 @@ const static char TAG[] = "BEAN_FLIGHT";
 
 static bean_context_t *flight_ctx = NULL;
 static TaskHandle_t flight_task_handle;
-// One-shot timers end the pyro pulses so the state machine never blocks while a channel is firing
-static esp_timer_handle_t drogue_off_timer;
-static esp_timer_handle_t main_off_timer;
-
 static uint8_t launch_counter            = 0; //counter for launch detection
 static uint8_t apogee_counter            = 0; //counter for apogee detection
 static int64_t takeoff_timestamp_ms      = 0; //timestamp of takeoff in ms
@@ -75,17 +70,6 @@ static float calculate_acceleration_vector_magnitude(float x, float y, float z)
 static double calculate_height(double pressure, double ref_temperature, double ref_pressure)
 { // calculate height from pressure, reference temperature and reference pressure at ground level
     return (ref_temperature / -0.0065) * (pow((pressure / ref_pressure), 0.190263) - 1.0);
-}
-
-static void pyro_off(void *arg)
-{
-    gpio_set_level((gpio_num_t)(intptr_t)arg, 0);
-}
-
-static void fire_pyro(gpio_num_t pin, esp_timer_handle_t off_timer)
-{
-    gpio_set_level(pin, 1);
-    esp_timer_start_once(off_timer, (uint64_t)PYRO_ACTIVE_TIME * 1000);
 }
 
 // Track the ground reference until launch so height is measured against fresh pad
@@ -183,14 +167,12 @@ esp_err_t bean_flight_goto_state(flight_state_t new_state)
     }
     else if (new_state == FLIGHT_STATE_DROGUE_OUT)
     {
-        fire_pyro(DROGUE_CHUTE, drogue_off_timer);
-        ESP_LOGI(TAG, "Deploying drogue chute");
+        ESP_LOGI(TAG, "Drogue decision (log only)");
         bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 0, .g = 0, .b = 255 }); // Blue
     }
     else if (new_state == FLIGHT_STATE_MAIN_OUT)
     {
-        fire_pyro(MAIN_CHUTE, main_off_timer);
-        ESP_LOGI(TAG, "Deploying main chute");
+        ESP_LOGI(TAG, "Main decision (log only)");
         bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 0, .g = 255, .b = 0 }); // Green
     }
     else if (new_state == FLIGHT_STATE_LANDED)
@@ -406,27 +388,6 @@ esp_err_t bean_flight_init(bean_context_t *ctx)
 {
     ESP_LOGI(TAG, "Initializing Bean Flight");
     flight_ctx = ctx;
-
-    // The pyro outputs must be configured and actively driven low before anything else happens
-    gpio_config_t pyro_config = {
-        .pin_bit_mask = (1ULL << DROGUE_CHUTE) | (1ULL << MAIN_CHUTE),
-        .mode         = GPIO_MODE_OUTPUT,
-        .pull_up_en   = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        .intr_type    = GPIO_INTR_DISABLE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&pyro_config), TAG, "Pyro GPIO config failed");
-    gpio_set_level(DROGUE_CHUTE, 0);
-    gpio_set_level(MAIN_CHUTE, 0);
-
-    const esp_timer_create_args_t drogue_off_args = { .callback = &pyro_off,
-                                                      .arg      = (void *)(intptr_t)DROGUE_CHUTE,
-                                                      .name     = "drogue_pyro_off" };
-    const esp_timer_create_args_t main_off_args   = { .callback = &pyro_off,
-                                                      .arg      = (void *)(intptr_t)MAIN_CHUTE,
-                                                      .name     = "main_pyro_off" };
-    ESP_RETURN_ON_ERROR(esp_timer_create(&drogue_off_args, &drogue_off_timer), TAG, "Drogue pyro timer create failed");
-    ESP_RETURN_ON_ERROR(esp_timer_create(&main_off_args, &main_off_timer), TAG, "Main pyro timer create failed");
 
     if (bean_altimeter_update() == ESP_OK)
     {

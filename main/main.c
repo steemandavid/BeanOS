@@ -48,56 +48,16 @@ esp_err_t bean_init()
     return ESP_OK;
 }
 
-void test_pyro_channels()
-{
-    // Set PYRO channels as output and low
-    gpio_set_direction(PIN_PYRO_0, GPIO_MODE_OUTPUT);
-    gpio_set_direction(PIN_PYRO_1, GPIO_MODE_OUTPUT);
-    gpio_set_level(PIN_PYRO_0, 0);
-    gpio_set_level(PIN_PYRO_1, 0);
-    for (int i = 0; i < 30; i++)
-    {
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 0, 0 });
-        bean_beep_sound(NOTE_A5, 100);
-        bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 0 });
-    }
-    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 255, 0 });
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    bean_beep_sound(NOTE_B5, 100);
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    bean_beep_sound(NOTE_C5, 100);
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    bean_beep_sound(NOTE_E5, 100);
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    for (int i = 0; i < 5; i++)
-    {
-        vTaskDelay(50 / portTICK_PERIOD_MS);
-        bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 255, 255 });
-        bean_beep_sound(NOTE_A6, 50);
-        bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 0 });
-    }
-    // Set pyro channel high
-    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 255, 255 });
-    gpio_set_level(PIN_PYRO_0, 1);
-    vTaskDelay(5000 / portTICK_PERIOD_MS);
-    gpio_set_level(PIN_PYRO_0, 0);
-    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 0 });
-    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 255 });
-
-    while (1)
-    {
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
-}
-
 void app_main()
 {
+    // Before anything else: no pyro output may ever go high in V1 and V2
+    esp_err_t pyro_lock = io_lock_pyros();
+
     ESP_LOGI(TAG, "Starting up...");
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(nvs_flash_init());
 
-    if (bean_init() != ESP_OK)
+    if (pyro_lock != ESP_OK || bean_init() != ESP_OK)
     {
         ESP_LOGE(TAG, "Bean Init failed");
         bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 0, 0 });
@@ -148,8 +108,6 @@ void app_main()
     bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 255, 255 });
     vTaskDelay(3000 / portTICK_PERIOD_MS);
     bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 0 });
-
-    // test_pyro_channels();
 
     // Sensor polling lives in the web UI sampler task; this loop is only a heartbeat
     while (1)
