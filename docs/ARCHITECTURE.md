@@ -1,22 +1,53 @@
 # Architectural Design
 
+## Tasks
+
+| Task | Core | Priority | Work |
+|---|---|---|---|
+| `flight_task` | 1 | 20 | Reads the IMU at 400 Hz and the barometer at 100 Hz on a hardware timer, runs the flight logic at 100 Hz. Never waits for flash, WiFi, LEDs or buzzer |
+| `recorder` | 0 | 6 | Moves records from the 64 kB ring buffer to the external flash, writes `events.txt` |
+| `flight_service` | 0 | 2 | Free space, battery check and automatic arming |
+| `signals` | 0 | 1 | LEDs and buzzer follow the flight state |
+| main loop | 0 | 1 | Starts the web UI, switches WiFi off in flight and on after landing |
+
+`bean_battery` and `bean_webui` have their own low-priority tasks.
+
+## Flight code
+
+Files in `components/bean_flight`. The first two have no hardware dependency and also run in the PC tests (`tests/host`).
+
+| File | Content |
+|---|---|
+| `flight_logic.c` | Estimate, flight states and decisions |
+| `flight_log.c` | Record format, ring buffer, CSV |
+| `bean_flight.c` | Sensors, arming, restart in flight |
+| `flight_recorder.c` | Flight files |
+| `flight_sim.c` | Calculated flight for bench tests, only with `-DBEAN_FLIGHT_SIM=1`. Never fly such a build |
+
+After an unexpected reset in flight, the state comes back from RTC memory and the log continues in the same file.
+
+The pyro outputs are locked low at the start of `app_main`. There is no code that can fire them.
+
 # Memory layout
-## internal FLASH
+## Internal flash
 
-The internal flash is partitioned as follows (see `partitions.csv`):
+See `partitions.csv`:
 
-| Name      | Type  | SubType | Offset   | Size (hex) | Size (KB/MB)   | Description                |
-|-----------|-------|---------|----------|------------|----------------|----------------------------|
-| nvs       | data  | nvs     | 0x9000   | 0x5000     | 20 KB          | Non-volatile storage       |
-| otadata   | data  | ota     | 0xe000   | 0x2000     | 8 KB           | OTA data partition         |
-| app0      | app   | ota_0   | 0x10000  | 0x1e0000   | 1920 KB        | Main application           |
-| spiffs    | data  | spiffs  | 0x1f0000 | 0x200000   | 2 MB           | SPIFFS filesystem          |
-| coredump  | data  | coredump| 0x3f0000 | 0x10000    | 64 KB          | Core dump storage          |
+| Name    | Type | SubType | Offset   | Size     | Description |
+|---------|------|---------|----------|----------|-------------|
+| nvs     | data | nvs     | 0x9000   | 20 KB    | Non-volatile storage |
+| otadata | data | ota     | 0xe000   | 8 KB     | Which application slot is active |
+| app0    | app  | ota_0   | 0x10000  | 1920 KB  | Application |
+| app1    | app  | ota_1   | 0x1f0000 | 1920 KB  | Second slot, for later updates over WiFi |
+| journal | data | 0x40    | 0x3f0000 | 64 KB    | Copy of file list changes, see below |
 
-Each partition serves a specific purpose:
+## External flash
 
-- **nvs**: Used for non-volatile storage (key-value pairs, settings, etc.).
-- **otadata**: Stores OTA (Over-The-Air) update metadata. (not used)
-- **app0**: The main application firmware image (OTA slot 0).
-- **spiffs**: SPIFFS filesystem for persistent file storage. (settings, logs, etc. no flightlogs!)
-- **coredump**: Reserved for storing core dumps after crashes for debugging.
+2 MB with a FAT file system and wear levelling. It holds flights, `events.txt`, `conf.json` and `conf_help.txt`, and is visible as a USB stick.
+
+Flash is erased before it is rewritten, so a power loss in between empties that sector. Two measures protect the file list:
+
+- `storage_safe.c` and `safe_sector.c` write each change to the allocation table or file list to the journal first. An unfinished change is completed at the next start.
+- A flight file is reserved when arming (`flight_NNN.tmp`). In flight, records go straight to its sectors. It gets its real size and name after landing, or at the next start.
+
+This does not cover changes made by a PC over USB: eject the stick before unplugging. Only a blank chip is formatted automatically.

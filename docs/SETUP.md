@@ -8,3 +8,7 @@ Follow these steps to set up the project for the first time:
 4. Open the command palette (Ctrl+Shift+P) and run "Add VS Code Configuration Folder" to setup the .vscode folder. It is not included in the repository.
 5. Checkout the submodules (Bosh BMP3 driver) by running `git submodule update --init --recursive`
 6. Build the project.
+
+## Flashing
+
+After about 12 s on USB power the device becomes a USB stick without a serial port. To flash, unplug it, plug it in again and start within 8 s. Holding the serial port open during the start keeps it in normal mode, with the web page.

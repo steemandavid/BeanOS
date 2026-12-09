@@ -7,5 +7,10 @@ A miniature ESP32-based DIY rocket flightcomputer and data logger.
 - [Project Setup](docs/SETUP.md)
 - [Architectural Design](docs/ARCHITECTURE.md)
 - [Style Guide](docs/STYLEGUIDE.md)
+- [Web API and flight files](components/bean_webui/api.md)
+- [PC tests](tests/host/README.md)
+- [V1 bench test results](docs/TESTS_V1.md)
 
 See the linked documents above for setup instructions, architecture, and coding standards.
+
+To convert flights from the USB stick to CSV: `python3 tools/flightlog.py flight_001.bin`
