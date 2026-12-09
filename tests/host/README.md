@@ -2,7 +2,7 @@
 
 `components/bean_flight/flight_logic.c` has no hardware dependency, so the same code runs here (FL-14). Needs only `gcc` and Python 3.
 
-    cd tests/host && python3 -m unittest -v test_flights test_simulated
+    cd tests/host && python3 -m unittest -v test_flights test_simulated test_log
 
 - `test_flights.py` replays 34 real logs. A change may not make the result worse.
 - `test_simulated.py` covers small rockets, sensor faults, false launches, restarts and each protection separately.

@@ -1,5 +1,6 @@
 // Flat interface to flight_logic.c for the Python tests
 #include "flight_logic.h"
+#include "flight_log.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -84,4 +85,103 @@ const char *shim_reason(int reason)
 int shim_size(void)
 {
     return (int)sizeof(flight_logic_t);
+}
+
+// Flight log: the Python side drives the ring and the encoders, and compares the CSV with tools/flightlog.py
+static flog_ring_t ring;
+static uint8_t ring_data[4096];
+
+void log_reset(int size)
+{
+    static uint32_t session;
+    flog_ring_init(&ring, ring_data, (size_t)size);
+    ring.session = session++;
+    flog_ring_reset(&ring);
+}
+
+int log_put_imu(uint32_t t, const int16_t *v, int overwrite)
+{
+    uint8_t r[FLOG_MAX_RECORD];
+    return flog_ring_put(&ring, r, flog_imu(r, t, v, v + 3), overwrite);
+}
+
+int log_put_baro(uint32_t t, double p, double c, int overwrite)
+{
+    uint8_t r[FLOG_MAX_RECORD];
+    return flog_ring_put(&ring, r, flog_baro(r, t, (float)p, (float)c), overwrite);
+}
+
+int log_put_battery(uint32_t t, int mv, int overwrite)
+{
+    uint8_t r[FLOG_MAX_RECORD];
+    return flog_ring_put(&ring, r, flog_battery(r, t, mv), overwrite);
+}
+
+int log_put_flight(uint32_t t, const flight_logic_t *fl, int event, int overwrite)
+{
+    uint8_t r[FLOG_MAX_RECORD];
+    return flog_ring_put(&ring, r, event ? flog_event(r, t, &fl->event) : flog_estimate(r, t, fl), overwrite);
+}
+
+void log_trim(uint32_t t)
+{
+    flog_ring_trim(&ring, t);
+}
+
+int log_get(uint8_t *out, int max, int stale)
+{
+    return (int)flog_ring_get(&ring, ring.session - (uint32_t)stale, out, (size_t)max);
+}
+
+int log_lost(void)
+{
+    return (int)ring.dropped;
+}
+
+void log_header(uint8_t *out, double ground, uint32_t launch)
+{
+    flog_header_t h = { .firmware        = "test",
+                        .device_id       = { 1, 2, 3, 4, 5, 6 },
+                        .mounting        = -1,
+                        .accel_lsb       = 24 * 9.80665f / 32768,
+                        .gyro_lsb        = 2000 * 0.0174532925f / 32768,
+                        .ground_pressure = (float)ground,
+                        .launch_time     = launch,
+                        .fast_hz         = 400,
+                        .slow_hz         = 25,
+                        .launch_accel_g  = 2 };
+    flog_encode_header(&h, out);
+}
+
+typedef struct
+{
+    char *out;
+    size_t n, max;
+} sink_t;
+
+static bool sink(const char *text, size_t n, void *arg)
+{
+    sink_t *s = arg;
+    if (s->n + n > s->max)
+    {
+        return false;
+    }
+    memcpy(s->out + s->n, text, n);
+    s->n += n;
+    return true;
+}
+
+int log_csv(const uint8_t *data, int n, int chunk, char *out, int max)
+{
+    static flog_csv_t c;
+    sink_t s = { out, 0, (size_t)max };
+    flog_csv_init(&c, sink, &s);
+    for (int i = 0; i < n; i += chunk)
+    {
+        if (!flog_csv_feed(&c, data + i, (size_t)(n - i < chunk ? n - i : chunk)))
+        {
+            return -1;
+        }
+    }
+    return flog_csv_finish(&c) ? (int)s.n : -1;
 }

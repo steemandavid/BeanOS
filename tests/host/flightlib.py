@@ -12,7 +12,7 @@ def build():
     if _lib: return _lib
     so = os.path.join(tempfile.mkdtemp(), "flight.so")
     subprocess.check_call(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-shared", "-fPIC", "-I" + os.path.join(FL, "include"),
-                           os.path.join(FL, "flight_logic.c"), os.path.join(HERE, "shim.c"), "-lm", "-o", so])
+                           os.path.join(FL, "flight_logic.c"), os.path.join(FL, "flight_log.c"), os.path.join(HERE, "shim.c"), "-lm", "-o", so])
     L = ctypes.CDLL(so); d, i, v = ctypes.c_double, ctypes.c_int, ctypes.c_void_p
     L.shim_new.restype = v; L.shim_new.argtypes = [i, i]; L.shim_free.argtypes = [v]
     L.shim_step.argtypes = [v] + [d]*8 + [i]; L.shim_arm.argtypes = [v, i]; L.shim_resume.argtypes = [v, d, d]
