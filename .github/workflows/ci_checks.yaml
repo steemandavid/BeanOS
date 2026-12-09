@@ -2,7 +2,9 @@ name: ESP-IDF Build
 
 on: 
   pull_request:
-    branches: [ main ]
+    branches: [ main, develop ]
+  push:
+    branches: [ develop ]
 
 jobs:
   formatting-check:
@@ -15,6 +17,14 @@ jobs:
       with:
         clang-format-version: '18'
         check-path: './'
+  flight-logic-tests:
+    name: Flight logic tests (PC)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Real and simulated flights
+      working-directory: tests/host
+      run: python3 -m unittest -v test_flights test_simulated
   build:
     runs-on: ubuntu-latest
     container: 
