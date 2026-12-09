@@ -1,4 +1,4 @@
-set(priv_requires "bean_storage" "bean_altimeter" "bean_IMU" "bean_battery" "bean_LED" "bean_beep"
+set(priv_requires "bean_storage" "bean_battery" "bean_flight"
                   "esp_http_server" "esp_wifi" "esp_netif" "esp_event" "esp_app_format" "esp_timer"
                   "espressif__mdns")
 idf_component_register(SRCS "bean_webui.c" "bean_webui_wifi.c" "bean_webui_http.c"

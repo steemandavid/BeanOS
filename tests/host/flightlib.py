@@ -1,6 +1,6 @@
 """Builds flight_logic.c for the PC and wraps it. Standard library only."""
 import ctypes, os, subprocess, tempfile
-HERE = os.path.dirname(os.path.abspath(__file__)); FL = os.path.join(HERE, "..", "..", "components", "bean_flight")
+HERE = os.path.dirname(os.path.abspath(__file__)); FL = os.path.join(HERE, "..", "..", "components", "bean_flight"); ST = os.path.join(HERE, "..", "..", "components", "bean_storage")
 PRELAUNCH, ARMED, LAUNCH, ASCENT, DESCENT, LANDED = range(6)
 STATE, BURNOUT, RELIGHT = 1, 2, 3
 ACC, SAT, GYR, BAR = 1, 2, 4, 8
@@ -11,8 +11,8 @@ def build():
     global _lib
     if _lib: return _lib
     so = os.path.join(tempfile.mkdtemp(), "flight.so")
-    subprocess.check_call(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-shared", "-fPIC", "-I" + os.path.join(FL, "include"),
-                           os.path.join(FL, "flight_logic.c"), os.path.join(FL, "flight_log.c"), os.path.join(HERE, "shim.c"), "-lm", "-o", so])
+    subprocess.check_call(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-shared", "-fPIC", "-I" + os.path.join(FL, "include"), "-I" + os.path.join(ST, "include"),
+                           os.path.join(FL, "flight_logic.c"), os.path.join(FL, "flight_log.c"), os.path.join(ST, "safe_sector.c"), os.path.join(HERE, "shim.c"), "-lm", "-o", so])
     L = ctypes.CDLL(so); d, i, v = ctypes.c_double, ctypes.c_int, ctypes.c_void_p
     L.shim_new.restype = v; L.shim_new.argtypes = [i, i]; L.shim_free.argtypes = [v]
     L.shim_step.argtypes = [v] + [d]*8 + [i]; L.shim_arm.argtypes = [v, i]; L.shim_resume.argtypes = [v, d, d]

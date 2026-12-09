@@ -7,7 +7,7 @@
 
 static const char *TAG = "BEAN_WEBUI";
 
-static bool disable_on_takeoff = false;
+static bool running = false;
 
 esp_err_t bean_webui_init(bean_context_t *ctx)
 {
@@ -26,10 +26,6 @@ esp_err_t bean_webui_init(bean_context_t *ctx)
         return ESP_OK;
     }
 
-    const cJSON *wifi_cfg = cJSON_GetObjectItem(webui_cfg, "wifi");
-    const cJSON *dot      = cJSON_GetObjectItem(wifi_cfg, "disable_on_takeoff");
-    disable_on_takeoff    = cJSON_IsBool(dot) && cJSON_IsTrue(dot);
-
     ESP_RETURN_ON_ERROR(bean_webui_wifi_init(webui_cfg), TAG, "WiFi init failed");
     ESP_RETURN_ON_ERROR(bean_webui_http_init(ctx), TAG, "HTTP server init failed");
 
@@ -38,15 +34,16 @@ esp_err_t bean_webui_init(bean_context_t *ctx)
                         TAG,
                         "Sampler start failed");
 
+    running = true;
     ESP_LOGI(TAG, "Web UI up");
     return ESP_OK;
 }
 
-void bean_webui_notify_takeoff(void)
+void bean_webui_set_radio(bool on)
 {
-    if (!disable_on_takeoff)
+    if (!running)
         return;
-    ESP_LOGI(TAG, "Takeoff: shutting down WiFi and sampler");
-    bean_webui_sampler_stop();
-    bean_webui_wifi_stop();
+    ESP_LOGI(TAG, "WiFi %s", on ? "on" : "off");
+    if ((on ? bean_webui_wifi_start() : bean_webui_wifi_stop()) != ESP_OK)
+        ESP_LOGW(TAG, "Switching WiFi failed");
 }

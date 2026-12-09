@@ -24,7 +24,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Real and simulated flights
       working-directory: tests/host
-      run: python3 -m unittest -v test_flights test_simulated test_log
+      run: python3 -m unittest -v test_flights test_simulated test_log test_storage
   build:
     runs-on: ubuntu-latest
     container: 

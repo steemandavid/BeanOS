@@ -6,7 +6,5 @@
 // sampler task. No-op returning ESP_OK when config bean_webui.enabled is false.
 esp_err_t bean_webui_init(bean_context_t *ctx);
 
-// Hook for the future flight-state machine: when config
-// bean_webui.wifi.disable_on_takeoff is true this stops WiFi and the sampler.
-// Nothing calls this yet.
-void bean_webui_notify_takeoff(void);
+// WiFi off in flight and on again after landing. No effect when the web UI is not running
+void bean_webui_set_radio(bool on);

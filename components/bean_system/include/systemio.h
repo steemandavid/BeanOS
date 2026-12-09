@@ -12,3 +12,6 @@ esp_err_t io_lock_pyros(void);
 
 esp_err_t io_init();
 esp_err_t io_get_i2c_bus(i2c_master_bus_handle_t *out_bus);
+
+// Frees the bus when a sensor still holds it, for example after a reset in the middle of a message
+esp_err_t io_reset_i2c_bus(void);

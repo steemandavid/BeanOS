@@ -7,3 +7,4 @@
 // as the AP starts; STA join failures only log.
 esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg);
 esp_err_t bean_webui_wifi_stop(void);
+esp_err_t bean_webui_wifi_start(void); // after a stop

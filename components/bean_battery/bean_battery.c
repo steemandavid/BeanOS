@@ -6,7 +6,6 @@
 #include "esp_check.h"
 #include "bean_battery.h"
 #include "driver/gpio.h"
-#include "freertos/queue.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 
@@ -26,9 +25,7 @@ static adc_oneshot_unit_handle_t vbat_adc_handle;
 static adc_cali_handle_t vbat_adc_cali_handle;
 static bool vbat_adc_cali_enabled;
 
-// Configuration settings
-static bool vbat_logging_enabled       = true;
-static uint16_t vbat_check_interval_ms = 10000;
+#define VBAT_INTERVAL_MS 1000
 
 static int last_voltage_mv = -1;
 
@@ -36,39 +33,6 @@ TaskHandle_t battery_monitor_task_handle;
 
 esp_err_t bean_battery_init(bean_context_t *ctx)
 {
-    // Read configuration from JSON
-    const cJSON *config = config_store_get();
-    if (config)
-    {
-        const cJSON *battery_config = cJSON_GetObjectItem(config, "bean_battery");
-        if (battery_config)
-        {
-            // Read check interval
-            const cJSON *check_interval = cJSON_GetObjectItem(battery_config, "check_interval_ms");
-            if (cJSON_IsNumber(check_interval))
-            {
-                vbat_check_interval_ms = (uint16_t)cJSON_GetNumberValue(check_interval);
-                ESP_LOGI(TAG, "Battery check interval set to %d ms", vbat_check_interval_ms);
-            }
-
-            // Read logging enabled flag
-            const cJSON *logging = cJSON_GetObjectItem(battery_config, "logging");
-            if (cJSON_IsBool(logging))
-            {
-                vbat_logging_enabled = cJSON_IsTrue(logging);
-                ESP_LOGI(TAG, "Battery logging %s", vbat_logging_enabled ? "enabled" : "disabled");
-            }
-        }
-        else
-        {
-            ESP_LOGW(TAG, "No bean_battery config found, using defaults");
-        }
-    }
-    else
-    {
-        ESP_LOGW(TAG, "No config available, using defaults");
-    }
-
     ESP_RETURN_ON_ERROR(gpio_set_direction(PIN_USB_DET, GPIO_MODE_INPUT), TAG, "Set USB DET pin direction failed");
     ESP_RETURN_ON_ERROR(gpio_set_direction(PIN_CHRG_STAT, GPIO_MODE_INPUT), TAG, "Set CHRG STAT pin direction failed");
     ESP_RETURN_ON_ERROR(gpio_set_direction(PIN_VBAT_ADC, GPIO_MODE_INPUT), TAG, "Set VBAT ADC pin direction failed");
@@ -119,24 +83,6 @@ esp_err_t bean_battery_init(bean_context_t *ctx)
     return ESP_OK;
 }
 
-esp_err_t enqueue_battery_voltage(bean_context_t *ctx, int voltage_mv)
-{
-    if (!vbat_logging_enabled)
-        return ESP_OK;
-
-    log_data_t log_data = { .measurement_type  = MEASUREMENT_TYPE_BATTERY_VOLTAGE,
-                            .timestamp         = esp_log_timestamp(),
-                            .measurement_value = "" };
-    snprintf(log_data.measurement_value, sizeof(log_data.measurement_value), "%f", voltage_mv / 1000.0f);
-    if (xQueueSend(ctx->data_log_queue, &log_data, pdMS_TO_TICKS(100)) != pdPASS)
-    {
-        ESP_LOGW(TAG, "Failed to enqueue battery voltage");
-        return ESP_FAIL;
-    }
-
-    return ESP_OK;
-}
-
 void vtask_battery_monitor(void *pvParameter)
 {
     ESP_LOGI(TAG, "Battery monitor task started");
@@ -164,7 +110,6 @@ void vtask_battery_monitor(void *pvParameter)
 
             voltage_mv      = (int)((float)voltage_mv * resistor_voltage_divider);
             last_voltage_mv = voltage_mv;
-            enqueue_battery_voltage(ctx, voltage_mv);
         }
         else
         {
@@ -184,7 +129,7 @@ void vtask_battery_monitor(void *pvParameter)
         //ESP_LOGI(TAG, "Charge status: %d", chrg_stat);
 
         // Delay before the next reading
-        vTaskDelay(pdMS_TO_TICKS(vbat_check_interval_ms));
+        vTaskDelay(pdMS_TO_TICKS(VBAT_INTERVAL_MS));
     }
 }
 

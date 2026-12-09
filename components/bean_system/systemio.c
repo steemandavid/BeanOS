@@ -52,7 +52,12 @@ esp_err_t io_init()
     };
 
     ESP_RETURN_ON_ERROR(i2c_new_master_bus(&conf, &s_i2c_bus), tag, "Failed to initialize I2C master bus");
-    return ESP_OK;
+    return io_reset_i2c_bus();
+}
+
+esp_err_t io_reset_i2c_bus(void)
+{
+    return i2c_master_bus_reset(s_i2c_bus);
 }
 
 esp_err_t io_get_i2c_bus(i2c_master_bus_handle_t *out_bus)

@@ -138,3 +138,8 @@ float get_y_gyro_data();
  * @return float The Z-axis gyroscope data.
  */
 float get_z_gyro_data();
+
+// Raw values of both sensors. Multiply by the functions below for m/s2 and degrees per second
+esp_err_t bean_imu_read_raw(int16_t accel[3], int16_t gyro[3]);
+float bean_imu_accel_lsb(void);
+float bean_imu_gyro_lsb(void);

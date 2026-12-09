@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <ctype.h>
 #include <inttypes.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -15,7 +14,7 @@
 #include "esp_partition.h"
 #include "esp_vfs_fat.h"
 #include "bean_storage_usb.h"
-#include "bean_storage_logger.h"
+#include "storage_safe.h"
 
 #define HOST_ID      SPI2_HOST //SPI3_HOST
 #define SPI_DMA_CHAN SPI_DMA_CH_AUTO
@@ -27,7 +26,12 @@ static const char *TAG         = "BEAN_STORAGE";
 const char *base_path          = STORAGE_BASE_PATH;
 static wl_handle_t s_wl_handle = WL_INVALID_HANDLE;
 
-TaskHandle_t storage_data_logger_task_handle, storage_event_logger_task_handle;
+static bool mounted = false;
+
+extern const char conf_help_start[] asm("_binary_conf_help_txt_start");
+extern const char conf_help_end[] asm("_binary_conf_help_txt_end");
+
+static void write_config_help(void);
 esp_err_t init_config_file(bean_context_t *ctx);
 
 static esp_flash_t *init_ext_flash(void)
@@ -108,16 +112,40 @@ static const esp_partition_t *add_partition(esp_flash_t *ext_flash, const char *
     return fat_partition;
 }
 
-static bool mount_fatfs(const char *partition_label)
+static bool is_blank(const esp_partition_t *partition)
 {
-    ESP_LOGI(TAG, "Mounting FAT filesystem");
+    uint32_t words[64];
+    for (size_t offset = 0; offset < 64 * 1024; offset += sizeof(words))
+    {
+        if (esp_partition_read(partition, offset, words, sizeof(words)) != ESP_OK)
+        {
+            return false;
+        }
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        {
+            if (words[i] != 0xFFFFFFFF)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool mount_fatfs(const esp_partition_t *partition)
+{
+    // Only a chip that was never used is formatted. A damaged file system may still hold flights (LOG-06)
     const esp_vfs_fat_mount_config_t mount_config = { .max_files              = 6,
-                                                      .format_if_mount_failed = true,
+                                                      .format_if_mount_failed = is_blank(partition),
                                                       .allocation_unit_size   = CONFIG_WL_SECTOR_SIZE };
-    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(base_path, partition_label, &mount_config, &s_wl_handle);
+    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(base_path, partition->label, &mount_config, &s_wl_handle);
     if (err != ESP_OK)
     {
-        ESP_LOGE(TAG, "Failed to mount FATFS (%s)", esp_err_to_name(err));
+        ESP_LOGE(TAG, "Failed to mount FATFS (%s). Repair or format it on a PC over USB", esp_err_to_name(err));
+        if (wl_mount(partition, &s_wl_handle) != ESP_OK)
+        {
+            s_wl_handle = WL_INVALID_HANDLE;
+        }
         return false;
     }
     return true;
@@ -132,40 +160,37 @@ esp_err_t bean_storage_init(bean_context_t *ctx)
         ESP_LOGE(TAG, "Failed to initialize external Flash");
         return ESP_FAIL;
     }
-
-    add_partition(flash, partition_label);
-
-    if (!mount_fatfs(partition_label))
+    if (!mount_fatfs(add_partition(flash, partition_label)))
     {
-        ESP_LOGE(TAG, "Failed to mount FATFS");
         return ESP_FAIL;
     }
+    if (storage_safe_start(s_wl_handle) != ESP_OK)
+    {
+        return ESP_FAIL;
+    }
+    mounted = true;
 
     if (init_config_file(ctx) != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Failed to initialize configuration");
-        return ESP_FAIL;
+    { // the defaults are in use, so the device still works
+        ESP_LOGE(TAG, "Failed to write the configuration");
     }
-
-    if (bean_storage_logger_init() != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Failed to initialize storage logger");
-        return ESP_FAIL;
-    }
-
-    xTaskCreate(&vtask_data_log_handler,
-                "data_log_handler",
-                4096,
-                (void *)ctx,
-                tskIDLE_PRIORITY,
-                &storage_data_logger_task_handle);
-    xTaskCreate(&vtask_event_log_handler,
-                "event_log_handler",
-                4096,
-                (void *)ctx,
-                tskIDLE_PRIORITY,
-                &storage_event_logger_task_handle);
+    write_config_help();
     return ESP_OK;
+}
+
+bool bean_storage_ok(void)
+{
+    return mounted;
+}
+
+uint32_t bean_storage_free_kb(void)
+{
+    uint64_t total = 0, available = 0;
+    if (!mounted || esp_vfs_fat_info(base_path, &total, &available) != ESP_OK)
+    {
+        return 0;
+    }
+    return (uint32_t)(available / 1024);
 }
 
 esp_err_t storage_write_file(char *filename, const char *data)
@@ -249,22 +274,6 @@ esp_err_t storage_iterate_files(storage_file_cb_t cb, void *arg)
     return ESP_OK;
 }
 
-esp_err_t storage_delete_file(char *filename)
-{
-    char *abs_filename = malloc(strlen(base_path) + strlen(filename) + 2);
-    strcpy(abs_filename, base_path);
-    strcat(abs_filename, "/");
-    strcat(abs_filename, filename);
-    if (unlink(abs_filename) != 0)
-    {
-        ESP_LOGE(TAG, "Failed to delete file");
-        free(abs_filename);
-        return ESP_FAIL;
-    }
-    free(abs_filename);
-    return ESP_OK;
-}
-
 esp_err_t storage_read_file(char *filename)
 {
     char *abs_filename = malloc(strlen(base_path) + strlen(filename) + 2);
@@ -286,26 +295,6 @@ esp_err_t storage_read_file(char *filename)
     fclose(f);
     free(abs_filename);
     return ESP_OK;
-}
-
-static char *trim_whitespace(char *str)
-{
-    char *end;
-
-    // Trim leading space
-    while (isspace((unsigned char)*str))
-        str++;
-
-    if (*str == 0)
-        return str;
-
-    // Trim trailing space
-    end = str + strlen(str) - 1;
-    while (end > str && isspace((unsigned char)*end))
-        end--;
-
-    end[1] = '\0';
-    return str;
 }
 
 static esp_err_t write_config_file(bean_context_t *ctx, const char *filename)
@@ -424,7 +413,14 @@ esp_err_t init_config_file(bean_context_t *ctx)
     }
     else
     {
-        ESP_LOGI(TAG, "Config file doesn't exist or is invalid");
+        struct stat st;
+        if (stat(abs_filename, &st) == 0)
+        { // CFG-03: start with the defaults, but keep the damaged file for the user
+            ESP_LOGE(TAG, "conf.json is not valid JSON, kept as conf.bad. Using defaults");
+            config_store_add_warning("conf.json was not readable, kept as conf.bad");
+            unlink(STORAGE_BASE_PATH "/conf.bad");
+            rename(abs_filename, STORAGE_BASE_PATH "/conf.bad");
+        }
     }
 
     if (needs_storage_update)
@@ -442,6 +438,23 @@ esp_err_t init_config_file(bean_context_t *ctx)
     return ESP_OK;
 }
 
+static void write_config_help(void)
+{
+    const char *path    = STORAGE_BASE_PATH "/conf_help.txt";
+    const size_t length = (size_t)(conf_help_end - conf_help_start);
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size == (off_t)length)
+    {
+        return;
+    }
+    FILE *f = fopen(path, "wb");
+    if (f != NULL)
+    {
+        fwrite(conf_help_start, 1, length, f);
+        fclose(f);
+    }
+}
+
 esp_err_t storage_save_config(void)
 {
     char *abs_filename = malloc(strlen(base_path) + strlen(CONFIG_FILE_NAME) + 2);
@@ -455,6 +468,10 @@ esp_err_t storage_save_config(void)
 
 esp_err_t storage_enable_usb_msc(void)
 {
+    if (s_wl_handle == WL_INVALID_HANDLE)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
     ESP_LOGI(TAG, "Enabling USB MSC");
     return bean_storage_usb_init(s_wl_handle);
 }

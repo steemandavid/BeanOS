@@ -16,7 +16,8 @@ static BMI08_INTF_RET_TYPE i2c_write_registers(uint8_t reg_addr, const uint8_t *
 static BMI08_INTF_RET_TYPE i2c_read_registers(uint8_t reg_addr, uint8_t *reg_data, uint32_t len, void *intf_ptr);
 static void delay_us(uint32_t period, void *intf_ptr);
 
-#define GRAVITY_EARTH (9.80665f)
+#define GRAVITY_EARTH  (9.80665f)
+#define I2C_TIMEOUT_MS 20 // the flight task waits for this. Less than one 10 ms tick would mean no wait at all
 
 const static char *TAG = "BMI088";
 static struct bmi08_dev *sensor;
@@ -38,7 +39,7 @@ static BMI08_INTF_RET_TYPE i2c_write_registers(uint8_t reg_addr, const uint8_t *
     buf[0]                      = reg_addr;
     memcpy(buf + 1, reg_data, len);
 
-    esp_err_t ret = i2c_master_transmit(dev, buf, len + 1, 1000);
+    esp_err_t ret = i2c_master_transmit(dev, buf, len + 1, I2C_TIMEOUT_MS);
     free(buf);
 
     if (ret != ESP_OK)
@@ -53,11 +54,11 @@ static BMI08_INTF_RET_TYPE i2c_read_registers(uint8_t reg_addr, uint8_t *reg_dat
 {
     i2c_master_dev_handle_t dev = (i2c_master_dev_handle_t)intf_ptr;
 
-    esp_err_t ret = i2c_master_transmit_receive(dev, &reg_addr, 1, reg_data, len, 1000);
+    esp_err_t ret = i2c_master_transmit_receive(dev, &reg_addr, 1, reg_data, len, I2C_TIMEOUT_MS);
 
     if (ret != ESP_OK)
     {
-        ESP_LOGE(TAG, "I2C write error");
+        ESP_LOGD(TAG, "I2C read error"); // called 800 times per second, the flight task reports the failure
         return BMI08_E_COM_FAIL;
     }
     return BMI08_INTF_RET_SUCCESS;
@@ -161,7 +162,7 @@ esp_err_t bean_imu_init()
         return ESP_FAIL;
     }
 
-    sensor->accel_cfg.odr   = BMI08_ACCEL_ODR_100_HZ;
+    sensor->accel_cfg.odr   = BMI08_ACCEL_ODR_400_HZ;
     sensor->accel_cfg.range = BMI088_MM_ACCEL_RANGE_24G;
     accel_range             = 24;
     sensor->accel_cfg.power = BMI08_ACCEL_PM_ACTIVE;
@@ -181,10 +182,10 @@ esp_err_t bean_imu_init()
         return ESP_FAIL;
     }
 
-    sensor->gyro_cfg.odr   = BMI08_GYRO_BW_32_ODR_100_HZ;
+    sensor->gyro_cfg.odr   = BMI08_GYRO_BW_47_ODR_400_HZ;
     sensor->gyro_cfg.range = BMI08_GYRO_RANGE_2000_DPS;
     gyro_range             = 2000;
-    sensor->gyro_cfg.bw    = BMI08_GYRO_BW_32_ODR_100_HZ;
+    sensor->gyro_cfg.bw    = BMI08_GYRO_BW_47_ODR_400_HZ;
     sensor->gyro_cfg.power = BMI08_GYRO_PM_NORMAL;
 
     rslt = bmi08g_set_power_mode(sensor);
@@ -201,6 +202,7 @@ esp_err_t bean_imu_init()
         return ESP_FAIL;
     }
 
+    vTaskDelay(pdMS_TO_TICKS(20)); // until the first real sample at the new rate
     ESP_LOGI(TAG, "BMI088 init success!");
     return ESP_OK;
 }
@@ -226,7 +228,7 @@ esp_err_t set_accel_range(uint8_t range)
     }
     else if (range == BMI088_ACCEL_RANGE_12G)
     {
-        accel_range = 16;
+        accel_range = 12;
     }
     else if (range == BMI088_ACCEL_RANGE_6G)
     {
@@ -444,4 +446,30 @@ float get_y_gyro_data()
 float get_z_gyro_data()
 {
     return gyro_data_f->z;
+}
+
+esp_err_t bean_imu_read_raw(int16_t accel[3], int16_t gyro[3])
+{
+    struct bmi08_sensor_data a, g;
+    if (bmi088_mma_get_data(&a, sensor) != BMI08_OK || bmi08g_get_data(&g, sensor) != BMI08_OK)
+    {
+        return ESP_FAIL;
+    }
+    accel[0] = a.x;
+    accel[1] = a.y;
+    accel[2] = a.z;
+    gyro[0]  = g.x;
+    gyro[1]  = g.y;
+    gyro[2]  = g.z;
+    return ESP_OK;
+}
+
+float bean_imu_accel_lsb(void)
+{
+    return GRAVITY_EARTH * accel_range / 32768.0f;
+}
+
+float bean_imu_gyro_lsb(void)
+{
+    return gyro_range / 32768.0f;
 }

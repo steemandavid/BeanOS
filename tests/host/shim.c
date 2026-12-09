@@ -1,6 +1,7 @@
 // Flat interface to flight_logic.c for the Python tests
 #include "flight_logic.h"
 #include "flight_log.h"
+#include "safe_sector.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -184,4 +185,75 @@ int log_csv(const uint8_t *data, int n, int chunk, char *out, int max)
         }
     }
     return flog_csv_finish(&c) ? (int)s.n : -1;
+}
+
+// Flash model for safe_sector: the power fails during operation number `cut`, halfway that operation
+#define T_SECTORS 4
+static uint8_t flash_j[4][SAFE_SECTOR_SIZE], flash_t[T_SECTORS][SAFE_SECTOR_SIZE];
+static int cut, op;
+static safe_sector_t safe;
+
+static bool flash_op(uint8_t *at, const uint8_t *data, size_t n)
+{ // data NULL = erase
+    op++;
+    size_t todo = cut == 0 || op < cut ? n : (op == cut ? n / 2 : 0);
+    for (size_t i = 0; i < todo; i++)
+    {
+        at[i] = data != NULL ? at[i] & data[i] : 0xFF;
+    }
+    return todo == n;
+}
+
+static bool j_read(size_t a, void *d, size_t n)
+{
+    memcpy(d, &flash_j[0][0] + a, n);
+    return true;
+}
+
+static bool j_erase(size_t a)
+{
+    return flash_op(&flash_j[0][0] + a, NULL, SAFE_SECTOR_SIZE);
+}
+
+static bool j_write(size_t a, const void *d, size_t n)
+{
+    return flash_op(&flash_j[0][0] + a, d, n);
+}
+
+static bool t_read(uint32_t s, void *d)
+{
+    memcpy(d, flash_t[s], SAFE_SECTOR_SIZE);
+    return true;
+}
+
+static bool t_rewrite(uint32_t s, const void *d)
+{
+    return flash_op(flash_t[s], NULL, SAFE_SECTOR_SIZE) && flash_op(flash_t[s], d, SAFE_SECTOR_SIZE);
+}
+
+static const safe_sector_io_t safe_io = { j_read, j_erase, j_write, t_read, t_rewrite, 4 };
+
+void safe_wipe(void)
+{
+    memset(flash_j, 0xFF, sizeof(flash_j));
+    memset(flash_t, 0xFF, sizeof(flash_t));
+}
+
+int safe_boot(int cut_at)
+{
+    cut = cut_at;
+    op  = 0;
+    return safe_sector_start(&safe, &safe_io);
+}
+
+int safe_put(int sector, const uint8_t *data, int cut_at, int direct)
+{
+    cut = cut_at;
+    op  = 0;
+    return direct ? t_rewrite((uint32_t)sector, data) : safe_sector_write(&safe, (uint32_t)sector, data);
+}
+
+void safe_peek(int sector, uint8_t *data)
+{
+    memcpy(data, flash_t[sector], SAFE_SECTOR_SIZE);
 }

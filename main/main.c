@@ -4,6 +4,7 @@
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include <freertos/task.h>
@@ -27,6 +28,7 @@
 
 static char TAG[] = "MAIN";
 
+static bool imu_ok, baro_ok;
 static bean_context_t *bean_context = NULL; // The main bean context that is shared between components
 
 // Survives soft resets (not power cycles): set when USB MSC failed so the next
@@ -34,18 +36,32 @@ static bean_context_t *bean_context = NULL; // The main bean context that is sha
 RTC_NOINIT_ATTR static uint32_t msc_failed_marker;
 #define MSC_FAILED_MAGIC 0xB5C0FA11u
 
-esp_err_t bean_init()
+// Sensors and storage may fail without stopping the rest: arming is then refused and the web page tells why
+static esp_err_t bean_init(void)
 {
     ESP_RETURN_ON_ERROR(bean_context_init(&bean_context), TAG, "Bean Context Init failed");
     ESP_RETURN_ON_ERROR(io_init(), TAG, "IO Init failed");
-    ESP_RETURN_ON_ERROR(bean_storage_init(bean_context), TAG, "Storage Init failed");
+    if (bean_storage_init(bean_context) != ESP_OK)
+        ESP_LOGE(TAG, "Storage Init failed");
     ESP_RETURN_ON_ERROR(bean_led_init(), TAG, "LEDs Init failed");
-    ESP_RETURN_ON_ERROR(bean_battery_init(bean_context), TAG, "Battery Init failed");
-    ESP_RETURN_ON_ERROR(bean_altimeter_init(), TAG, "BMP390 Init failed");
-    ESP_RETURN_ON_ERROR(bean_imu_init(), TAG, "BMI088 Init failed");
-    ESP_RETURN_ON_ERROR(bean_beep_init(), TAG, "Beep Init failed");
-    ESP_RETURN_ON_ERROR(bean_flight_init(bean_context), TAG, "Flight Init failed");
+    if (bean_beep_init() != ESP_OK)
+        ESP_LOGE(TAG, "Beep Init failed");
+    if (bean_battery_init(bean_context) != ESP_OK)
+        ESP_LOGE(TAG, "Battery Init failed");
+    for (int tries = 0; tries < 3 && !(baro_ok && imu_ok); tries++)
+    {
+        if (tries > 0)
+            io_reset_i2c_bus();
+        baro_ok = baro_ok || bean_altimeter_init() == ESP_OK;
+        imu_ok  = imu_ok || bean_imu_init() == ESP_OK;
+    }
     return ESP_OK;
+}
+
+static bool wifi_off_in_flight(void)
+{
+    const cJSON *section = cJSON_GetObjectItem(config_store_get(), "flight");
+    return !cJSON_IsFalse(cJSON_GetObjectItem(section, "wifi_off_in_flight"));
 }
 
 void app_main()
@@ -64,16 +80,26 @@ void app_main()
         return;
     }
 
-    bean_beep_sound(NOTE_C6, 100);
-    bean_beep_sound(NOTE_E4, 100);
-    bean_beep_sound(NOTE_G4, 100);
-    bean_beep_sound(NOTE_C5, 100);
-    bean_beep_sound(NOTE_E5, 100);
+    // FL-12: after a reset in flight there is no time for the melody or USB
+    bool interrupted = bean_flight_interrupted();
+    if (interrupted)
+    {
+        ESP_ERROR_CHECK(bean_flight_init(bean_context, imu_ok, baro_ok));
+        ESP_LOGW(TAG, "Restarted in flight, running again %lld ms after boot", esp_timer_get_time() / 1000);
+    }
+    else
+    {
+        bean_beep_sound(NOTE_C6, 100);
+        bean_beep_sound(NOTE_E4, 100);
+        bean_beep_sound(NOTE_G4, 100);
+        bean_beep_sound(NOTE_C5, 100);
+        bean_beep_sound(NOTE_E5, 100);
+    }
 
     // If powered by USB and not in development mode
-    if (bean_battery_is_usb_powered() && !usb_serial_jtag_ll_txfifo_writable() && msc_failed_marker != MSC_FAILED_MAGIC)
+    if (!interrupted && bean_battery_is_usb_powered() && !usb_serial_jtag_ll_txfifo_writable() &&
+        msc_failed_marker != MSC_FAILED_MAGIC)
     {
-        bean_context->is_not_usb_msc = false;
         ESP_LOGI(TAG, "Powered by USB: switching to MSC mode");
         vTaskDelay(8000 / portTICK_PERIOD_MS);
         if (storage_enable_usb_msc() == ESP_OK)
@@ -97,26 +123,29 @@ void app_main()
         esp_restart();
     }
 
-    bean_context->is_not_usb_msc = true;
-
-    // The web UI must never brick flight logging, so a failure only warns
-    if (bean_webui_init(bean_context) != ESP_OK)
+    if (!interrupted)
     {
-        ESP_LOGW(TAG, "Web UI failed to start; continuing without it");
+        ESP_ERROR_CHECK(bean_flight_init(bean_context, imu_ok, baro_ok));
     }
 
-    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 255, 255 });
-    vTaskDelay(3000 / portTICK_PERIOD_MS);
-    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 0 });
-
-    // Sensor polling lives in the web UI sampler task; this loop is only a heartbeat
+    // WiFi follows the flight from here on (ARM-05). A failing web UI must never stop logging, so it only warns
+    bool started = false, radio = false;
     while (1)
     {
-        vTaskDelay(5000 / portTICK_PERIOD_MS);
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ 0, 50, 0 });
-        vTaskDelay(5000 / portTICK_PERIOD_MS);
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ 0, 0, 0 });
-
-        ESP_LOGI(TAG, "Free heap: %lu bytes", esp_get_free_heap_size());
+        bean_flight_status_t status;
+        bean_flight_get_status(&status);
+        bool want = !bean_flight_in_flight(status.state) || (!interrupted && !wifi_off_in_flight());
+        if (want && !started)
+        {
+            started = radio = true;
+            if (bean_webui_init(bean_context) != ESP_OK)
+                ESP_LOGW(TAG, "Web UI failed to start; continuing without it");
+        }
+        else if (want != radio && started)
+        {
+            radio = want;
+            bean_webui_set_radio(want);
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }

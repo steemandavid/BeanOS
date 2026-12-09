@@ -1,4 +1,5 @@
 build/
+build_sim/
 .vscode/settings.json
 .vscode/cpp_properties.json
 .vscode/tasks.json

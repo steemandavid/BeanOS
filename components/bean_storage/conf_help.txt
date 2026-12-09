@@ -1,0 +1,26 @@
+SkyBean settings (conf.json)
+============================
+Edit conf.json with any text editor and restart the device. Keep the quotes, commas and braces as they are.
+A value outside its range is replaced by the default. A file that cannot be read is kept as conf.bad.
+This text is written by the device.
+
+flight
+  auto_arm_on_boot    true or false. Arm by itself after switching on, when the ground level is stable for 3 s.
+                      Default false
+  launch_accel_g      Net acceleration that counts as a launch, in g. 1.5 to 5. Default 2
+  imu_fast_hz         Samples per second from launch to 3 s after apogee. 100, 200 or 400. Default 400
+  imu_slow_hz         Samples per second during the descent. 10, 25, 50 or 100. Default 25
+  wifi_off_in_flight  true or false. WiFi goes off when the flight is confirmed and on after landing. Default true
+
+bean_webui
+  enabled             true or false. Web page and WiFi
+  mdns_hostname       Name on the network: "skybean" gives http://skybean.local
+  sensor_update_hz    Live values per second on the web page. 1 to 10. Default 5
+  wifi.mode           "ap" own network only, "apsta" own network and join another, "sta" join only
+  wifi.ap             Own network. An empty ssid gives Skybean-XXXX. channel 1 to 13, max_connections 1 to 4
+                      A password shorter than 8 characters makes an open network
+  wifi.sta            Network to join: ssid and password
+
+bean_battery
+  low_voltage         LED 2 turns yellow at this voltage. 3.0 to 4.2. Default 3.5
+  critical_voltage    LED 2 turns red at this voltage. 3.0 to 4.2. Default 3.3

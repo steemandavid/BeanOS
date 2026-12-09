@@ -1,35 +1,52 @@
 #pragma once
-#include "esp_err.h"
+#include <stdbool.h>
+#include <stdint.h>
 #include "bean_context.h"
+#include "esp_err.h"
+#include "flight_logic.h"
 
-// Times are in ms, heights in m, accelerations in g
+// Reasons to refuse arming (ARM-03, LOG-07)
+#define BEAN_FAULT_IMU     (1u << 0)
+#define BEAN_FAULT_BARO    (1u << 1)
+#define BEAN_FAULT_STORAGE (1u << 2)
+#define BEAN_FAULT_BATTERY (1u << 3)
+#define BEAN_FAULT_SPACE   (1u << 4) // less than 150 kB free
+#define BEAN_FAULT_GROUND  (1u << 5) // ground level not known yet
+// Warnings
+#define BEAN_WARN_SPACE (1u << 8) // less than 1.2 MB free: the longest flights do not fit
+#define BEAN_WARN_TILT  (1u << 9) // more than 20 degrees from vertical (FL-16)
+#define BEAN_FAULT_MASK 0xFFu
 
-#define LAUNCH_ACCEL_THRESHOLD 12 //acceleration threshold to detect launch
-#define LAUNCH_ACCEL_COUNT     5 //number of times acceleration threshold must be exceeded to detect launch
-
-#define APOGEE_HEIGHT_THRESHOLD      2 //distance from apogee to deploy drogue
-#define APOGEE_MIN_TIME_AFTER_LAUNCH 10200 //minimum time after launch to check for apogee in ms, safety feature
-#define APOGEE_HEIGHT_COUNT          10 //number of times height must be below threshold to deploy drogue
-
-#define MAIN_HEIGHT_DEPLOY     500 //distance above ground to deploy main
-#define MAIN_TIME_AFTER_DROGUE 2000 //minimum time after drogue deployment before the altimeter failsafe may deploy main
-
-#define LANDED_HEIGHT_THRESHOLD 100 //distance from ground to consider landed
-#define LANDED_TIME_AFTER_MAIN  60000 //minimum time after main deployment to consider landed in ms
-
-#define BARO_FAILSAFE_TIMEOUT 2000 //time without a successful altimeter read before deployment falls back to timers
-
-typedef enum
+typedef struct
 {
-    FLIGHT_STATE_PRELAUNCH = 0,
-    FLIGHT_STATE_ARMED,
-    FLIGHT_STATE_ASCENT,
-    FLIGHT_STATE_DROGUE_OUT,
-    FLIGHT_STATE_MAIN_OUT,
-    FLIGHT_STATE_LANDED
-} flight_state_t;
+    flight_state_t state;
+    float accel[3]; // m/s2
+    float gyro[3]; // rad/s
+    float pressure, temperature;
+    float height, velocity, max_height;
+    float tilt_deg; // from vertical, on the ground or in flight
+    uint32_t problems; // BEAN_FAULT_ and BEAN_WARN_ bits
+    bool slow_only; // armed with too little space: slow logging only
+    bool refused; // the last attempt to arm failed and nothing changed since
+    uint32_t free_kb;
+    uint32_t longest_gap_us; // between two samples since arming
+    uint32_t missed_samples; // since arming
+    uint32_t dropped_records; // since arming
+} bean_flight_status_t;
 
-esp_err_t bean_flight_init(bean_context_t *ctx);
-esp_err_t bean_flight_goto_state(flight_state_t new_state);
-flight_state_t bean_flight_get_state(void);
-const char *bean_flight_state_name(flight_state_t state);
+// Call before anything slow: true when the last reset happened in flight (FL-12)
+bool bean_flight_interrupted(void);
+
+// imu_ok and baro_ok: result of the sensor init. A missing sensor blocks arming, not the rest of the device
+esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok);
+void bean_flight_load_settings(void); // after a config change; used from the next arming on
+
+// ESP_ERR_INVALID_STATE: not possible in this state. ESP_FAIL: refused, see problems in the status
+esp_err_t bean_flight_arm(const char *who);
+// Also ends LANDED, so the device is ready for the next flight
+esp_err_t bean_flight_disarm(const char *who);
+
+void bean_flight_get_status(bean_flight_status_t *status);
+bool bean_flight_in_flight(flight_state_t state); // flight confirmed and not landed
+void bean_flight_problem_text(uint32_t problems, char *text, size_t size);
+bool bean_flight_file_active(const char *name);

@@ -1,413 +1,757 @@
-#include <stdio.h>
-#include <math.h>
 #include "bean_flight.h"
-#include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/queue.h"
-#include "freertos/event_groups.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
 #include "bean_altimeter.h"
-#include "bean_imu.h"
-#include "bean_led.h"
+#include "bean_battery.h"
 #include "bean_bits.h"
-#include "esp_timer.h"
+#include "bean_imu.h"
+#include "bean_signals.h"
+#include "bean_storage.h"
+#include "driver/gptimer.h"
+#include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_check.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_rom_crc.h"
+#include "esp_rtc_time.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "flight_log.h"
+#include "flight_recorder.h"
+#include "flight_sim.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
 
-#define DUAL_DEPLOYMENT 0 // set to 1 to enable dual deployment, 0 for single deployment
+#define FLIGHT_TASK_PRIORITY 20
+#define FLIGHT_TASK_CORE     1 // WiFi, lwip and the recorder run on core 0
 
-#define FLIGHT_TASK_PRIORITY 20 // must outrank the WiFi/webui tasks, deployment timing depends on it
-#define FLIGHT_TASK_CORE     1 // WiFi and lwip run on core 0, keep the flight loop away from them
+#define SAMPLE_HZ       400
+#define SAMPLES_PER_RUN 4 // the flight logic runs at 100 Hz
+#define BARO_SLOW_RUNS  5 // 20 Hz
+#define ESTIMATE_RUNS   10 // 10 Hz
+#define BATTERY_RUNS    100 // 1 Hz
 
-#define REFERENCE_EMA_ALPHA 0.001 // ground reference smoothing while on the pad, ~10s time constant at 100Hz
+#define PRE_LAUNCH_US  3050000 // LOG-03
+#define FAST_AFTER_US  3000000 // after apogee
+#define FAST_LIMIT_US  60000000 // LOG-08
+#define SENSOR_FAILED  40 // failed reads in a row
+#define SENSOR_RETRY   40 // after that, try only every n-th time: a dead bus costs up to 20 ms per try
+#define FREE_REFUSE_KB 150
+#define FREE_WARN_KB   1200
+#define BATTERY_MIN_MV 3500
+#define TILT_WARN_DEG  20.0f
+#define STABLE_SECONDS 3
+#define STABLE_PA      12.0f // 1 m
+#define DEG            0.0174532925f
 
-const static char TAG[] = "BEAN_FLIGHT";
+static const char TAG[] = "BEAN_FLIGHT";
 
-static bean_context_t *flight_ctx = NULL;
+typedef struct
+{
+    flight_config_t logic;
+    int fast_hz, slow_hz;
+    bool auto_arm;
+} settings_t;
+
+typedef enum
+{
+    REQUEST_NONE = 0,
+    REQUEST_ARM,
+    REQUEST_ARM_SLOW,
+    REQUEST_DISARM,
+} request_t;
+
+// Copy for a restart in flight. RTC memory keeps its content over a reset, not over a power loss
+typedef struct
+{
+    uint32_t crc;
+    uint32_t count;
+    uint64_t rtc_us;
+    uint32_t launch_tick;
+    bool slow_only;
+    flight_logic_t fl;
+} saved_t;
+RTC_NOINIT_ATTR static saved_t saved[2]; // written in turn, so one is always complete
+
+static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED; // settings, status and request
+static bean_context_t *context;
 static TaskHandle_t flight_task_handle;
-static uint8_t launch_counter            = 0; //counter for launch detection
-static uint8_t apogee_counter            = 0; //counter for apogee detection
-static int64_t takeoff_timestamp_ms      = 0; //timestamp of takeoff in ms
-static int64_t apogee_timestamp_ms       = 0; //timestamp of apogee in ms
-static int64_t last_baro_ok_ms           = 0; //timestamp of the last successful altimeter read, drives the failsafes
-static float current_height              = 0;
-static float current_recorded_max_height = 0;
-static double reference_temperature      = 0; //ground reference temperature in K, tracked until launch
-static double reference_pressure         = 0; //ground reference pressure in Pa, tracked until launch
+static settings_t settings;
+static bean_flight_status_t status;
+static volatile request_t request;
 
-static flight_state_t current_flight_state = FLIGHT_STATE_PRELAUNCH;
+// Only used by the flight task after init
+static flight_logic_t fl;
+static settings_t active;
+static bool slow_only;
+static bool interrupted;
+static saved_t resume_copy;
+static uint32_t save_count;
+static uint64_t descent_us;
 
-static const char *state_names[] = { "PRELAUNCH", "ARMED", "ASCENT", "DROGUE_OUT", "MAIN_OUT", "LANDED" };
+static uint32_t launch_tick;
+static uint32_t tick_offset; // after a restart the log continues on the clock of before
 
-const char *bean_flight_state_name(flight_state_t state)
+static uint32_t ticks(uint64_t us)
 {
-    if ((unsigned)state >= sizeof(state_names) / sizeof(state_names[0]))
-    {
-        return "UNKNOWN";
-    }
-    return state_names[state];
+    return (uint32_t)(us / FLOG_TICK_US) + tick_offset;
 }
 
-flight_state_t bean_flight_get_state(void)
+bool bean_flight_in_flight(flight_state_t state)
 {
-    return current_flight_state;
+    return state == FLIGHT_STATE_ASCENT || state == FLIGHT_STATE_DESCENT;
 }
 
-static int64_t now_ms(void)
+bool bean_flight_file_active(const char *name)
 {
-    return esp_timer_get_time() / 1000;
+    return recorder_file_active(name);
 }
 
-static bool baro_is_stale(void)
+/* ---------- restart in flight ---------- */
+
+static uint32_t saved_crc(const saved_t *s)
 {
-    return (now_ms() - last_baro_ok_ms) > BARO_FAILSAFE_TIMEOUT;
+    return esp_rom_crc32_le(0x5B, (const uint8_t *)s + sizeof(s->crc), sizeof(*s) - sizeof(s->crc));
 }
 
-static float calculate_acceleration_vector_magnitude(float x, float y, float z)
+static void save_state(void)
 {
-    return sqrtf(x * x + y * y + z * z);
+    saved_t *s     = &saved[++save_count & 1];
+    s->crc         = 0;
+    s->count       = save_count;
+    s->rtc_us      = esp_rtc_get_time_us();
+    s->launch_tick = launch_tick;
+    s->slow_only   = slow_only;
+    s->fl          = fl;
+    s->crc         = saved_crc(s);
 }
 
-static double calculate_height(double pressure, double ref_temperature, double ref_pressure)
-{ // calculate height from pressure, reference temperature and reference pressure at ground level
-    return (ref_temperature / -0.0065) * (pow((pressure / ref_pressure), 0.190263) - 1.0);
+static void forget_state(void)
+{
+    memset(saved, 0, sizeof(saved));
 }
 
-// Track the ground reference until launch so height is measured against fresh pad
-// conditions instead of a single power-on sample
-static void update_ground_reference(void)
+bool bean_flight_interrupted(void)
 {
-    double pressure    = bean_altimeter_get_pressure();
-    double temperature = bean_altimeter_get_temperature() + 273.15;
-    if (reference_pressure <= 0)
-    { // no valid reference yet, take the first sample as-is
-        reference_pressure    = pressure;
-        reference_temperature = temperature;
-        return;
-    }
-    reference_pressure += REFERENCE_EMA_ALPHA * (pressure - reference_pressure);
-    reference_temperature += REFERENCE_EMA_ALPHA * (temperature - reference_temperature);
-}
-
-static void log_state_transition(flight_state_t state)
-{
-    if (flight_ctx == NULL || flight_ctx->data_log_queue == NULL)
+    static bool checked = false;
+    if (checked)
     {
-        return;
+        return interrupted;
     }
-    log_data_t log_data = { .measurement_type  = MEASUREMENT_TYPE_STAGE_TRANSITION,
-                            .timestamp         = (uint32_t)esp_log_timestamp(),
-                            .measurement_value = "" };
-    snprintf(log_data.measurement_value, sizeof(log_data.measurement_value), "%s", bean_flight_state_name(state));
-    xQueueSend(flight_ctx->data_log_queue, &log_data, 1); // Try 1 tick and then give up
-}
-
-esp_err_t bean_flight_goto_state(flight_state_t new_state)
-{
-    ESP_LOGI(TAG,
-             "Trying to transition to state %s from state %s",
-             bean_flight_state_name(new_state),
-             bean_flight_state_name(current_flight_state));
-    // handle any state transition logic here
-    if (new_state == current_flight_state)
+    checked = true;
+    if (esp_reset_reason() != ESP_RST_POWERON && !flight_sim_power_loss())
     {
-        ESP_LOGW(TAG, "Already in state %s", bean_flight_state_name(new_state));
-        return ESP_OK;
-    }
-    else if (new_state == FLIGHT_STATE_PRELAUNCH && current_flight_state != FLIGHT_STATE_ARMED)
-    {
-        ESP_LOGE(TAG, "Can only transition to PRELAUNCH state (disarm) from ARMED state");
-        return ESP_FAIL;
-    }
-    else if (new_state == FLIGHT_STATE_ARMED && current_flight_state != FLIGHT_STATE_PRELAUNCH)
-    {
-        ESP_LOGE(TAG, "Can only transition to ARMED state from PRELAUNCH state");
-        return ESP_FAIL;
-    }
-    else if (new_state == FLIGHT_STATE_ASCENT && current_flight_state != FLIGHT_STATE_ARMED)
-    {
-        ESP_LOGE(TAG, "Can only transition to ASCENT state from ARMED state");
-        return ESP_FAIL;
-    }
-    else if (new_state == FLIGHT_STATE_DROGUE_OUT && current_flight_state != FLIGHT_STATE_ASCENT)
-    {
-        ESP_LOGE(TAG, "Can only transition to DROGUE_OUT state from ASCENT state");
-        return ESP_FAIL;
-    }
-    else if (new_state == FLIGHT_STATE_MAIN_OUT &&
-             ((current_flight_state != FLIGHT_STATE_DROGUE_OUT) && (current_flight_state != FLIGHT_STATE_ASCENT)))
-    {
-        ESP_LOGE(TAG, "Can only transition to MAIN_OUT state from DROGUE_OUT state");
-        return ESP_FAIL;
-    }
-    else if (new_state == FLIGHT_STATE_LANDED && current_flight_state != FLIGHT_STATE_MAIN_OUT)
-    {
-        ESP_LOGE(TAG, "Can only transition to LANDED state from MAIN_OUT state");
-        return ESP_FAIL;
-    }
-
-    if (new_state == FLIGHT_STATE_PRELAUNCH)
-    {
-        launch_counter = 0;
-        apogee_counter = 0;
-        ESP_LOGI(TAG, "Rocket disarmed, waiting to be armed");
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 0, .g = 0, .b = 0 }); // Off
-    }
-    else if (new_state == FLIGHT_STATE_ARMED)
-    {
-        launch_counter = 0;
-        ESP_LOGI(TAG, "Rocket armed, waiting for launch");
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 255, .g = 255, .b = 0 }); // Yellow
-    }
-    else if (new_state == FLIGHT_STATE_ASCENT)
-    {
-        current_height              = 0; //VERY IMPORTANT to reset height and max height on launch
-        current_recorded_max_height = 0; //VERY IMPORTANT to reset height and max height on launch
-        ESP_LOGI(TAG, "Launch detected, rocket ascending");
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 255, .g = 165, .b = 0 }); // Orange
-    }
-    else if (new_state == FLIGHT_STATE_DROGUE_OUT)
-    {
-        ESP_LOGI(TAG, "Drogue decision (log only)");
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 0, .g = 0, .b = 255 }); // Blue
-    }
-    else if (new_state == FLIGHT_STATE_MAIN_OUT)
-    {
-        ESP_LOGI(TAG, "Main decision (log only)");
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 0, .g = 255, .b = 0 }); // Green
-    }
-    else if (new_state == FLIGHT_STATE_LANDED)
-    {
-        //TODO: handle landed state, stop logging?
-        ESP_LOGI(TAG, "Rocket has landed");
-        bean_led_set_color(LED_L1, (led_color_rgb_t){ .r = 255, .g = 0, .b = 255 }); // Magenta
-    }
-    else
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    current_flight_state = new_state;
-    log_state_transition(new_state);
-    ESP_LOGI(TAG, "Transitioned to state %s", bean_flight_state_name(new_state));
-    return ESP_OK;
-}
-
-static esp_err_t bean_flight_process_landed(bean_context_t *ctx)
-{
-    // landed state, do nothing or log data
-    return ESP_OK;
-}
-
-static esp_err_t bean_flight_process_main_out(bean_context_t *ctx)
-{
-    //check for landing conditions, TODO: based on timer and mean altitude over 10 seconds staying withing a range (peak-to-peak)
-    current_height = calculate_height(bean_altimeter_get_pressure(), reference_temperature, reference_pressure);
-    if (current_height < LANDED_HEIGHT_THRESHOLD ||
-        (now_ms() > (apogee_timestamp_ms +
-                     LANDED_TIME_AFTER_MAIN))) //check if height is lower than threshold or time after drogue deployment
-    {
-        bean_flight_goto_state(FLIGHT_STATE_LANDED);
-    }
-    return ESP_OK;
-}
-
-static esp_err_t bean_flight_process_drogue_out(bean_context_t *ctx)
-{
-    //check for altitude treshold to deploy main, based on altimeter reading
-    current_height = calculate_height(bean_altimeter_get_pressure(), reference_temperature, reference_pressure);
-    if (current_height < MAIN_HEIGHT_DEPLOY) //check if height is lower than threshold and time after drogue deployment
-    {
-        bean_flight_goto_state(FLIGHT_STATE_MAIN_OUT);
-        return ESP_OK;
-    }
-    // failsafe: the altimeter stopped delivering data, deploy main on the timer instead of never
-    if (baro_is_stale() && (now_ms() > (apogee_timestamp_ms + MAIN_TIME_AFTER_DROGUE)))
-    {
-        ESP_LOGE(TAG, "Altimeter lost after drogue deployment, failsafe main deployment");
-        bean_flight_goto_state(FLIGHT_STATE_MAIN_OUT);
-    }
-    return ESP_OK;
-}
-
-static esp_err_t bean_flight_process_ascent(bean_context_t *ctx)
-{
-    // check for apogee conditions, alt based & timer as safety
-    current_height = calculate_height(bean_altimeter_get_pressure(), reference_temperature, reference_pressure);
-    if (current_height > current_recorded_max_height) //update max height during flight
-    {
-        current_recorded_max_height = current_height;
-    }
-    if ((current_height < (current_recorded_max_height - APOGEE_HEIGHT_THRESHOLD)) &&
-        (now_ms() >
-         (takeoff_timestamp_ms + APOGEE_MIN_TIME_AFTER_LAUNCH))) //check if height is lower than max height - threshold
-    {
-        apogee_counter++;
-        if (
-          apogee_counter >
-          APOGEE_HEIGHT_COUNT) //check if height is lower than max height - threshold for 10 consecutive readings -> Apogee detected
+        const saved_t *best = NULL;
+        for (int i = 0; i < 2; i++)
         {
-            apogee_timestamp_ms = now_ms(); //take a timestamp for the apogee time, needed for main deployment timing
-#if DUAL_DEPLOYMENT
-            bean_flight_goto_state(FLIGHT_STATE_DROGUE_OUT);
-#else
-            bean_flight_goto_state(FLIGHT_STATE_MAIN_OUT);
-#endif
-            return ESP_OK;
+            if (saved[i].count != 0 && saved[i].crc == saved_crc(&saved[i]) &&
+                (best == NULL || (int32_t)(saved[i].count - best->count) > 0))
+            {
+                best = &saved[i];
+            }
+        }
+        if (best != NULL && esp_rtc_get_time_us() >= best->rtc_us)
+        {
+            resume_copy = *best;
+            interrupted = true;
         }
     }
-    else
-    {
-        apogee_counter = 0;
-    }
-    // failsafe: the altimeter stopped delivering data mid-flight, apogee detection is blind so
-    // deploy once the minimum flight time has passed instead of never
-    if (baro_is_stale() && (now_ms() > (takeoff_timestamp_ms + APOGEE_MIN_TIME_AFTER_LAUNCH)))
-    {
-        ESP_LOGE(TAG, "Altimeter lost during ascent, failsafe deployment");
-        apogee_timestamp_ms = now_ms();
-#if DUAL_DEPLOYMENT
-        bean_flight_goto_state(FLIGHT_STATE_DROGUE_OUT);
-#else
-        bean_flight_goto_state(FLIGHT_STATE_MAIN_OUT);
-#endif
-        return ESP_OK;
-    }
-    vTaskDelay(50 / portTICK_PERIOD_MS);
-
-    return ESP_OK;
+    forget_state(); // a crash loop must not resume the same moment again and again without progress
+    return interrupted;
 }
 
-static esp_err_t bean_flight_process_armed(bean_context_t *ctx)
+/* ---------- settings and status ---------- */
+
+void bean_flight_load_settings(void)
 {
-    if (!(xEventGroupGetBits(ctx->system_event_group) & BEAN_SYSTEM_ARMED))
-    { // disarmed via the web UI, go back to waiting
-        return bean_flight_goto_state(FLIGHT_STATE_PRELAUNCH);
-    }
-
-    update_ground_reference();
-
-    //check for takeoff conditions,accel based
-    float accel_mag =
-      calculate_acceleration_vector_magnitude(get_x_accel_data(), get_y_accel_data(), get_z_accel_data());
-
-    if (accel_mag > LAUNCH_ACCEL_THRESHOLD)
+    settings_t s         = { .logic = flight_logic_default_config(), .fast_hz = 400, .slow_hz = 25 };
+    const cJSON *section = cJSON_GetObjectItem(config_store_get(), "flight");
+    const cJSON *item    = cJSON_GetObjectItem(section, "launch_accel_g");
+    if (cJSON_IsNumber(item))
     {
-        ESP_LOGI(TAG, "Launch acceleration detected: %f g", accel_mag);
-        launch_counter++;
-        if (launch_counter > LAUNCH_ACCEL_COUNT)
+        s.logic.launch_accel_g = (float)item->valuedouble;
+    }
+    item = cJSON_GetObjectItem(section, "imu_fast_hz");
+    if (cJSON_IsNumber(item) && item->valueint > 0 && SAMPLE_HZ % item->valueint == 0)
+    {
+        s.fast_hz = item->valueint;
+    }
+    item = cJSON_GetObjectItem(section, "imu_slow_hz");
+    if (cJSON_IsNumber(item) && item->valueint > 0 && SAMPLE_HZ % item->valueint == 0)
+    {
+        s.slow_hz = item->valueint;
+    }
+    s.auto_arm = cJSON_IsTrue(cJSON_GetObjectItem(section, "auto_arm_on_boot"));
+    taskENTER_CRITICAL(&lock);
+    settings = s;
+    taskEXIT_CRITICAL(&lock);
+}
+
+void bean_flight_get_status(bean_flight_status_t *out)
+{
+    recorder_stats_t rec;
+    recorder_get_stats(&rec);
+    taskENTER_CRITICAL(&lock);
+    *out = status;
+    taskEXIT_CRITICAL(&lock);
+    out->dropped_records = rec.dropped;
+    if (rec.write_failed)
+    {
+        out->problems |= BEAN_FAULT_STORAGE;
+    }
+}
+
+void bean_flight_problem_text(uint32_t problems, char *text, size_t size)
+{
+    static const struct
+    {
+        uint32_t bit;
+        const char *text;
+    } names[] = {
+        { BEAN_FAULT_IMU, "accelerometer or gyroscope not working" },
+        { BEAN_FAULT_BARO, "barometer not working" },
+        { BEAN_FAULT_STORAGE, "storage not working" },
+        { BEAN_FAULT_BATTERY, "battery below 3.5 V" },
+        { BEAN_FAULT_SPACE, "less than 150 kB free, delete flights" },
+        { BEAN_FAULT_GROUND, "ground level not ready, wait a few seconds and keep the rocket still" },
+        { BEAN_WARN_SPACE, "less than 1.2 MB free, a very long flight may not fit" },
+        { BEAN_WARN_TILT, "more than 20 degrees from vertical" },
+    };
+    size_t n = 0;
+    text[0]  = '\0';
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if ((problems & names[i].bit) && n < size)
         {
-            ESP_LOGI(TAG, "YEET!");
-            takeoff_timestamp_ms = now_ms(); //take a timestamp for the takeoff time, needed for apogee detection
-            bean_flight_goto_state(FLIGHT_STATE_ASCENT);
-            return ESP_OK;
+            n += snprintf(text + n, size - n, "%s%s", n > 0 ? "; " : "", names[i].text);
         }
     }
+}
+
+/* ---------- flight task ---------- */
+
+static bool IRAM_ATTR on_timer(gptimer_handle_t timer, const gptimer_alarm_event_data_t *event, void *arg)
+{
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(flight_task_handle, &woken);
+    return woken == pdTRUE;
+}
+
+static esp_err_t start_timer(void)
+{ // called from the flight task, so the interrupt runs on its core
+    gptimer_handle_t timer;
+    const gptimer_config_t config = {
+        .clk_src       = GPTIMER_CLK_SRC_DEFAULT,
+        .direction     = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000,
+    };
+    const gptimer_alarm_config_t alarm = {
+        .alarm_count                = 1000000 / SAMPLE_HZ,
+        .flags.auto_reload_on_alarm = true,
+    };
+    const gptimer_event_callbacks_t callbacks = { .on_alarm = on_timer };
+    ESP_RETURN_ON_ERROR(gptimer_new_timer(&config, &timer), TAG, "timer");
+    ESP_RETURN_ON_ERROR(gptimer_set_alarm_action(timer, &alarm), TAG, "timer alarm");
+    ESP_RETURN_ON_ERROR(gptimer_register_event_callbacks(timer, &callbacks, NULL), TAG, "timer callback");
+    ESP_RETURN_ON_ERROR(gptimer_enable(timer), TAG, "timer enable");
+    return gptimer_start(timer);
+}
+
+static void start_recording(uint64_t now, uint8_t flags)
+{
+    if (!(flags & 1))
+    {
+        launch_tick = ticks(now) - (uint32_t)((now - fl.launch_us) / FLOG_TICK_US);
+    }
+    flog_header_t h = {
+        .mounting        = (int8_t)((fl.config.long_axis + 1) * (fl.axis_sign < 0 ? -1 : 1)),
+        .flags           = (uint8_t)(flags | (slow_only ? 2 : 0)),
+        .accel_lsb       = bean_imu_accel_lsb(),
+        .gyro_lsb        = bean_imu_gyro_lsb() * DEG,
+        .ground_pressure = fl.ground_pressure,
+        .launch_time     = launch_tick,
+        .fast_hz         = (uint16_t)active.fast_hz,
+        .slow_hz         = (uint16_t)active.slow_hz,
+        .launch_accel_g  = fl.config.launch_accel_g,
+    };
+    strlcpy(h.firmware, esp_app_get_description()->version, sizeof(h.firmware));
+    esp_read_mac(h.device_id, ESP_MAC_WIFI_STA);
+    recorder_start(&h, ticks(now) - PRE_LAUNCH_US / FLOG_TICK_US);
+}
+
+static void handle_event(uint64_t now)
+{
+    const flight_event_t *e = &fl.event;
+    uint8_t record[FLOG_MAX_RECORD];
+    bool state_change = e->type == FLIGHT_EVENT_STATE;
+
+    if (state_change && e->to == FLIGHT_STATE_ARMED)
+    {
+        recorder_prepare();
+    }
+    else if (state_change && e->to == FLIGHT_STATE_PRELAUNCH)
+    {
+        recorder_discard();
+    }
+    recorder_put(record, flog_event(record, ticks(now), e));
+    if (!state_change)
+    {
+        return;
+    }
+    if (e->reason == FLIGHT_REASON_RESTART)
+    {
+        start_recording(now, 1);
+    }
+    else if (e->to == FLIGHT_STATE_LAUNCH)
+    {
+        start_recording(now, 0);
+    }
+    else if (e->to == FLIGHT_STATE_DESCENT)
+    {
+        descent_us = now;
+    }
+    else if (e->to == FLIGHT_STATE_LANDED)
+    {
+        recorder_finish();
+    }
+    if (e->to == FLIGHT_STATE_PRELAUNCH || e->to == FLIGHT_STATE_ARMED || e->to == FLIGHT_STATE_LANDED)
+    {
+        forget_state();
+    }
     else
     {
-        launch_counter = 0;
+        save_state();
     }
-
-    return ESP_OK;
-}
-
-static esp_err_t bean_flight_process_prelaunch(bean_context_t *ctx)
-{
-    update_ground_reference();
-    // arming is an explicit decision made via the web UI, never a timer
-    EventBits_t bits =
-      xEventGroupWaitBits(ctx->system_event_group, BEAN_SYSTEM_ARMED, pdFALSE, pdTRUE, pdMS_TO_TICKS(1000));
-    if (bits & BEAN_SYSTEM_ARMED)
+    if (e->to == FLIGHT_STATE_ARMED)
     {
-        bean_flight_goto_state(FLIGHT_STATE_ARMED);
+        xEventGroupSetBits(context->system_event_group, BEAN_SYSTEM_ARMED);
     }
-    return ESP_OK;
+    else if (e->to == FLIGHT_STATE_PRELAUNCH || e->to == FLIGHT_STATE_LANDED)
+    {
+        xEventGroupClearBits(context->system_event_group, BEAN_SYSTEM_ARMED);
+    }
+    recorder_note("%s -> %s (%s), %.1f m, max %.1f m",
+                  flight_logic_state_name(e->from),
+                  flight_logic_state_name(e->to),
+                  flight_logic_reason_name(e->reason),
+                  e->height,
+                  fl.max_height);
 }
 
-esp_err_t log_measurements(bean_context_t *ctx)
+static void handle_request(uint64_t now)
 {
-    uint32_t timestamp  = (uint32_t)esp_log_timestamp();
-    log_data_t log_data = { .measurement_type  = MEASUREMENT_TYPE_ACCELERATION_X,
-                            .timestamp         = timestamp,
-                            .measurement_value = "" };
-    snprintf(log_data.measurement_value, sizeof(log_data.measurement_value), "%f", get_x_accel_data());
-    xQueueSend(ctx->data_log_queue, &log_data, 1); // Try 1 tick and then give up
+    request_t r = request;
+    if (r == REQUEST_NONE)
+    {
+        return;
+    }
+    bool event = false;
+    if (r == REQUEST_DISARM && fl.state == FLIGHT_STATE_LANDED)
+    { // Ready for the next flight: measure the pad from zero
+        flight_logic_init(&fl, &active.logic);
+    }
+    else if (r == REQUEST_DISARM)
+    {
+        event = flight_logic_disarm(&fl);
+    }
+    else if (fl.state == FLIGHT_STATE_PRELAUNCH)
+    {
+        taskENTER_CRITICAL(&lock);
+        active                = settings;
+        status.longest_gap_us = status.missed_samples = 0;
+        taskEXIT_CRITICAL(&lock);
+        fl.config = active.logic;
+        slow_only = r == REQUEST_ARM_SLOW;
+        event     = flight_logic_arm(&fl);
+    }
+    if (event)
+    {
+        handle_event(now);
+    }
+    taskENTER_CRITICAL(&lock);
+    request      = REQUEST_NONE;
+    status.state = fl.state;
+    taskEXIT_CRITICAL(&lock);
+}
 
-    log_data.measurement_type = MEASUREMENT_TYPE_ACCELERATION_Y;
-    snprintf(log_data.measurement_value, sizeof(log_data.measurement_value), "%f", get_y_accel_data());
-    xQueueSend(ctx->data_log_queue, &log_data, 1); // Try 1 tick and then give up
+static bool log_fast(uint64_t now)
+{
+    switch (fl.state)
+    {
+    case FLIGHT_STATE_ARMED:
+        return !slow_only;
+    case FLIGHT_STATE_LAUNCH:
+    case FLIGHT_STATE_ASCENT:
+        return !slow_only && now - fl.launch_us < FAST_LIMIT_US;
+    case FLIGHT_STATE_DESCENT:
+        return !slow_only && now - descent_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
+    default:
+        return false;
+    }
+}
 
-    log_data.measurement_type = MEASUREMENT_TYPE_ACCELERATION_Z;
-    snprintf(log_data.measurement_value, sizeof(log_data.measurement_value), "%f", get_z_accel_data());
-    xQueueSend(ctx->data_log_queue, &log_data, 1); // Try 1 tick and then give up
+static bool try_read(int *failures, uint32_t n)
+{ // false: skip this read
+    return *failures < SENSOR_FAILED || n % SENSOR_RETRY == 0;
+}
 
-    return ESP_OK;
+static float pad_tilt_deg(const float a[3])
+{
+    float norm = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    return norm < 1.0f ? 0.0f : acosf(fminf(1.0f, fabsf(a[fl.config.long_axis]) / norm)) / DEG;
 }
 
 static void flight_task(void *arg)
 {
-    bean_context_t *ctx = (bean_context_t *)arg;
+    const float accel_lsb = bean_imu_accel_lsb(), gyro_lsb = bean_imu_gyro_lsb() * DEG;
+    const bool imu_present = ((uint32_t)(uintptr_t)arg & 1) != 0, baro_present = ((uint32_t)(uintptr_t)arg & 2) != 0;
+    int imu_failures = imu_present ? 0 : SENSOR_FAILED, baro_failures = baro_present ? 0 : SENSOR_FAILED;
+    int32_t sum_a[3] = { 0 }, sum_g[3] = { 0 };
+    int in_sum     = 0;
+    bool saturated = false;
+    uint32_t n = 0, run = 0, logged_drops = 0;
+    uint64_t last = 0;
+    uint8_t record[FLOG_MAX_RECORD];
+
+    flight_logic_init(&fl, &active.logic);
+    if (interrupted)
+    {
+        uint64_t now = (uint64_t)esp_timer_get_time();
+        fl           = resume_copy.fl;
+        slow_only    = resume_copy.slow_only;
+        save_count   = resume_copy.count;
+        descent_us   = now; // log fast again for a moment when the reset came after apogee
+        if (flight_logic_resume(&fl, now, (esp_rtc_get_time_us() - resume_copy.rtc_us) / 1e6f))
+        {
+            launch_tick = resume_copy.launch_tick;
+            tick_offset = launch_tick - (ticks(now) - (uint32_t)((now - fl.launch_us) / FLOG_TICK_US));
+            handle_event(now);
+        }
+        else
+        {
+            flight_logic_init(&fl, &active.logic);
+        }
+    }
+    if (start_timer() != ESP_OK)
+    {
+        ESP_LOGE(TAG, "No sample timer, the device cannot fly");
+        taskENTER_CRITICAL(&lock);
+        status.problems |= BEAN_FAULT_IMU | BEAN_FAULT_BARO;
+        taskEXIT_CRITICAL(&lock);
+        vTaskDelete(NULL);
+    }
+
     while (1)
     {
-        // The flight task owns its sensor reads: deployment decisions must never
-        // depend on another task (e.g. the web UI sampler) polling for us
-        bean_imu_update_accel();
-        if (bean_altimeter_update() == ESP_OK)
+        uint32_t steps = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        uint64_t now   = (uint64_t)esp_timer_get_time();
+        if (steps == 0)
         {
-            last_baro_ok_ms = now_ms();
+            continue;
+        }
+        uint32_t before = n;
+        n += steps; // missed samples count too, so the logic keeps running at 100 Hz
+
+        bool fast       = log_fast(now);
+        bool recordable = fl.state != FLIGHT_STATE_PRELAUNCH && fl.state != FLIGHT_STATE_LANDED;
+        int16_t a[3], g[3];
+        if (imu_present && try_read(&imu_failures, n))
+        {
+            if (bean_imu_read_raw(a, g) == ESP_OK)
+            {
+                imu_failures = 0;
+                flight_sim_imu(now, accel_lsb, gyro_lsb, a, g);
+                for (int i = 0; i < 3; i++)
+                {
+                    sum_a[i] += a[i];
+                    sum_g[i] += g[i];
+                }
+                in_sum++;
+                int long_raw = a[fl.config.long_axis];
+                saturated |= long_raw >= FLOG_SATURATED || long_raw <= -FLOG_SATURATED;
+                uint32_t divider = SAMPLE_HZ / (uint32_t)(fast ? active.fast_hz : active.slow_hz);
+                if (recordable && n / divider != before / divider)
+                {
+                    recorder_put(record, flog_imu(record, ticks(now), a, g));
+                }
+            }
+            else if (imu_failures < SENSOR_FAILED)
+            {
+                imu_failures++;
+            }
         }
 
-        switch (current_flight_state)
+        if (n / SAMPLES_PER_RUN != before / SAMPLES_PER_RUN)
         {
-        case FLIGHT_STATE_PRELAUNCH:
-            bean_flight_process_prelaunch(ctx);
-            break;
-        case FLIGHT_STATE_ARMED:
-            bean_flight_process_armed(ctx);
-            break;
-        case FLIGHT_STATE_ASCENT:
-            bean_flight_process_ascent(ctx);
-            break;
-        case FLIGHT_STATE_DROGUE_OUT:
-            bean_flight_process_drogue_out(ctx);
-            break;
-        case FLIGHT_STATE_MAIN_OUT:
-            bean_flight_process_main_out(ctx);
-            break;
-        case FLIGHT_STATE_LANDED:
-            bean_flight_process_landed(ctx);
-            break;
-        default:
-            break;
+            flight_sample_t s = { .time_us = now, .accel_saturated = saturated };
+            s.accel_valid = s.gyro_valid = in_sum > 0;
+            for (int i = 0; i < 3 && in_sum > 0; i++)
+            {
+                s.accel[i] = sum_a[i] * accel_lsb / in_sum;
+                s.gyro[i]  = sum_g[i] * gyro_lsb / in_sum;
+            }
+            memset(sum_a, 0, sizeof(sum_a));
+            memset(sum_g, 0, sizeof(sum_g));
+            in_sum    = 0;
+            saturated = false;
+
+            float temperature = 0;
+            run++;
+            if (baro_present && try_read(&baro_failures, run))
+            {
+                if (bean_altimeter_update() == ESP_OK)
+                {
+                    baro_failures = 0;
+                    s.baro_valid  = true;
+                    s.pressure    = (float)bean_altimeter_get_pressure();
+                    temperature   = (float)bean_altimeter_get_temperature();
+                    flight_sim_baro(now, &s.pressure);
+                    if (recordable && (fast || run % BARO_SLOW_RUNS == 0))
+                    {
+                        recorder_put(record, flog_baro(record, ticks(now), s.pressure, temperature));
+                    }
+                }
+                else if (baro_failures < SENSOR_FAILED)
+                {
+                    baro_failures++;
+                }
+            }
+
+            if (flight_logic_step(&fl, &s))
+            {
+                handle_event(now);
+            }
+            handle_request(now);
+
+            if (recordable && run % ESTIMATE_RUNS == 0)
+            {
+                recorder_put(record, flog_estimate(record, ticks(now), &fl));
+                recorder_stats_t rec;
+                recorder_get_stats(&rec);
+                if (rec.dropped != logged_drops)
+                { // LOG-04: losses are visible in the log
+                    recorder_put(record, flog_dropped(record, ticks(now), rec.dropped));
+                    logged_drops = rec.dropped;
+                }
+                if (fl.state >= FLIGHT_STATE_LAUNCH && fl.state != FLIGHT_STATE_LANDED)
+                {
+                    save_state();
+                }
+            }
+            if (recordable && run % BATTERY_RUNS == 0)
+            {
+                recorder_put(record, flog_battery(record, ticks(now), bean_battery_get_voltage_mv()));
+            }
+
+            uint32_t problems = (imu_failures >= SENSOR_FAILED ? BEAN_FAULT_IMU : 0) |
+                                (baro_failures >= SENSOR_FAILED ? BEAN_FAULT_BARO : 0) |
+                                (fl.ground_pressure <= 0.0f || !fl.attitude_ok ? BEAN_FAULT_GROUND : 0);
+            bool on_pad = fl.state <= FLIGHT_STATE_ARMED;
+            float tilt  = on_pad ? pad_tilt_deg(s.accel) : flight_logic_tilt_deg(&fl);
+            problems |= on_pad && tilt > TILT_WARN_DEG ? BEAN_WARN_TILT : 0;
+            taskENTER_CRITICAL(&lock);
+            status.state = fl.state;
+            if (s.accel_valid)
+            {
+                memcpy(status.accel, s.accel, sizeof(status.accel));
+                memcpy(status.gyro, s.gyro, sizeof(status.gyro));
+                status.tilt_deg = tilt;
+            }
+            if (s.baro_valid)
+            {
+                status.pressure    = s.pressure;
+                status.temperature = temperature;
+            }
+            status.height     = on_pad && s.baro_valid && fl.ground_pressure > 0.0f
+                                  ? flight_logic_altitude(s.pressure, fl.ground_pressure)
+                                  : fl.h;
+            status.velocity   = on_pad ? 0.0f : fl.v;
+            status.max_height = fl.max_height;
+            status.slow_only  = slow_only;
+            // The service task owns the other bits
+            const uint32_t mine = BEAN_FAULT_IMU | BEAN_FAULT_BARO | BEAN_FAULT_GROUND | BEAN_WARN_TILT;
+            status.problems     = (status.problems & ~mine) | problems;
+            taskEXIT_CRITICAL(&lock);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10)); // run every 10ms // about 1 tick
+        taskENTER_CRITICAL(&lock);
+        if (last != 0 && now - last > status.longest_gap_us)
+        {
+            status.longest_gap_us = (uint32_t)(now - last);
+        }
+        status.missed_samples += steps - 1;
+        taskEXIT_CRITICAL(&lock);
+        last = now;
     }
 }
 
-esp_err_t bean_flight_init(bean_context_t *ctx)
+/* ---------- arming ---------- */
+
+static void update_slow_problems(void)
+{ // reads the file system, so never from the flight task
+    uint32_t free_kb  = bean_storage_free_kb();
+    int mv            = bean_battery_get_voltage_mv();
+    uint32_t problems = (bean_storage_ok() ? 0 : BEAN_FAULT_STORAGE) | (mv < BATTERY_MIN_MV ? BEAN_FAULT_BATTERY : 0) |
+                        (free_kb < FREE_REFUSE_KB ? BEAN_FAULT_SPACE : 0) |
+                        (free_kb < FREE_WARN_KB ? BEAN_WARN_SPACE : 0);
+    const uint32_t mine = BEAN_FAULT_STORAGE | BEAN_FAULT_BATTERY | BEAN_FAULT_SPACE | BEAN_WARN_SPACE;
+    taskENTER_CRITICAL(&lock);
+    status.free_kb  = free_kb;
+    status.problems = (status.problems & ~mine) | problems;
+    taskEXIT_CRITICAL(&lock);
+}
+
+static esp_err_t send_request(request_t r, flight_state_t expected)
 {
-    ESP_LOGI(TAG, "Initializing Bean Flight");
-    flight_ctx = ctx;
-
-    if (bean_altimeter_update() == ESP_OK)
+    taskENTER_CRITICAL(&lock);
+    request = r;
+    taskEXIT_CRITICAL(&lock);
+    for (int i = 0; i < 20 && request != REQUEST_NONE; i++)
     {
-        last_baro_ok_ms = now_ms();
-        update_ground_reference();
-        ESP_LOGI(TAG, "Reference pressure: %f Pa", reference_pressure);
-        ESP_LOGI(TAG, "Reference temperature: %f K", reference_temperature);
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    else
-    { // don't fail the whole boot over this, the reference converges once reads succeed
-        ESP_LOGW(TAG, "Initial altimeter read failed, ground reference not yet valid");
-    }
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    return request == REQUEST_NONE && s.state == expected ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
 
-    xTaskCreatePinnedToCore(
-      &flight_task, "flight_task", 1024 * 4, (void *)ctx, FLIGHT_TASK_PRIORITY, &flight_task_handle, FLIGHT_TASK_CORE);
-
-    if (flight_task_handle == NULL)
+static esp_err_t arm(const char *who, uint32_t accepted)
+{
+    update_slow_problems();
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    if (s.state != FLIGHT_STATE_PRELAUNCH)
     {
-        ESP_LOGE(TAG, "Failed to create flight task");
-        return ESP_FAIL;
+        return ESP_ERR_INVALID_STATE;
     }
-    return ESP_OK;
+    uint32_t faults = s.problems & BEAN_FAULT_MASK & ~accepted;
+    esp_err_t err   = ESP_FAIL;
+    if (faults == 0)
+    {
+        err = send_request(s.problems & BEAN_FAULT_SPACE ? REQUEST_ARM_SLOW : REQUEST_ARM, FLIGHT_STATE_ARMED);
+    }
+    taskENTER_CRITICAL(&lock);
+    bool first     = !status.refused;
+    status.refused = err != ESP_OK;
+    taskEXIT_CRITICAL(&lock);
+
+    char text[200];
+    bean_flight_problem_text(faults != 0 ? faults : s.problems, text, sizeof(text));
+    if (err == ESP_OK)
+    {
+        ESP_LOGI(TAG, "Armed by %s. %s", who, text);
+        recorder_note("armed by %s. %s", who, text);
+    }
+    else if (first)
+    {
+        ESP_LOGW(TAG, "Arming by %s refused: %s", who, text);
+        recorder_note("arming refused: %s", text);
+    }
+    return err;
+}
+
+esp_err_t bean_flight_arm(const char *who)
+{
+    return arm(who, 0);
+}
+
+esp_err_t bean_flight_disarm(const char *who)
+{
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    taskENTER_CRITICAL(&lock);
+    status.refused = false;
+    taskEXIT_CRITICAL(&lock);
+    if (s.state == FLIGHT_STATE_PRELAUNCH)
+    {
+        return ESP_OK;
+    }
+    if (bean_flight_in_flight(s.state))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    ESP_LOGI(TAG, "Disarmed by %s", who);
+    return send_request(REQUEST_DISARM, FLIGHT_STATE_PRELAUNCH);
+}
+
+// Slow checks and automatic arming
+static void service_task(void *arg)
+{
+    float mean[STABLE_SECONDS] = { 0 };
+    int seconds                = 0;
+    bool auto_arm              = settings.auto_arm; // ARM-02: once per boot, so disarming stays disarmed
+    while (1)
+    {
+        float sum = 0;
+        for (int i = 0; i < 20; i++)
+        {
+            bean_flight_status_t s;
+            bean_flight_get_status(&s);
+            sum += s.pressure / 20;
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        bean_flight_status_t s;
+        bean_flight_get_status(&s);
+        if (s.state == FLIGHT_STATE_LAUNCH || bean_flight_in_flight(s.state))
+        {
+            auto_arm = false;
+            continue; // leave the flash to the recorder
+        }
+        if (s.state != FLIGHT_STATE_ARMED)
+        { // once armed, the space is reserved and no longer counts as free
+            update_slow_problems();
+        }
+        mean[seconds++ % STABLE_SECONDS] = sum;
+        if (!auto_arm || seconds < STABLE_SECONDS)
+        {
+            continue;
+        }
+        if (s.state != FLIGHT_STATE_PRELAUNCH)
+        {
+            auto_arm = false;
+            continue;
+        }
+        float low = mean[0], high = mean[0];
+        for (int i = 1; i < STABLE_SECONDS; i++)
+        {
+            low  = fminf(low, mean[i]);
+            high = fmaxf(high, mean[i]);
+        }
+        if (high - low < STABLE_PA && !(s.problems & BEAN_FAULT_GROUND) && arm("auto", BEAN_FAULT_SPACE) == ESP_OK)
+        {
+            auto_arm = false;
+        }
+    }
+}
+
+esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok)
+{
+    context = ctx;
+    bean_flight_load_settings();
+    active          = settings;
+    status.problems = BEAN_FAULT_GROUND;
+    if (recorder_init(interrupted) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "No recorder: flights are not logged");
+    }
+    uintptr_t sensors = (imu_ok ? 1 : 0) | (baro_ok ? 2 : 0);
+    ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(flight_task,
+                                                "flight_task",
+                                                6144,
+                                                (void *)sensors,
+                                                FLIGHT_TASK_PRIORITY,
+                                                &flight_task_handle,
+                                                FLIGHT_TASK_CORE) == pdPASS,
+                        ESP_FAIL,
+                        TAG,
+                        "Failed to create flight task");
+    ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(service_task, "flight_service", 5120, NULL, 2, NULL, 0) == pdPASS,
+                        ESP_FAIL,
+                        TAG,
+                        "Failed to create service task");
+    flight_sim_init();
+    return bean_signals_start();
 }

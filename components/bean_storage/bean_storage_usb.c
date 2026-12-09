@@ -50,7 +50,7 @@ esp_err_t bean_storage_usb_init(wl_handle_t s_wl_handle)
         .mount_point                          = TINYUSB_MSC_STORAGE_MOUNT_USB,
         .fat_fs.base_path                     = STORAGE_BASE_PATH,
         .fat_fs.config.max_files              = 5,
-        .fat_fs.config.format_if_mount_failed = true,
+        .fat_fs.config.format_if_mount_failed = false,
         .fat_fs.config.allocation_unit_size   = CONFIG_WL_SECTOR_SIZE,
     };
 

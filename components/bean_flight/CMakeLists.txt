@@ -1,4 +1,12 @@
-set(priv_requires "bean_context" "esp_driver_gpio" "freertos" "bean_IMU" "bean_LED" "bean_altimeter" "esp_timer")
-idf_component_register(SRCS "bean_flight.c" "flight_logic.c" "flight_log.c"
+set(priv_requires "freertos" "bean_IMU" "bean_LED" "bean_beep" "bean_altimeter" "bean_battery" "bean_storage"
+                  "esp_timer" "esp_driver_gptimer" "esp_hw_support" "esp_rom" "esp_partition" "esp_app_format" "hal")
+idf_component_register(SRCS "bean_flight.c" "bean_signals.c" "flight_logic.c" "flight_log.c" "flight_recorder.c"
+                            "flight_sim.c"
                     INCLUDE_DIRS "include"
+                    REQUIRES "bean_context"
                     PRIV_REQUIRES ${priv_requires})
+
+# Bench test only, see flight_sim.h
+if(BEAN_FLIGHT_SIM)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE BEAN_FLIGHT_SIM=1)
+endif()

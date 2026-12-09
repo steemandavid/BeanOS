@@ -3,11 +3,9 @@
 #include "bean_webui_http.h"
 #include "bean_webui_ws.h"
 #include "bean_battery.h"
-#include "bean_beep.h"
 #include "bean_bits.h"
-#include "bean_led.h"
+#include "bean_flight.h"
 #include "bean_storage.h"
-#include "bean_storage_logger.h"
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_check.h"
@@ -15,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "flight_log.h"
 
 #define WEBUI_HTTPD_STACK  8192
 #define WEBUI_DL_CHUNK     2048
@@ -56,14 +55,25 @@ static esp_err_t send_status_json(httpd_req_t *req)
 {
     set_cors(req);
     EventBits_t bits = xEventGroupGetBits(bean_ctx->system_event_group);
-    bool armed       = (bits & BEAN_SYSTEM_ARMED) != 0;
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    char problems[320];
+    bean_flight_problem_text(s.problems, problems, sizeof(problems));
 
     cJSON *root = cJSON_CreateObject();
     if (root == NULL)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
-    cJSON_AddBoolToObject(root, "armed", armed);
-    // Placeholder until the flight-state machine exists; the key is stable
-    cJSON_AddStringToObject(root, "flight_state", armed ? "armed" : "pre_launch");
+    cJSON_AddBoolToObject(root, "armed", s.state == FLIGHT_STATE_ARMED);
+    cJSON_AddStringToObject(root, "flight_state", flight_logic_state_name(s.state));
+    cJSON_AddBoolToObject(root, "ready", (s.problems & BEAN_FAULT_MASK) == 0);
+    cJSON_AddStringToObject(root, "problems", problems);
+    cJSON_AddStringToObject(root, "config_warnings", config_store_warnings());
+    cJSON_AddBoolToObject(root, "slow_only", s.slow_only);
+    cJSON_AddNumberToObject(root, "free_kb", s.free_kb);
+    cJSON_AddNumberToObject(root, "max_height_m", (int)(s.max_height + 0.5f));
+    cJSON_AddNumberToObject(root, "longest_gap_us", s.longest_gap_us);
+    cJSON_AddNumberToObject(root, "missed_samples", s.missed_samples);
+    cJSON_AddNumberToObject(root, "dropped_records", s.dropped_records);
     cJSON_AddNumberToObject(root, "battery_mv", bean_battery_get_voltage_mv());
     cJSON_AddBoolToObject(root, "usb_powered", (bits & BEAN_SYSTEM_USB_POWERED) != 0);
     cJSON_AddBoolToObject(root, "charging", (bits & BEAN_SYSTEM_BATTERY_CHARGING) != 0);
@@ -87,53 +97,68 @@ static esp_err_t h_status(httpd_req_t *req)
     return send_status_json(req);
 }
 
-// Arm/disarm must be observable on the device itself, not only in the UI:
-// LED2 shows the arm state, the buzzer confirms, and the event log records it.
-static void arm_feedback(bool armed_now)
+static esp_err_t send_conflict(httpd_req_t *req, const char *text)
 {
-    bean_led_set_color(LED_L2, armed_now ? (led_color_rgb_t){ 255, 255, 0 } : (led_color_rgb_t){ 0, 0, 0 });
-    bean_beep_sound(armed_now ? NOTE_A5 : NOTE_E4, 150);
-
-    event_data_t evt = { .event_id   = armed_now ? BEAN_EVENT_ARMED : BEAN_EVENT_DISARMED,
-                         .timestamp  = esp_log_timestamp(),
-                         .event_data = strdup(armed_now ? "armed via web UI" : "disarmed via web UI") };
-    if (xQueueSend(bean_ctx->event_queue, &evt, pdMS_TO_TICKS(100)) != pdPASS)
-    {
-        free(evt.event_data);
-        ESP_LOGW(TAG, "Failed to enqueue arm event for the event log");
-    }
+    set_cors(req);
+    char json[400];
+    snprintf(json, sizeof(json), "{\"error\":\"%s\"}", text);
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t h_arm(httpd_req_t *req)
 {
-    xEventGroupSetBits(bean_ctx->system_event_group, BEAN_SYSTEM_ARMED);
-    ESP_LOGI(TAG, "Armed via web UI");
-    arm_feedback(true);
-    return send_status_json(req);
+    esp_err_t err = bean_flight_arm("web");
+    if (err == ESP_OK)
+        return send_status_json(req);
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    char text[320] = "not possible in this flight state";
+    if (err == ESP_FAIL)
+        bean_flight_problem_text(s.problems & BEAN_FAULT_MASK, text, sizeof(text));
+    return send_conflict(req, text);
 }
 
 static esp_err_t h_disarm(httpd_req_t *req)
 {
-    xEventGroupClearBits(bean_ctx->system_event_group, BEAN_SYSTEM_ARMED);
-    ESP_LOGI(TAG, "Disarmed via web UI");
-    arm_feedback(false);
+    if (bean_flight_disarm("web") != ESP_OK)
+        return send_conflict(req, "not possible in this flight state");
     return send_status_json(req);
+}
+
+static bool on_ground(void)
+{
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    return s.state == FLIGHT_STATE_PRELAUNCH || s.state == FLIGHT_STATE_LANDED;
+}
+
+static bool has_extension(const char *name, const char *extension)
+{
+    const char *dot = strrchr(name, '.');
+    return dot != NULL && strcasecmp(dot, extension) == 0;
+}
+
+// Flights, the event list and logs of older firmware. Never conf.json, which holds passwords
+static bool is_log(const char *name)
+{
+    return (strncasecmp(name, "flight_", 7) == 0 && has_extension(name, ".bin")) ||
+           (strncasecmp(name, "log_", 4) == 0 && has_extension(name, ".csv")) || strcasecmp(name, "events.txt") == 0 ||
+           strcasecmp(name, "events.old") == 0;
 }
 
 static void logs_list_cb(const char *name, size_t size, void *arg)
 {
     cJSON *files = (cJSON *)arg;
-    if (strncmp(name, "log_", 4) != 0)
-        return;
-    const char *ext = strrchr(name, '.');
-    if (ext == NULL || strcasecmp(ext, ".csv") != 0)
+    if (!is_log(name))
         return;
     cJSON *file = cJSON_CreateObject();
     if (file == NULL)
         return;
     cJSON_AddStringToObject(file, "name", name);
     cJSON_AddNumberToObject(file, "size", size);
-    cJSON_AddBoolToObject(file, "active", storage_logger_file_in_use(name));
+    cJSON_AddBoolToObject(file, "active", bean_flight_file_active(name));
     cJSON_AddItemToArray(files, file);
 }
 
@@ -184,6 +209,8 @@ static esp_err_t h_config_get(httpd_req_t *req)
 static esp_err_t h_config_post(httpd_req_t *req)
 {
     set_cors(req);
+    if (!on_ground())
+        return send_conflict(req, "disarm first");
     if (req->content_len == 0 || req->content_len > WEBUI_CONFIG_BODY_MAX)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body missing or too large");
 
@@ -214,19 +241,21 @@ static esp_err_t h_config_post(httpd_req_t *req)
 
     if (result.config_changed && storage_save_config() != ESP_OK)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "failed to persist config");
+    bean_flight_load_settings();
     ESP_LOGI(TAG,
              "Config updated via web UI: %d updated, %d ignored, %d type mismatches",
              result.items_updated,
              result.items_ignored,
              result.type_mismatches);
 
-    char resp[96];
+    char resp[128];
     snprintf(resp,
              sizeof(resp),
-             "{\"updated\":%d,\"ignored\":%d,\"type_mismatches\":%d}",
+             "{\"updated\":%d,\"ignored\":%d,\"type_mismatches\":%d,\"out_of_range\":%d}",
              result.items_updated,
              result.items_ignored,
-             result.type_mismatches);
+             result.type_mismatches,
+             result.out_of_range);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
 }
@@ -240,6 +269,8 @@ static void reboot_timer_cb(void *arg)
 static esp_err_t h_reboot(httpd_req_t *req)
 {
     set_cors(req);
+    if (!on_ground())
+        return send_conflict(req, "disarm first");
     ESP_LOGI(TAG, "Reboot requested via web UI");
     httpd_resp_set_type(req, "application/json");
     esp_err_t ret = httpd_resp_send(req, "{\"rebooting\":true}", HTTPD_RESP_USE_STRLEN);
@@ -269,7 +300,12 @@ static esp_err_t get_validated_name(httpd_req_t *req, char *name, size_t name_si
         if (!isalnum((unsigned char)c) && c != '.' && c != '_' && c != '-')
             return ESP_FAIL;
     }
-    return ESP_OK;
+    return is_log(name) ? ESP_OK : ESP_FAIL;
+}
+
+static bool send_csv(const char *text, size_t length, void *arg)
+{
+    return httpd_resp_send_chunk((httpd_req_t *)arg, text, length) == ESP_OK;
 }
 
 static esp_err_t h_log_download(httpd_req_t *req)
@@ -285,14 +321,40 @@ static esp_err_t h_log_download(httpd_req_t *req)
     if (f == NULL)
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such log");
 
+    // ?format=csv converts a flight to the same CSV as tools/flightlog.py (LOG-11)
+    char query[64], format[8] = "";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK)
+        httpd_query_key_value(query, "format", format, sizeof(format));
+    flog_csv_t *csv = NULL;
+    if (strcmp(format, "csv") == 0 && has_extension(name, ".bin"))
+    {
+        uint8_t header[FLOG_HEADER_SIZE];
+        flog_header_t decoded;
+        if (fread(header, 1, sizeof(header), f) != sizeof(header) || !flog_decode_header(header, &decoded))
+        {
+            fclose(f);
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "damaged log, download the original");
+        }
+        rewind(f);
+        csv = malloc(sizeof(*csv));
+        if (csv == NULL)
+        {
+            fclose(f);
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        }
+        flog_csv_init(csv, send_csv, req);
+        strcpy(strrchr(name, '.'), ".csv");
+    }
+
     char disposition[WEBUI_MAX_LOG_NAME + 32];
     snprintf(disposition, sizeof(disposition), "attachment; filename=\"%s\"", name);
-    httpd_resp_set_type(req, "text/csv");
+    httpd_resp_set_type(req, has_extension(name, ".bin") ? "application/octet-stream" : "text/csv");
     httpd_resp_set_hdr(req, "Content-Disposition", disposition);
 
     char *buf = malloc(WEBUI_DL_CHUNK);
     if (buf == NULL)
     {
+        free(csv);
         fclose(f);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
@@ -301,12 +363,18 @@ static esp_err_t h_log_download(httpd_req_t *req)
     size_t read_bytes;
     while ((read_bytes = fread(buf, 1, WEBUI_DL_CHUNK, f)) > 0)
     {
-        ret = httpd_resp_send_chunk(req, buf, read_bytes);
+        if (csv != NULL)
+            ret = flog_csv_feed(csv, (const uint8_t *)buf, read_bytes) ? ESP_OK : ESP_FAIL;
+        else
+            ret = httpd_resp_send_chunk(req, buf, read_bytes);
         if (ret != ESP_OK) // client aborted
             break;
     }
     fclose(f);
     free(buf);
+    if (csv != NULL && ret == ESP_OK && !flog_csv_finish(csv))
+        ret = ESP_FAIL;
+    free(csv);
     if (ret != ESP_OK)
         return ret;
     return httpd_resp_send_chunk(req, NULL, 0);
@@ -319,7 +387,7 @@ static esp_err_t h_log_delete(httpd_req_t *req)
     if (get_validated_name(req, name, sizeof(name)) != ESP_OK)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file name");
 
-    if (storage_logger_file_in_use(name))
+    if (bean_flight_file_active(name))
     {
         httpd_resp_set_status(req, "409 Conflict");
         httpd_resp_set_type(req, "application/json");

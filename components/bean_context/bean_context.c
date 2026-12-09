@@ -1,5 +1,8 @@
 #include "bean_context.h"
 #include <esp_log.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Linker symbols from EMBED_FILES */
 extern const uint8_t _binary_default_json_start[]; // start of bytes
@@ -213,6 +216,83 @@ static config_merge_result_t merge_json_recursive(cJSON *default_obj, const cJSO
     return result;
 }
 
+// CFG-02: allowed values. An empty list means any number in the range
+static const struct
+{
+    const char *path;
+    double min, max, standard;
+    double list[4];
+} limits[] = {
+    { "flight.launch_accel_g", 1.5, 5, 2, { 0 } },
+    { "flight.imu_fast_hz", 100, 400, 400, { 100, 200, 400 } },
+    { "flight.imu_slow_hz", 10, 100, 25, { 10, 25, 50, 100 } },
+    { "bean_webui.sensor_update_hz", 1, 10, 5, { 0 } },
+    { "bean_webui.wifi.ap.channel", 1, 13, 6, { 0 } },
+    { "bean_webui.wifi.ap.max_connections", 1, 4, 2, { 0 } },
+    { "bean_battery.low_voltage", 3.0, 4.2, 3.5, { 0 } },
+    { "bean_battery.critical_voltage", 3.0, 4.2, 3.3, { 0 } },
+};
+
+static char warnings[256];
+
+const char *config_store_warnings(void)
+{
+    return warnings;
+}
+
+void config_store_add_warning(const char *text)
+{
+    size_t n = strlen(warnings);
+    snprintf(warnings + n, sizeof(warnings) - n, "%s%s", n > 0 ? "; " : "", text);
+}
+
+static cJSON *find_item(const char *path)
+{
+    char part[32];
+    cJSON *item = config;
+    while (item != NULL && *path != '\0')
+    {
+        size_t n = strcspn(path, ".");
+        snprintf(part, sizeof(part), "%.*s", (int)n, path);
+        item = cJSON_GetObjectItem(item, part);
+        path += n + (path[n] == '.');
+    }
+    return item;
+}
+
+static int check_limits(void)
+{
+    int replaced = 0;
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++)
+    {
+        cJSON *item = find_item(limits[i].path);
+        if (!cJSON_IsNumber(item))
+        {
+            continue;
+        }
+        double v = cJSON_GetNumberValue(item);
+        bool ok  = v >= limits[i].min && v <= limits[i].max;
+        if (ok && limits[i].list[0] != 0)
+        {
+            ok = false;
+            for (int k = 0; k < 4; k++)
+            {
+                ok |= limits[i].list[k] == v;
+            }
+        }
+        if (!ok)
+        {
+            char text[96];
+            snprintf(text, sizeof(text), "%s: %g not allowed, using %g", limits[i].path, v, limits[i].standard);
+            ESP_LOGW(TAG, "%s", text);
+            config_store_add_warning(text);
+            cJSON_SetNumberValue(item, limits[i].standard);
+            replaced++;
+        }
+    }
+    return replaced;
+}
+
 config_merge_result_t bean_context_initialize_config(cJSON *stored_config)
 {
 
@@ -224,7 +304,14 @@ config_merge_result_t bean_context_initialize_config(cJSON *stored_config)
         return result;
     }
 
-    result = merge_json_recursive(config, stored_config, NULL);
+    warnings[0]         = '\0';
+    result              = merge_json_recursive(config, stored_config, NULL);
+    result.out_of_range = check_limits();
+    result.config_changed |= result.out_of_range > 0;
+    if (result.type_mismatches > 0)
+    {
+        config_store_add_warning("values of the wrong type were ignored");
+    }
 
     if (result.config_changed || result.type_mismatches || result.items_ignored)
     {
@@ -250,7 +337,9 @@ config_merge_result_t bean_context_initialize_config(cJSON *stored_config)
 esp_err_t bean_context_init(bean_context_t **ctx)
 {
 
-    *ctx = (bean_context_t *)malloc(sizeof(bean_context_t));
+    *ctx = (bean_context_t *)calloc(1, sizeof(bean_context_t));
+    if (!*ctx)
+        return ESP_ERR_NO_MEM;
 
     // Load the default.json in to the config
     size_t len = (size_t)(_binary_default_json_end - _binary_default_json_start);
@@ -261,25 +350,12 @@ esp_err_t bean_context_init(bean_context_t **ctx)
         const char *err = cJSON_GetErrorPtr();
 
         ESP_LOGE(TAG, "Failed to parse embedded default.json: %s", err ? err : "(unknown)");
-        return false;
+        return ESP_FAIL;
     }
     ESP_LOGI(TAG, "default.json parsed (%u bytes)", (unsigned)len);
 
-    (*ctx)->is_not_usb_msc = false;
-
-    if (!*ctx)
-        return ESP_ERR_NO_MEM;
-
     (*ctx)->system_event_group = xEventGroupCreate();
     if (!(*ctx)->system_event_group)
-        return ESP_ERR_NO_MEM;
-
-    (*ctx)->event_queue = xQueueCreate(10, sizeof(event_data_t));
-    if (!(*ctx)->event_queue)
-        return ESP_ERR_NO_MEM;
-
-    (*ctx)->data_log_queue = xQueueCreate(10, sizeof(log_data_t));
-    if (!(*ctx)->data_log_queue)
         return ESP_ERR_NO_MEM;
 
     return ESP_OK;

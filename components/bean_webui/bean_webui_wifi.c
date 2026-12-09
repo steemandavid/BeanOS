@@ -26,6 +26,8 @@ static webui_wifi_mode_t wifi_mode = WEBUI_WIFI_MODE_APSTA;
 static wifi_config_t ap_config; // kept for the "sta" fallback path
 static int sta_retries          = 0;
 static bool ap_fallback_started = false;
+static volatile bool stopped    = false;
+static char hostname[32];
 
 static const char *cfg_str(const cJSON *obj, const char *key, const char *fallback)
 {
@@ -61,6 +63,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
             esp_wifi_connect();
             break;
         case WIFI_EVENT_STA_DISCONNECTED:
+            if (stopped)
+                break;
             sta_retries++;
             if (wifi_mode == WEBUI_WIFI_MODE_STA && sta_retries >= WEBUI_STA_FALLBACK_RETRIES)
                 start_ap_fallback(); // keeps retrying STA below, AP now covers access
@@ -91,7 +95,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     }
 }
 
-static esp_err_t mdns_start(const char *hostname)
+static esp_err_t mdns_start(void)
 {
     ESP_RETURN_ON_ERROR(mdns_init(), TAG, "mDNS init failed");
     ESP_RETURN_ON_ERROR(mdns_hostname_set(hostname), TAG, "mDNS hostname failed");
@@ -208,7 +212,8 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
                  sta_ssid,
                  wifi_mode == WEBUI_WIFI_MODE_STA ? " (AP fallback if it is not found)" : "");
 
-    if (mdns_start(cfg_str(webui_cfg, "mdns_hostname", "skybean")) != ESP_OK)
+    strlcpy(hostname, cfg_str(webui_cfg, "mdns_hostname", "skybean"), sizeof(hostname));
+    if (mdns_start() != ESP_OK)
         ESP_LOGW(TAG, "mDNS failed to start, device reachable by IP only");
 
     return ESP_OK;
@@ -216,6 +221,17 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
 
 esp_err_t bean_webui_wifi_stop(void)
 {
+    stopped = true;
     mdns_free();
     return esp_wifi_stop();
+}
+
+esp_err_t bean_webui_wifi_start(void)
+{
+    stopped     = false;
+    sta_retries = 0;
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
+    if (mdns_start() != ESP_OK)
+        ESP_LOGW(TAG, "mDNS failed to start, device reachable by IP only");
+    return ESP_OK;
 }

@@ -77,6 +77,7 @@ th { color: var(--muted); font-weight: 500; }
 td:nth-child(2) { font-variant-numeric: tabular-nums; }
 a { color: var(--accent); text-decoration: none; }
 footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 8px; }
+#problems { color: #ffb454; margin: 8px 0; }
 #no-logs { color: var(--muted); padding: 8px 4px; }
 </style>
 </head>
@@ -101,17 +102,22 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 
   </div>
   <div class="grid">
     <span>Battery</span><span id="battery">–</span>
+    <span>Free space</span><span id="free">–</span>
+    <span>Highest point</span><span id="max">–</span>
     <span>Power</span><span id="power">–</span>
     <span>Firmware</span><span id="fw">–</span>
     <span>Uptime</span><span id="uptime">–</span>
     <span>Free heap</span><span id="heap">–</span>
   </div>
+  <p id="problems" hidden></p>
   <button id="arm-btn" disabled>…</button>
 </section>
 
 <section class="card">
   <h2>Live data</h2>
   <div class="grid live">
+    <span>Height</span><span id="h">–</span>
+    <span>From vertical</span><span id="tilt">–</span>
     <span>Pressure</span><span id="p">–</span>
     <span>Temperature</span><span id="tc">–</span>
     <span>Accel X / Y / Z</span><span><span id="ax">–</span> / <span id="ay">–</span> / <span id="az">–</span> m/s²</span>
@@ -165,6 +171,7 @@ const SERVED_FROM_DEVICE = location.protocol.startsWith('http') && !!location.ho
 
 let host = SERVED_FROM_DEVICE ? location.host : (localStorage.getItem(LS_HOST) || '');
 let armed = false;
+let state = '';
 let ws = null;
 let wsBackoff = 1000;
 
@@ -204,13 +211,20 @@ function fmtUptime(ms) {
 
 function applyStatus(st) {
   armed = st.armed;
+  state = st.flight_state;
+  const landed = state === 'LANDED', ground = state === 'PRELAUNCH';
   const badge = $('state-badge');
   badge.textContent = st.flight_state;
   badge.className = 'badge ' + (armed ? 'armed' : 'safe');
   const btn = $('arm-btn');
-  btn.textContent = armed ? 'Disarm' : 'Arm';
+  btn.textContent = landed ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
   btn.className = armed ? 'armed' : '';
-  btn.disabled = false;
+  btn.disabled = state === 'ASCENT' || state === 'DESCENT' || (ground && !st.ready);
+  const notes = [st.problems, st.config_warnings, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
+  $('problems').textContent = notes.join('; ');
+  $('problems').hidden = !notes.length;
+  $('free').textContent = st.free_kb + ' kB';
+  $('max').textContent = st.max_height_m + ' m';
   $('battery').textContent = st.battery_mv < 0 ? '–' : (st.battery_mv / 1000).toFixed(2) + ' V';
   $('power').textContent = st.usb_powered ? (st.charging ? 'USB, charging' : 'USB') : 'battery';
   $('fw').textContent = st.fw_version;
@@ -229,9 +243,13 @@ async function refreshStatus() {
 
 $('arm-btn').addEventListener('click', async () => {
   if (armed && !confirm('Disarm the logger?')) return;
+  const path = state === 'PRELAUNCH' ? '/api/arm' : '/api/disarm';
   $('arm-btn').disabled = true;
   try {
-    applyStatus(await (await fetch(api(armed ? '/api/disarm' : '/api/arm'), { method: 'POST' })).json());
+    const res = await fetch(api(path), { method: 'POST' });
+    const body = await res.json();
+    if (!res.ok) { alert(body.error); refreshStatus(); return; }
+    applyStatus(body);
   } catch (e) {
     refreshStatus();
   }
@@ -248,11 +266,13 @@ function connectWs() {
   };
   ws.onmessage = (ev) => {
     const d = JSON.parse(ev.data);
+    $('h').textContent = d.h.toFixed(1) + ' m';
+    $('tilt').textContent = d.tilt.toFixed(0) + '°';
     $('p').textContent = (d.p / 100).toFixed(2) + ' hPa';
     $('tc').textContent = d.tc.toFixed(2) + ' °C';
     for (const k of ['ax', 'ay', 'az']) $(k).textContent = d[k].toFixed(2);
     for (const k of ['gx', 'gy', 'gz']) $(k).textContent = d[k].toFixed(3);
-    if (d.armed !== armed) refreshStatus(); // state changed from another client
+    if (d.state !== state) { state = d.state; refreshStatus(); refreshLogs(); }
   };
   ws.onclose = () => {
     ws = null;
@@ -333,6 +353,13 @@ async function refreshLogs() {
     a.href = api('/api/logs/download?name=' + encodeURIComponent(f.name));
     a.textContent = 'Download';
     dl.appendChild(a);
+    if (f.name.toLowerCase().endsWith('.bin')) {
+      const csv = document.createElement('a');
+      csv.href = a.href + '&format=csv';
+      csv.textContent = 'CSV';
+      a.textContent = 'Original';
+      dl.prepend(csv, ' · ');
+    }
 
     const del = document.createElement('td');
     const btn = document.createElement('button');

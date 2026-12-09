@@ -3,7 +3,6 @@
 #include "esp_err.h"
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/event_groups.h"
 
 #include "pins.h"
@@ -13,43 +12,7 @@
 typedef struct bean_context
 {
     EventGroupHandle_t system_event_group;
-    QueueHandle_t event_queue;
-    QueueHandle_t data_log_queue;
-    bool is_not_usb_msc;
 } bean_context_t;
-
-typedef enum measurement_type
-{
-    MEASUREMENT_TYPE_TEMPERATURE,
-    MEASUREMENT_TYPE_PRESSURE,
-    MEASUREMENT_TYPE_ALTITUDE,
-    MEASUREMENT_TYPE_ACCELERATION_X,
-    MEASUREMENT_TYPE_ACCELERATION_Y,
-    MEASUREMENT_TYPE_ACCELERATION_Z,
-    MEASUREMENT_TYPE_GYROSCOPE,
-    MEASUREMENT_TYPE_BATTERY_VOLTAGE,
-    MEASUREMENT_TYPE_STAGE_TRANSITION
-} measurement_type_t;
-
-typedef enum bean_event_id
-{
-    BEAN_EVENT_ARMED    = 1,
-    BEAN_EVENT_DISARMED = 2,
-} bean_event_id_t;
-
-typedef struct event_data
-{
-    int event_id;
-    uint32_t timestamp;
-    char *event_data;
-} event_data_t;
-
-typedef struct log_data
-{
-    measurement_type_t measurement_type;
-    uint32_t timestamp;
-    char measurement_value[20];
-} log_data_t;
 
 typedef struct config_merge_result
 {
@@ -58,9 +21,12 @@ typedef struct config_merge_result
     int items_updated;
     int items_ignored;
     int type_mismatches;
+    int out_of_range; // replaced by the default
 } config_merge_result_t;
 
 const cJSON *config_store_get(void);
+const char *config_store_warnings(void); // problems found in the last merge, empty when none
+void config_store_add_warning(const char *text);
 
 config_merge_result_t bean_context_initialize_config(cJSON *config);
 

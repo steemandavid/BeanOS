@@ -4,6 +4,10 @@
 #include "bmp3_defs.h"
 #include "esp_err.h"
 #include "esp_check.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#define I2C_TIMEOUT_MS 20 // the flight task waits for this, see bean_imu.c
 
 bool _filterEnabled, _tempOSEnabled, _presOSEnabled, _ODREnabled;
 uint8_t _i2caddr;
@@ -34,7 +38,7 @@ static int8_t i2c_write(uint8_t reg_addr, const uint8_t *reg_data, uint32_t len,
     uint8_t *buf                = (uint8_t *)malloc(len + 1);
     buf[0]                      = reg_addr;
     memcpy(buf + 1, reg_data, len);
-    esp_err_t ret = i2c_master_transmit(dev, buf, len + 1, 1000);
+    esp_err_t ret = i2c_master_transmit(dev, buf, len + 1, I2C_TIMEOUT_MS);
     free(buf);
     if (ret == ESP_OK)
     {
@@ -47,12 +51,12 @@ static int8_t i2c_write(uint8_t reg_addr, const uint8_t *reg_data, uint32_t len,
 static int8_t i2c_read(uint8_t reg_addr, uint8_t *reg_data, uint32_t len, void *intf_ptr)
 {
     i2c_master_dev_handle_t dev = (i2c_master_dev_handle_t)intf_ptr;
-    esp_err_t ret               = i2c_master_transmit_receive(dev, &reg_addr, 1, reg_data, len, 1000);
+    esp_err_t ret               = i2c_master_transmit_receive(dev, &reg_addr, 1, reg_data, len, I2C_TIMEOUT_MS);
     if (ret == ESP_OK)
     {
         return BMP3_OK;
     }
-    ESP_LOGE(TAG, "I2C read failed with error %d", ret);
+    ESP_LOGD(TAG, "I2C read failed with error %d", ret);
     return BMP3_E_COMM_FAIL;
 }
 
@@ -157,7 +161,7 @@ esp_err_t bean_altimeter_init()
     }
 
     sensor             = (struct bmp3_dev *)malloc(sizeof(struct bmp3_dev));
-    settings           = (struct bmp3_settings *)malloc(sizeof(struct bmp3_settings));
+    settings           = (struct bmp3_settings *)calloc(1, sizeof(struct bmp3_settings));
     sensor->chip_id    = bmp390_address;
     sensor->intf       = BMP3_I2C_INTF;
     sensor->read       = &i2c_read;
@@ -226,6 +230,13 @@ esp_err_t bean_altimeter_init()
 
     altimeter_state = ALTIMETER_STATE_SLEEPING;
 
+    // The first reading after waking is the reset value of the registers, about 1500 m off. Never hand it out
+    ESP_RETURN_ON_ERROR(bean_altimeter_wake(), TAG, "Wake failed");
+    for (int i = 0; i < 2; i++)
+    {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        ESP_RETURN_ON_ERROR(bean_altimeter_update(), TAG, "First reading failed");
+    }
     return ESP_OK;
 }
 
@@ -254,7 +265,7 @@ esp_err_t bean_altimeter_update()
     rslt = bmp3_get_sensor_data(sensor_comp, &data, sensor);
     if (rslt != BMP3_OK)
     {
-        ESP_LOGE(TAG, "BMP3 get sensor data failed");
+        ESP_LOGD(TAG, "BMP3 get sensor data failed");
         return ESP_FAIL;
     }
 
