@@ -26,6 +26,8 @@ static adc_cali_handle_t vbat_adc_cali_handle;
 static bool vbat_adc_cali_enabled;
 
 #define VBAT_INTERVAL_MS 1000
+#define VBAT_CONVERSIONS 16 // averaged per reading
+#define VBAT_SMOOTHING   8 // readings. WiFi peaks make single readings vary by up to 0.2 V
 
 static int last_voltage_mv = -1;
 
@@ -86,7 +88,8 @@ esp_err_t bean_battery_init(bean_context_t *ctx)
 void vtask_battery_monitor(void *pvParameter)
 {
     ESP_LOGI(TAG, "Battery monitor task started");
-    int voltage_raw, voltage_mv = 0;
+    int voltage_raw = 0, voltage_mv = 0;
+    float smoothed_mv   = -1;
     bean_context_t *ctx = (bean_context_t *)pvParameter;
     if (ctx == NULL)
     {
@@ -96,7 +99,14 @@ void vtask_battery_monitor(void *pvParameter)
     }
     while (1)
     {
-        esp_err_t ret = adc_oneshot_read(vbat_adc_handle, vbat_adc_channel, &voltage_raw);
+        int sum       = 0;
+        esp_err_t ret = ESP_OK;
+        for (int i = 0; i < VBAT_CONVERSIONS && ret == ESP_OK; i++)
+        {
+            ret = adc_oneshot_read(vbat_adc_handle, vbat_adc_channel, &voltage_raw);
+            sum += voltage_raw;
+        }
+        voltage_raw = sum / VBAT_CONVERSIONS;
         if (ret == ESP_OK)
         {
             if (vbat_adc_cali_enabled)
@@ -108,8 +118,9 @@ void vtask_battery_monitor(void *pvParameter)
                 voltage_mv = voltage_raw;
             }
 
-            voltage_mv      = (int)((float)voltage_mv * resistor_voltage_divider);
-            last_voltage_mv = voltage_mv;
+            float reading   = (float)voltage_mv * resistor_voltage_divider;
+            smoothed_mv     = smoothed_mv < 0 ? reading : smoothed_mv + (reading - smoothed_mv) / VBAT_SMOOTHING;
+            last_voltage_mv = (int)(smoothed_mv + 0.5f);
         }
         else
         {
