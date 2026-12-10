@@ -71,23 +71,64 @@ extern "C"
     // After the first get, use only overwrite = false until the next reset: the start may lie inside a record
     size_t flog_ring_get(flog_ring_t *ring, uint32_t session, uint8_t *out, size_t max);
 
+    // Splits a file into records, fed in parts of any size
+    typedef struct
+    {
+        void (*record)(const uint8_t *record, void *arg);
+        void *arg;
+        flog_header_t header;
+        uint8_t pending[FLOG_HEADER_SIZE];
+        size_t pending_n;
+        bool have_header;
+        uint32_t bad_bytes;
+    } flog_reader_t;
+
+    bool flog_reader_feed(flog_reader_t *reader, const uint8_t *data, size_t length); // false = not a log
+
+    // Values of one flight (WEB-03). tools/flightlog.py gives the same
+    typedef struct
+    {
+        float max_height; // m, up to the detected apogee, so without the pressure pulse of the ejection
+        float apogee_s; // after launch
+        float max_accel; // m/s2 while the motor burns, length of the measured vector, so 9.8 at rest
+        bool accel_limited; // the sensor was at its limit: the real value is higher
+        bool landed; // the next two are valid
+        float duration_s; // launch to touchdown
+        float landing_speed; // m/s, over the last 4 s before touchdown
+    } flog_summary_t;
+
+    typedef struct
+    {
+        flog_reader_t reader;
+        flog_summary_t result;
+        uint8_t state;
+        bool thrust;
+        float accel2;
+        float *heights; // barometer, means of 0.25 s since launch, NAN = no data
+        size_t size, count, apogee;
+        double sum;
+        int n;
+    } flog_summarizer_t;
+
+    // heights: work memory. 4 values per second of flight, the rest of a longer flight is not used for the landing
+    void flog_summary_init(flog_summarizer_t *s, float *heights, size_t size);
+    bool flog_summary_feed(flog_summarizer_t *s, const uint8_t *data, size_t length); // false = not a log
+    bool flog_summary_finish(flog_summarizer_t *s, flog_summary_t *result); // false = no launch in this file
+
     // Streaming conversion to CSV, one line per IMU record
     typedef bool (*flog_write_t)(const char *text, size_t length, void *arg);
     typedef struct
     {
         flog_write_t write;
         void *arg;
-        flog_header_t header;
-        uint8_t pending[FLOG_HEADER_SIZE];
-        size_t pending_n;
-        bool have_header, failed;
+        flog_reader_t reader;
+        bool failed;
         bool have_baro, have_battery;
         double pressure, temperature, height;
         int millivolt;
         uint8_t state;
         char out[1024];
         size_t out_n;
-        uint32_t bad_bytes;
     } flog_csv_t;
 
     void flog_csv_init(flog_csv_t *csv, flog_write_t write, void *arg);

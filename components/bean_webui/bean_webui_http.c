@@ -51,9 +51,29 @@ static esp_err_t h_options(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
-static esp_err_t send_status_json(httpd_req_t *req)
+// Takes over root. NULL or a full memory gives an error
+static esp_err_t send_json(httpd_req_t *req, cJSON *root, bool readable)
 {
     set_cors(req);
+    char *json = root == NULL ? NULL : (readable ? cJSON_Print(root) : cJSON_PrintUnformatted(root));
+    cJSON_Delete(root);
+    if (json == NULL)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t ret = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return ret;
+}
+
+static bool query_is(httpd_req_t *req, const char *key, const char *value)
+{
+    char query[64], found[8];
+    return httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+           httpd_query_key_value(query, key, found, sizeof(found)) == ESP_OK && strcmp(found, value) == 0;
+}
+
+static esp_err_t send_status_json(httpd_req_t *req)
+{
     EventBits_t bits = xEventGroupGetBits(bean_ctx->system_event_group);
     bean_flight_status_t s;
     bean_flight_get_status(&s);
@@ -68,6 +88,7 @@ static esp_err_t send_status_json(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "ready", (s.problems & BEAN_FAULT_MASK) == 0);
     cJSON_AddStringToObject(root, "problems", problems);
     cJSON_AddStringToObject(root, "config_warnings", config_store_warnings());
+    cJSON_AddBoolToObject(root, "restart_needed", config_store_restart_needed());
     cJSON_AddBoolToObject(root, "slow_only", s.slow_only);
     cJSON_AddNumberToObject(root, "free_kb", s.free_kb);
     cJSON_AddNumberToObject(root, "max_height_m", (int)(s.max_height + 0.5f));
@@ -81,15 +102,7 @@ static esp_err_t send_status_json(httpd_req_t *req)
     cJSON_AddStringToObject(root, "fw_version", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "idf_version", esp_get_idf_version());
     cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
-
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (json == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t ret = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
-    free(json);
-    return ret;
+    return send_json(req, root, false);
 }
 
 static esp_err_t h_status(httpd_req_t *req)
@@ -179,42 +192,86 @@ static esp_err_t h_logs_list(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "storage unavailable");
     }
 
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (json == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t ret = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
-    free(json);
-    return ret;
+    return send_json(req, root, false);
 }
 
+// CFG-06. LANDED is refused too: the flight is first closed with "ready for next flight"
+static bool config_locked(void)
+{
+    bean_flight_status_t s;
+    bean_flight_get_status(&s);
+    return s.state != FLIGHT_STATE_PRELAUNCH;
+}
+
+#define CONFIG_LOCKED_TEXT "settings can only change before arming"
+
+// Without passwords (CFG-09). ?download=1 gives a file that the page can read again (CFG-08)
 static esp_err_t h_config_get(httpd_req_t *req)
 {
-    set_cors(req);
-    const cJSON *config = config_store_get();
-    char *json          = config ? cJSON_PrintUnformatted(config) : NULL;
-    if (json == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no config");
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t ret = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
-    free(json);
-    return ret;
+    if (query_is(req, "download", "1"))
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"skybean-settings.json\"");
+    return send_json(req, config_without_passwords(config_store_get()), true);
 }
 
-#define WEBUI_CONFIG_BODY_MAX 4096
+static esp_err_t h_config_rules(httpd_req_t *req)
+{
+    return send_json(req, config_describe(config_store_get(), config_store_defaults()), false);
+}
 
-// Deep-merges the posted JSON into the config store (unknown keys are ignored,
-// type mismatches keep the current value) and persists it to conf.json.
+// Saves first, so the settings in use and the file are always the same
+static esp_err_t save_and_use(config_update_t *update)
+{
+    if (storage_save_config(update->config) != ESP_OK)
+        return ESP_FAIL;
+    config_store_replace(update);
+    bean_flight_load_settings();
+    return ESP_OK;
+}
+
+// Checks incoming against base and answers with every error and change. Saves unless check_only (CFG-10)
+static esp_err_t update_config(httpd_req_t *req, const cJSON *base, const cJSON *incoming, bool check_only)
+{
+    config_update_t update;
+    bool ok         = config_update(base, config_store_defaults(), incoming, false, &update);
+    int errors      = cJSON_GetArraySize(update.errors);
+    bool restart    = update.restart;
+    const char *why = !ok && errors == 0 ? "out of memory" : NULL;
+    if (ok && !check_only && save_and_use(&update) != ESP_OK)
+        why = "the settings could not be saved, nothing changed";
+    if (why != NULL)
+    {
+        config_update_free(&update);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, why);
+    }
+    ESP_LOGI(TAG, "Settings %s: %d errors", check_only ? "checked" : "received", errors);
+
+    cJSON *root = cJSON_CreateObject();
+    if (root != NULL)
+    {
+        cJSON_AddBoolToObject(root, "ok", ok);
+        cJSON_AddBoolToObject(root, "saved", ok && !check_only);
+        cJSON_AddBoolToObject(root, "restart", restart);
+        cJSON_AddItemToObject(root, "errors", update.errors);
+        cJSON_AddItemToObject(root, "changes", update.changes);
+        cJSON_AddItemToObject(root, "notes", update.notes);
+        update.errors = update.changes = update.notes = NULL;
+    }
+    config_update_free(&update);
+    if (!ok)
+        httpd_resp_set_status(req, "400 Bad Request");
+    return send_json(req, root, false);
+}
+
+// Any part of the settings, or a whole file. ?check=1 changes nothing
 static esp_err_t h_config_post(httpd_req_t *req)
 {
     set_cors(req);
-    if (!on_ground())
-        return send_conflict(req, "disarm first");
-    if (req->content_len == 0 || req->content_len > WEBUI_CONFIG_BODY_MAX)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body missing or too large");
+    if (config_locked())
+        return send_conflict(req, CONFIG_LOCKED_TEXT);
+    if (req->content_len == 0 || req->content_len > CONFIG_MAX_TEXT)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty, or larger than 16 kB");
 
-    char *body = malloc(req->content_len + 1);
+    char *body = malloc(req->content_len);
     if (body == NULL)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
 
@@ -229,35 +286,36 @@ static esp_err_t h_config_post(httpd_req_t *req)
         }
         received += ret;
     }
-    body[received] = '\0';
-
-    cJSON *incoming = cJSON_Parse(body);
+    cJSON *incoming = config_parse(body, received);
     free(body);
     if (incoming == NULL)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid JSON");
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "this is not a readable JSON file");
+    esp_err_t ret = update_config(req, config_store_get(), incoming, query_is(req, "check", "1"));
+    cJSON_Delete(incoming);
+    return ret;
+}
 
-    config_merge_result_t result = bean_context_initialize_config(incoming);
-    cJSON_Delete(incoming); // merge copies values, never keeps references
+// CFG-14: as on a new device, so WiFi and passwords too
+static esp_err_t h_config_reset(httpd_req_t *req)
+{
+    set_cors(req);
+    if (config_locked())
+        return send_conflict(req, CONFIG_LOCKED_TEXT);
+    return update_config(req, config_store_get(), config_store_defaults(), false);
+}
 
-    if (result.config_changed && storage_save_config() != ESP_OK)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "failed to persist config");
-    bean_flight_load_settings();
-    ESP_LOGI(TAG,
-             "Config updated via web UI: %d updated, %d ignored, %d type mismatches",
-             result.items_updated,
-             result.items_ignored,
-             result.type_mismatches);
-
-    char resp[128];
-    snprintf(resp,
-             sizeof(resp),
-             "{\"updated\":%d,\"ignored\":%d,\"type_mismatches\":%d,\"out_of_range\":%d}",
-             result.items_updated,
-             result.items_ignored,
-             result.type_mismatches,
-             result.out_of_range);
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+// CFG-12: back to conf.bak. The present settings become conf.bak, so doing it twice changes nothing
+static esp_err_t h_config_restore(httpd_req_t *req)
+{
+    set_cors(req);
+    if (config_locked())
+        return send_conflict(req, CONFIG_LOCKED_TEXT);
+    cJSON *previous = storage_previous_config();
+    if (previous == NULL)
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "there are no previous settings");
+    esp_err_t ret = update_config(req, config_store_get(), previous, query_is(req, "check", "1"));
+    cJSON_Delete(previous);
+    return ret;
 }
 
 static void reboot_timer_cb(void *arg)
@@ -322,11 +380,8 @@ static esp_err_t h_log_download(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such log");
 
     // ?format=csv converts a flight to the same CSV as tools/flightlog.py (LOG-11)
-    char query[64], format[8] = "";
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK)
-        httpd_query_key_value(query, "format", format, sizeof(format));
     flog_csv_t *csv = NULL;
-    if (strcmp(format, "csv") == 0 && has_extension(name, ".bin"))
+    if (query_is(req, "format", "csv") && has_extension(name, ".bin"))
     {
         uint8_t header[FLOG_HEADER_SIZE];
         flog_header_t decoded;
@@ -380,6 +435,60 @@ static esp_err_t h_log_download(httpd_req_t *req)
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
+#define SUMMARY_HEIGHTS 4400 // 1100 s, longer than the landing limit of the flight logic
+
+// WEB-03. Calculated from the file, so it also works for older flights
+static esp_err_t h_log_summary(httpd_req_t *req)
+{
+    set_cors(req);
+    char name[WEBUI_MAX_LOG_NAME], path[sizeof(STORAGE_BASE_PATH) + WEBUI_MAX_LOG_NAME];
+    if (get_validated_name(req, name, sizeof(name)) != ESP_OK || !has_extension(name, ".bin"))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file name");
+    snprintf(path, sizeof(path), "%s/%s", STORAGE_BASE_PATH, name);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL)
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such log");
+
+    flog_summarizer_t *s = malloc(sizeof(*s));
+    float *heights       = malloc(SUMMARY_HEIGHTS * sizeof(float));
+    uint8_t *buf         = malloc(WEBUI_DL_CHUNK);
+    bool memory          = s != NULL && heights != NULL && buf != NULL;
+    bool ok              = memory;
+    flog_summary_t r     = { 0 };
+    if (memory)
+    {
+        size_t n;
+        flog_summary_init(s, heights, SUMMARY_HEIGHTS);
+        while (ok && (n = fread(buf, 1, WEBUI_DL_CHUNK, f)) > 0)
+            ok = flog_summary_feed(s, buf, n);
+        ok = ok && flog_summary_finish(s, &r);
+    }
+    fclose(f);
+    free(buf);
+    free(heights);
+    free(s);
+    if (!ok)
+        return httpd_resp_send_err(
+          req, HTTPD_500_INTERNAL_SERVER_ERROR, memory ? "no flight in this file" : "out of memory");
+
+    char json[256];
+    int n =
+      snprintf(json,
+               sizeof(json),
+               "{\"max_height_m\":%.1f,\"apogee_s\":%.1f,\"max_accel_ms2\":%.1f,\"accel_limited\":%s,\"landed\":%s",
+               r.max_height,
+               r.apogee_s,
+               r.max_accel,
+               r.accel_limited ? "true" : "false",
+               r.landed ? "true" : "false");
+    if (r.landed)
+        n += snprintf(
+          json + n, sizeof(json) - n, ",\"duration_s\":%.1f,\"landing_speed_ms\":%.1f", r.duration_s, r.landing_speed);
+    snprintf(json + n, sizeof(json) - n, "}");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t h_log_delete(httpd_req_t *req)
 {
     set_cors(req);
@@ -408,7 +517,7 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
     httpd_config_t config   = HTTPD_DEFAULT_CONFIG();
     config.stack_size       = WEBUI_HTTPD_STACK;
     config.max_open_sockets = 6;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 20;
     config.lru_purge_enable = true;
     config.uri_match_fn     = httpd_uri_match_wildcard; // exact URIs still match; needed for OPTIONS /api/*
 
@@ -424,6 +533,10 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
         { .uri = "/api/logs", .method = HTTP_DELETE, .handler = h_log_delete },
         { .uri = "/api/config", .method = HTTP_GET, .handler = h_config_get },
         { .uri = "/api/config", .method = HTTP_POST, .handler = h_config_post },
+        { .uri = "/api/config/rules", .method = HTTP_GET, .handler = h_config_rules },
+        { .uri = "/api/config/reset", .method = HTTP_POST, .handler = h_config_reset },
+        { .uri = "/api/config/restore", .method = HTTP_POST, .handler = h_config_restore },
+        { .uri = "/api/logs/summary", .method = HTTP_GET, .handler = h_log_summary },
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = h_reboot },
         { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = h_options },
     };

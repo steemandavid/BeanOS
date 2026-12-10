@@ -28,6 +28,14 @@ After an unexpected reset in flight, the state comes back from RTC memory and th
 
 The pyro outputs are locked low at the start of `app_main`. There is no code that can fire them.
 
+## Settings
+
+`components/bean_context/config_rules.c` holds the type and limits of every setting, converts older files and removes passwords from what leaves the device. `config_file.c` saves: first `conf.tmp`, then `conf.json` becomes `conf.bak`, then `conf.tmp` becomes `conf.json`. Both also run in the PC tests.
+
+Only the web server task replaces the settings tree. Other tasks read `config_store_live()`.
+
+A new setting needs a line in `config_rules.c`, `default.json`, `conf_help.txt` and `web/index.html`. `test_config.py` fails when one is missing.
+
 # Memory layout
 ## Internal flash
 

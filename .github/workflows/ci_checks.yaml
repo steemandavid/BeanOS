@@ -22,9 +22,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Real and simulated flights
+    - name: Settings page needs cJSON and a browser
+      run: |
+        sudo apt-get update && sudo apt-get install -y libcjson-dev
+        pip install playwright && playwright install --with-deps chromium-headless-shell
+    - name: Flights, log, storage, settings and web page
       working-directory: tests/host
-      run: python3 -m unittest -v test_flights test_simulated test_log test_storage
+      run: python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_page
   build:
     runs-on: ubuntu-latest
     container: 

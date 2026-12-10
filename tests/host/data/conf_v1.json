@@ -1,0 +1,31 @@
+{
+    "flight": {
+        "auto_arm_on_boot": false,
+        "launch_accel_g": 2,
+        "imu_fast_hz": 400,
+        "imu_slow_hz": 25,
+        "wifi_off_in_flight": true
+    },
+    "bean_webui": {
+        "enabled": true,
+        "mdns_hostname": "skybean",
+        "sensor_update_hz": 5,
+        "wifi": {
+            "mode": "apsta",
+            "ap": {
+                "ssid": "",
+                "password": "skybean123",
+                "channel": 6,
+                "max_connections": 2
+            },
+            "sta": {
+                "ssid": "",
+                "password": ""
+            }
+        }
+    },
+    "bean_battery": {
+        "low_voltage": 3.5,
+        "critical_voltage": 3.3
+    }
+}

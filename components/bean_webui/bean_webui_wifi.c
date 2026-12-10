@@ -48,7 +48,7 @@ static void start_ap_fallback(void)
     if (ap_fallback_started)
         return;
     ap_fallback_started = true;
-    ESP_LOGW(TAG, "Configured network not found, starting fallback access point \"%s\"", (char *)ap_config.ap.ssid);
+    ESP_LOGW(TAG, "Configured network not found, starting fallback access point \"%.32s\"", (char *)ap_config.ap.ssid);
     if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK || esp_wifi_set_config(WIFI_IF_AP, &ap_config) != ESP_OK)
         ESP_LOGE(TAG, "Failed to start fallback access point");
 }
@@ -145,9 +145,9 @@ static void build_ap_config(const cJSON *ap_cfg)
     }
     else
     {
-        strlcpy((char *)ap_config.ap.ssid, ap_ssid, sizeof(ap_config.ap.ssid));
+        memcpy(ap_config.ap.ssid, ap_ssid, strnlen(ap_ssid, sizeof(ap_config.ap.ssid)));
     }
-    ap_config.ap.ssid_len = strlen((char *)ap_config.ap.ssid);
+    ap_config.ap.ssid_len = strnlen((char *)ap_config.ap.ssid, sizeof(ap_config.ap.ssid)); // 32 bytes has no end mark
 
     const char *ap_password = cfg_str(ap_cfg, "password", "");
     if (strlen(ap_password) < 8)
@@ -196,7 +196,7 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
     if (wifi_mode != WEBUI_WIFI_MODE_AP)
     {
         wifi_config_t sta = { 0 };
-        strlcpy((char *)sta.sta.ssid, sta_ssid, sizeof(sta.sta.ssid));
+        memcpy(sta.sta.ssid, sta_ssid, strnlen(sta_ssid, sizeof(sta.sta.ssid)));
         strlcpy((char *)sta.sta.password, cfg_str(sta_cfg, "password", ""), sizeof(sta.sta.password));
         // STA join failures must never take down the AP, so errors only log
         if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK)
@@ -205,7 +205,7 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
 
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
     if (wifi_mode != WEBUI_WIFI_MODE_STA)
-        ESP_LOGI(TAG, "Access point \"%s\" started, web UI at http://192.168.4.1", (char *)ap_config.ap.ssid);
+        ESP_LOGI(TAG, "Access point \"%.32s\" started, web UI at http://192.168.4.1", (char *)ap_config.ap.ssid);
     if (wifi_mode != WEBUI_WIFI_MODE_AP)
         ESP_LOGI(TAG,
                  "Joining \"%s\" as station%s",

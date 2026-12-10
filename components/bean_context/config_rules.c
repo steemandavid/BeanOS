@@ -1,0 +1,536 @@
+#include "config_rules.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_DEPTH 8
+#define MAX_PATH  96
+
+typedef enum
+{
+    RULE_BOOL,
+    RULE_NUMBER, // min to max, or one of list
+    RULE_OPTION, // one of options
+    RULE_TEXT, // min to max bytes
+    RULE_HOSTNAME,
+    RULE_PASSWORD, // empty, or 8 to 63 characters
+} rule_type_t;
+
+typedef struct
+{
+    const char *path;
+    rule_type_t type;
+    bool restart; // works after a restart
+    bool whole;
+    double min, max;
+    double list[4];
+    const char *options[3];
+} rule_t;
+
+// CFG-02. The defaults are in default.json. Also describe a new setting in conf_help.txt and in web/index.html
+static const rule_t rules[] = {
+    { "flight.auto_arm_on_boot", RULE_BOOL, .restart = false },
+    { "flight.launch_accel_g", RULE_NUMBER, .min = 1.5, .max = 5 },
+    { "flight.imu_fast_hz", RULE_NUMBER, .whole = true, .min = 100, .max = 400, .list = { 100, 200, 400 } },
+    { "flight.imu_slow_hz", RULE_NUMBER, .whole = true, .min = 10, .max = 100, .list = { 10, 25, 50, 100 } },
+    { "flight.wifi_off_in_flight", RULE_BOOL, .restart = false },
+    { "bean_webui.enabled", RULE_BOOL, .restart = true },
+    { "bean_webui.mdns_hostname", RULE_HOSTNAME, .restart = true, .min = 1, .max = 31 },
+    { "bean_webui.sensor_update_hz", RULE_NUMBER, .whole = true, .min = 1, .max = 10 },
+    { "bean_webui.wifi.mode", RULE_OPTION, .restart = true, .options = { "ap", "apsta", "sta" } },
+    { "bean_webui.wifi.ap.ssid", RULE_TEXT, .restart = true, .max = 32 },
+    { "bean_webui.wifi.ap.password", RULE_PASSWORD, .restart = true, .min = 8, .max = 63 },
+    { "bean_webui.wifi.ap.channel", RULE_NUMBER, .restart = true, .whole = true, .min = 1, .max = 13 },
+    { "bean_webui.wifi.ap.max_connections", RULE_NUMBER, .restart = true, .whole = true, .min = 1, .max = 4 },
+    { "bean_webui.wifi.sta.ssid", RULE_TEXT, .restart = true, .max = 32 },
+    { "bean_webui.wifi.sta.password", RULE_PASSWORD, .restart = true, .min = 8, .max = 63 },
+    { "bean_battery.low_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
+    { "bean_battery.critical_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
+};
+#define RULES (sizeof(rules) / sizeof(rules[0]))
+
+// Names that changed, with the first version that has the new name (CFG-13)
+static const struct
+{
+    int version;
+    const char *old_path, *new_path;
+} renamed[] = {
+    { 2, "bean_battery.low_voltage", "bean_battery.low_voltage_v" },
+    { 2, "bean_battery.critical_voltage", "bean_battery.critical_voltage_v" },
+};
+
+typedef struct
+{
+    config_update_t *out;
+    const cJSON *defaults;
+    int version; // of the incoming file
+    bool fix, no_memory;
+    char path[MAX_PATH]; // of the item being handled
+} work_t;
+
+cJSON *config_parse(const char *text, size_t length)
+{
+    int depth   = 0;
+    bool quoted = false;
+    for (size_t i = 0; i < length; i++)
+    {
+        char c = text[i];
+        if (quoted)
+        {
+            i += c == '\\';
+            quoted = c != '"';
+        }
+        else if (c == '"')
+        {
+            quoted = true;
+        }
+        else if (c == '{' || c == '[')
+        {
+            if (++depth > MAX_DEPTH)
+            {
+                return NULL;
+            }
+        }
+        else if (c == '}' || c == ']')
+        {
+            depth--;
+        }
+    }
+    const char *end = NULL;
+    cJSON *json     = cJSON_ParseWithLengthOpts(text, length, &end, false);
+    while (json != NULL && end < text + length && *end != '\0')
+    { // a cut or doubled file must not pass for a complete one
+        if (strchr(" \t\r\n", *end++) == NULL)
+        {
+            cJSON_Delete(json);
+            json = NULL;
+        }
+    }
+    if (!cJSON_IsObject(json))
+    {
+        cJSON_Delete(json);
+        return NULL;
+    }
+    return json;
+}
+
+const cJSON *config_find(const cJSON *item, const char *path)
+{
+    while (item != NULL && *path != '\0')
+    {
+        char part[32];
+        size_t n = strcspn(path, ".");
+        if (n >= sizeof(part))
+        {
+            return NULL;
+        }
+        memcpy(part, path, n);
+        part[n] = '\0';
+        item    = cJSON_GetObjectItemCaseSensitive(item, part);
+        path += n + (path[n] == '.');
+    }
+    return item;
+}
+
+static const rule_t *find_rule(const char *path)
+{
+    for (size_t i = 0; i < RULES; i++)
+    {
+        if (strcmp(rules[i].path, path) == 0)
+        {
+            return &rules[i];
+        }
+    }
+    return NULL;
+}
+
+static void add_error(work_t *w, const char *path, const char *text)
+{
+    cJSON *e = cJSON_CreateObject();
+    if (cJSON_AddStringToObject(e, "path", path) == NULL || cJSON_AddStringToObject(e, "text", text) == NULL ||
+        !cJSON_AddItemToArray(w->out->errors, e))
+    {
+        cJSON_Delete(e);
+        w->no_memory = true;
+    }
+}
+
+static void add_note(work_t *w, const char *path, const char *text)
+{
+    char line[MAX_PATH + 64];
+    snprintf(line, sizeof(line), "%s %s", path, text);
+    cJSON *note = cJSON_CreateString(line);
+    if (note == NULL || !cJSON_AddItemToArray(w->out->notes, note))
+    {
+        cJSON_Delete(note);
+        w->no_memory = true;
+    }
+}
+
+static bool printable(const char *text, bool ascii_only)
+{
+    for (const unsigned char *c = (const unsigned char *)text; *c != '\0'; c++)
+    {
+        if (*c < 0x20 || *c == 0x7F || (ascii_only && *c > 0x7E))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool hostname_ok(const char *text)
+{
+    size_t n = strlen(text);
+    for (size_t i = 0; i < n; i++)
+    {
+        char c = text[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'))
+        {
+            return false;
+        }
+    }
+    return n > 0 && text[0] != '-' && text[n - 1] != '-';
+}
+
+// Empty text when the value is allowed
+static void check_value(const rule_t *r, const cJSON *item, char *text, size_t size)
+{
+    text[0] = '\0';
+    if (r->type == RULE_BOOL)
+    {
+        if (!cJSON_IsBool(item))
+        {
+            snprintf(text, size, "must be true or false");
+        }
+        return;
+    }
+    if (r->type == RULE_NUMBER)
+    {
+        double v = cJSON_IsNumber(item) ? item->valuedouble : NAN;
+        bool ok  = v >= r->min && v <= r->max && (!r->whole || v == floor(v));
+        if (r->list[0] != 0)
+        {
+            bool listed = false;
+            size_t n    = (size_t)snprintf(text, size, "must be one of");
+            for (int i = 0; i < 4 && r->list[i] != 0; i++)
+            {
+                listed |= v == r->list[i];
+                n += (size_t)snprintf(text + n, size - n, "%s %g", i > 0 ? "," : "", r->list[i]);
+            }
+            if (ok && listed)
+            {
+                text[0] = '\0';
+            }
+        }
+        else if (!ok)
+        {
+            snprintf(text, size, "must be a %snumber from %g to %g", r->whole ? "whole " : "", r->min, r->max);
+        }
+        return;
+    }
+    if (!cJSON_IsString(item))
+    {
+        snprintf(text, size, "must be text between quotes");
+        return;
+    }
+    const char *s = item->valuestring;
+    size_t length = strlen(s);
+    switch (r->type)
+    {
+    case RULE_OPTION:
+        for (int i = 0; i < 3 && r->options[i] != NULL; i++)
+        {
+            if (strcmp(s, r->options[i]) == 0)
+            {
+                return;
+            }
+        }
+        snprintf(text, size, "must be one of %s, %s, %s", r->options[0], r->options[1], r->options[2]);
+        break;
+    case RULE_HOSTNAME:
+        if (length > r->max || !hostname_ok(s))
+        {
+            snprintf(text, size, "must be 1 to %g letters, digits or hyphens", r->max);
+        }
+        break;
+    case RULE_PASSWORD:
+        if (length > 0 && (length < r->min || length > r->max || !printable(s, true)))
+        {
+            snprintf(text, size, "must be empty or %g to %g plain characters", r->min, r->max);
+        }
+        break;
+    default:
+        if (length > r->max || !printable(s, false))
+        {
+            snprintf(text, size, "must be at most %g bytes", r->max);
+        }
+        break;
+    }
+}
+
+static bool same(const cJSON *a, const cJSON *b)
+{
+    return cJSON_Compare(a, b, true);
+}
+
+static void set_value(work_t *w, cJSON *target, const cJSON *value)
+{
+    if (cJSON_IsNumber(value))
+    {
+        cJSON_SetNumberValue(target, value->valuedouble);
+    }
+    else if (cJSON_IsBool(value))
+    {
+        target->type = (target->type & ~(cJSON_True | cJSON_False)) | (value->type & 0xFF);
+    }
+    else if (cJSON_SetValuestring(target, value->valuestring) == NULL)
+    {
+        w->no_memory = true;
+    }
+}
+
+static void apply_leaf(work_t *w, const rule_t *r, cJSON *target, const cJSON *value)
+{
+    char text[80];
+    check_value(r, value, text, sizeof(text));
+    if (text[0] == '\0')
+    {
+        set_value(w, target, value);
+        return;
+    }
+    add_error(w, r->path, text);
+    if (w->fix)
+    {
+        set_value(w, target, config_find(w->defaults, r->path));
+    }
+}
+
+static const char *new_name(const work_t *w, const char *path)
+{
+    for (size_t i = 0; i < sizeof(renamed) / sizeof(renamed[0]); i++)
+    {
+        if (w->version < renamed[i].version && strcmp(renamed[i].old_path, path) == 0)
+        {
+            return renamed[i].new_path;
+        }
+    }
+    return NULL;
+}
+
+static void apply_object(work_t *w, const cJSON *root, const cJSON *incoming)
+{
+    size_t length = strlen(w->path);
+    const cJSON *item;
+    cJSON_ArrayForEach(item, incoming)
+    {
+        int n = snprintf(w->path + length, MAX_PATH - length, "%s%s", length > 0 ? "." : "", item->string);
+        if (n < 0 || (size_t)n >= MAX_PATH - length)
+        {
+            w->path[length] = '\0';
+            add_error(w, w->path, "contains a name that is too long");
+            continue;
+        }
+        const char *name = new_name(w, w->path);
+        if (name != NULL)
+        {
+            add_note(w, w->path, "has a new name");
+            if (config_find(root, name) != NULL)
+            { // the file also has the new name, which wins
+                w->path[length] = '\0';
+                continue;
+            }
+        }
+        const char *path  = name != NULL ? name : w->path;
+        cJSON *target     = (cJSON *)config_find(w->out->config, path);
+        const rule_t *r   = find_rule(path);
+        bool version_item = strcmp(path, "config_version") == 0;
+        if (r != NULL && target != NULL)
+        {
+            apply_leaf(w, r, target, item);
+        }
+        else if (target != NULL && !version_item)
+        {
+            if (cJSON_IsObject(item))
+            {
+                apply_object(w, root, item);
+            }
+            else
+            {
+                add_error(w, w->path, "must be a group of settings between braces");
+            }
+        }
+        else if (!version_item)
+        {
+            if (w->version == CONFIG_VERSION && !w->fix)
+            { // probably a typing mistake
+                add_error(w, w->path, "is not a known setting");
+            }
+            else
+            {
+                add_note(w, w->path, "is not used and was left out");
+            }
+        }
+        w->path[length] = '\0';
+    }
+    w->path[length] = '\0';
+}
+
+static void check_version(work_t *w, const cJSON *incoming)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(incoming, "config_version");
+    w->version        = 1; // files without a number are from before version 2
+    if (item == NULL)
+    {
+        return;
+    }
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= 1 && item->valuedouble < 1e6) ||
+        item->valuedouble != floor(item->valuedouble))
+    {
+        add_error(w, "config_version", "must be a whole number from 1");
+    }
+    else
+    {
+        w->version = item->valueint;
+        if (w->version > CONFIG_VERSION)
+        {
+            add_error(w, "config_version", "is from newer firmware");
+        }
+    }
+}
+
+static void check_together(work_t *w)
+{
+    static const char low[] = "bean_battery.low_voltage_v", critical[] = "bean_battery.critical_voltage_v";
+    cJSON *a = (cJSON *)config_find(w->out->config, low), *b = (cJSON *)config_find(w->out->config, critical);
+    if (a == NULL || b == NULL || b->valuedouble <= a->valuedouble)
+    {
+        return;
+    }
+    add_error(w, critical, "must not be higher than low_voltage_v");
+    if (w->fix)
+    {
+        set_value(w, a, config_find(w->defaults, low));
+        set_value(w, b, config_find(w->defaults, critical));
+    }
+}
+
+static void list_changes(work_t *w, const cJSON *current)
+{
+    for (size_t i = 0; i < RULES; i++)
+    {
+        const cJSON *from = config_find(current, rules[i].path), *to = config_find(w->out->config, rules[i].path);
+        if (from == NULL || to == NULL || same(from, to))
+        {
+            continue;
+        }
+        cJSON *c = cJSON_CreateObject();
+        bool ok  = cJSON_AddStringToObject(c, "path", rules[i].path) != NULL;
+        if (rules[i].type != RULE_PASSWORD)
+        {
+            ok = ok && cJSON_AddItemToObject(c, "from", cJSON_Duplicate(from, true)) &&
+                 cJSON_AddItemToObject(c, "to", cJSON_Duplicate(to, true));
+        }
+        if (!ok || !cJSON_AddItemToArray(w->out->changes, c))
+        {
+            cJSON_Delete(c);
+            w->no_memory = true;
+        }
+        w->out->restart |= rules[i].restart;
+    }
+}
+
+bool config_update(const cJSON *current, const cJSON *defaults, const cJSON *incoming, bool fix, config_update_t *out)
+{
+    *out     = (config_update_t){ .config  = cJSON_Duplicate(current, true),
+                                  .errors  = cJSON_CreateArray(),
+                                  .changes = cJSON_CreateArray(),
+                                  .notes   = cJSON_CreateArray() };
+    work_t w = { .out = out, .defaults = defaults, .fix = fix };
+    if (out->config == NULL || out->errors == NULL || out->changes == NULL || out->notes == NULL)
+    {
+        return false;
+    }
+    check_version(&w, incoming);
+    apply_object(&w, incoming, incoming);
+    check_together(&w);
+    list_changes(&w, current);
+    return !w.no_memory && (fix || cJSON_GetArraySize(out->errors) == 0);
+}
+
+void config_update_free(config_update_t *u)
+{
+    cJSON_Delete(u->config);
+    cJSON_Delete(u->errors);
+    cJSON_Delete(u->changes);
+    cJSON_Delete(u->notes);
+    *u = (config_update_t){ 0 };
+}
+
+cJSON *config_without_passwords(const cJSON *config)
+{
+    cJSON *copy = cJSON_Duplicate(config, true);
+    for (size_t i = 0; i < RULES && copy != NULL; i++)
+    {
+        const char *name = strrchr(rules[i].path, '.');
+        if (rules[i].type == RULE_PASSWORD && name != NULL)
+        {
+            char parent[MAX_PATH];
+            snprintf(parent, sizeof(parent), "%.*s", (int)(name - rules[i].path), rules[i].path);
+            cJSON_DeleteItemFromObjectCaseSensitive((cJSON *)config_find(copy, parent), name + 1);
+        }
+    }
+    return copy;
+}
+
+static bool describe(cJSON *o, const rule_t *r, const cJSON *config, const cJSON *defaults)
+{
+    static const char *const types[] = { "bool", "number", "option", "text", "hostname", "password" };
+    bool ok                          = cJSON_AddStringToObject(o, "path", r->path) != NULL &&
+              cJSON_AddStringToObject(o, "type", types[r->type]) != NULL &&
+              cJSON_AddBoolToObject(o, "restart", r->restart) != NULL;
+    if (r->type == RULE_PASSWORD)
+    {
+        const cJSON *value = config_find(config, r->path);
+        ok = ok && cJSON_AddBoolToObject(o, "set", cJSON_IsString(value) && value->valuestring[0] != '\0') != NULL;
+    }
+    else
+    {
+        ok = ok && cJSON_AddItemToObject(o, "default", cJSON_Duplicate(config_find(defaults, r->path), true));
+    }
+    if (r->type != RULE_BOOL && r->type != RULE_OPTION)
+    {
+        ok = ok && cJSON_AddNumberToObject(o, "min", r->min) != NULL &&
+             cJSON_AddNumberToObject(o, "max", r->max) != NULL && cJSON_AddBoolToObject(o, "whole", r->whole) != NULL;
+    }
+    if (r->type == RULE_OPTION || r->list[0] != 0)
+    {
+        cJSON *options = cJSON_AddArrayToObject(o, "options");
+        ok             = ok && options != NULL;
+        for (int i = 0; i < 3 && r->options[i] != NULL; i++)
+        {
+            ok = ok && cJSON_AddItemToArray(options, cJSON_CreateString(r->options[i]));
+        }
+        for (int i = 0; i < 4 && r->list[i] != 0; i++)
+        {
+            ok = ok && cJSON_AddItemToArray(options, cJSON_CreateNumber(r->list[i]));
+        }
+    }
+    return ok;
+}
+
+cJSON *config_describe(const cJSON *config, const cJSON *defaults)
+{
+    cJSON *list = cJSON_CreateArray();
+    for (size_t i = 0; i < RULES && list != NULL; i++)
+    {
+        cJSON *o = cJSON_CreateObject();
+        if (!describe(o, &rules[i], config, defaults) || !cJSON_AddItemToArray(list, o))
+        {
+            cJSON_Delete(o);
+            cJSON_Delete(list);
+            return NULL;
+        }
+    }
+    return list;
+}

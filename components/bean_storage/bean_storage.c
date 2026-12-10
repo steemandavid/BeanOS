@@ -14,6 +14,7 @@
 #include "esp_partition.h"
 #include "esp_vfs_fat.h"
 #include "bean_storage_usb.h"
+#include "config_file.h"
 #include "storage_safe.h"
 
 #define HOST_ID      SPI2_HOST //SPI3_HOST
@@ -32,7 +33,7 @@ extern const char conf_help_start[] asm("_binary_conf_help_txt_start");
 extern const char conf_help_end[] asm("_binary_conf_help_txt_end");
 
 static void write_config_help(void);
-esp_err_t init_config_file(bean_context_t *ctx);
+static esp_err_t load_config(void);
 
 static esp_flash_t *init_ext_flash(void)
 {
@@ -170,7 +171,7 @@ esp_err_t bean_storage_init(bean_context_t *ctx)
     }
     mounted = true;
 
-    if (init_config_file(ctx) != ESP_OK)
+    if (load_config() != ESP_OK)
     { // the defaults are in use, so the device still works
         ESP_LOGE(TAG, "Failed to write the configuration");
     }
@@ -297,145 +298,22 @@ esp_err_t storage_read_file(char *filename)
     return ESP_OK;
 }
 
-static esp_err_t write_config_file(bean_context_t *ctx, const char *filename)
+// The defaults stay in use when this fails
+static esp_err_t load_config(void)
 {
-    const cJSON *conf = config_store_get();
-    if (conf == NULL)
+    cJSON *stored               = NULL;
+    config_file_result_t result = config_file_load(base_path, &stored);
+    bool save                   = true;
+    if (result == CONFIG_FILE_OK)
     {
-        ESP_LOGE(TAG, "Failed to get config from context");
-        return ESP_FAIL;
+        save = config_store_load(stored);
+        cJSON_Delete(stored);
     }
-
-    char *json_string = cJSON_Print(conf);
-    if (json_string == NULL)
+    else if (result == CONFIG_FILE_DAMAGED)
     {
-        ESP_LOGE(TAG, "Failed to convert config to JSON string");
-        return ESP_FAIL;
+        config_store_add_warning("conf.json was not readable and is kept as conf.bad, using the defaults");
     }
-
-    FILE *f = fopen(filename, "w");
-    if (f == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to open config file for writing");
-        free(json_string);
-        return ESP_FAIL;
-    }
-
-    // Write all config values
-    fprintf(f, "%s", json_string);
-    fclose(f);
-    free(json_string);
-
-    return ESP_OK;
-}
-
-static esp_err_t read_config_file(const char *filename, cJSON **config_json)
-{
-
-    FILE *f = fopen(filename, "r");
-    if (f == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to open config file for reading");
-        return ESP_FAIL;
-    }
-
-    // Get file size
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (file_size <= 0)
-    {
-        ESP_LOGE(TAG, "Config file is empty or invalid");
-        fclose(f);
-        return ESP_FAIL;
-    }
-
-    // Allocate buffer for file contents
-    char *json_buffer = malloc(file_size + 1);
-    if (json_buffer == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to allocate memory for config file");
-        fclose(f);
-        return ESP_FAIL;
-    }
-
-    // Read entire file
-    size_t bytes_read = fread(json_buffer, 1, file_size, f);
-    fclose(f);
-
-    if (bytes_read != file_size)
-    {
-        ESP_LOGE(TAG, "Failed to read complete config file");
-        free(json_buffer);
-        return ESP_FAIL;
-    }
-
-    json_buffer[file_size] = '\0';
-
-    // Parse JSON
-    *config_json = cJSON_Parse(json_buffer);
-    free(json_buffer);
-
-    if (*config_json == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to parse config file as JSON");
-        return ESP_FAIL;
-    }
-
-    return ESP_OK;
-}
-
-esp_err_t init_config_file(bean_context_t *ctx)
-{
-    char *abs_filename = malloc(strlen(base_path) + strlen(CONFIG_FILE_NAME) + 2);
-    strcpy(abs_filename, base_path);
-    strcat(abs_filename, "/");
-    strcat(abs_filename, CONFIG_FILE_NAME);
-
-    cJSON *config_json        = NULL;
-    bool needs_storage_update = true;
-
-    if (read_config_file(abs_filename, &config_json) == ESP_OK)
-    {
-        // Merge the loaded JSON config with bean context
-        config_merge_result_t result = bean_context_initialize_config(config_json);
-
-        ESP_LOGI(TAG,
-                 "Config loaded: %d items updated, %d ignored, %d type mismatches",
-                 result.items_updated,
-                 result.items_ignored,
-                 result.type_mismatches);
-
-        // Clean up the JSON object
-        // cJSON_Delete(config_json); // crashes
-        needs_storage_update = result.needs_storage_update;
-    }
-    else
-    {
-        struct stat st;
-        if (stat(abs_filename, &st) == 0)
-        { // CFG-03: start with the defaults, but keep the damaged file for the user
-            ESP_LOGE(TAG, "conf.json is not valid JSON, kept as conf.bad. Using defaults");
-            config_store_add_warning("conf.json was not readable, kept as conf.bad");
-            unlink(STORAGE_BASE_PATH "/conf.bad");
-            rename(abs_filename, STORAGE_BASE_PATH "/conf.bad");
-        }
-    }
-
-    if (needs_storage_update)
-    {
-        // Write default config file
-        if (write_config_file(ctx, abs_filename) != ESP_OK)
-        {
-            ESP_LOGE(TAG, "Failed to create default config file");
-            free(abs_filename);
-            return ESP_FAIL;
-        }
-    }
-
-    free(abs_filename);
-    return ESP_OK;
+    return save ? storage_save_config(config_store_get()) : ESP_OK;
 }
 
 static void write_config_help(void)
@@ -455,15 +333,14 @@ static void write_config_help(void)
     }
 }
 
-esp_err_t storage_save_config(void)
+esp_err_t storage_save_config(const cJSON *config)
 {
-    char *abs_filename = malloc(strlen(base_path) + strlen(CONFIG_FILE_NAME) + 2);
-    strcpy(abs_filename, base_path);
-    strcat(abs_filename, "/");
-    strcat(abs_filename, CONFIG_FILE_NAME);
-    esp_err_t err = write_config_file(NULL, abs_filename);
-    free(abs_filename);
-    return err;
+    return mounted && config_file_save(base_path, config) ? ESP_OK : ESP_FAIL;
+}
+
+cJSON *storage_previous_config(void)
+{
+    return mounted ? config_file_previous(base_path) : NULL;
 }
 
 esp_err_t storage_enable_usb_msc(void)

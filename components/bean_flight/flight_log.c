@@ -281,6 +281,231 @@ size_t flog_ring_get(flog_ring_t *ring, uint32_t session, uint8_t *out, size_t m
     return n;
 }
 
+bool flog_reader_feed(flog_reader_t *r, const uint8_t *data, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+    {
+        r->pending[r->pending_n++] = data[i];
+        if (!r->have_header)
+        {
+            if (r->pending_n == FLOG_HEADER_SIZE)
+            {
+                r->pending_n = 0;
+                if (!flog_decode_header(r->pending, &r->header))
+                {
+                    return false;
+                }
+                r->have_header = true;
+            }
+            continue;
+        }
+        while (r->pending_n > 0)
+        {
+            size_t n = flog_record_size(r->pending[0]);
+            if (n > r->pending_n)
+            {
+                break; // not complete yet
+            }
+            if (n > 0 && crc8(r->pending, n - 1) == r->pending[n - 1])
+            {
+                r->record(r->pending, r->arg);
+            }
+            else
+            { // Damaged: look for the next record one byte further
+                n = 1;
+                r->bad_bytes++;
+            }
+            r->pending_n -= n;
+            memmove(r->pending, r->pending + n, r->pending_n);
+        }
+    }
+    return true;
+}
+
+/* ---------- summary ---------- */
+
+#define BLOCK_TICKS 2500 // 0.25 s
+#define END_BLOCKS  32 // 8 s at rest after the landing
+#define LAND_BAND   2.0f // m around the final height
+#define SPEED_TIME  16 // blocks, 4 s
+
+static void next_block(flog_summarizer_t *s)
+{
+    if (s->count < s->size)
+    {
+        s->heights[s->count] = s->n > 0 ? (float)(s->sum / s->n) : NAN;
+    }
+    s->count++;
+    s->sum = 0;
+    s->n   = 0;
+}
+
+static double baro_height(const flog_header_t *h, double pressure)
+{
+    return 44330.8 * (pow((double)h->ground_pressure / 101325.0, 0.190263) - pow(pressure / 101325.0, 0.190263));
+}
+
+static void highest(flog_summarizer_t *s, int32_t t, float height)
+{
+    if (height > s->result.max_height)
+    {
+        s->result.max_height = height;
+        s->result.apogee_s   = (float)t / 10000;
+    }
+}
+
+static void summary_record(const uint8_t *r, void *arg)
+{
+    flog_summarizer_t *s = arg;
+    int32_t t            = (int32_t)(get32(r + 1) - s->reader.header.launch_time);
+    bool up              = s->state == FLIGHT_STATE_LAUNCH || s->state == FLIGHT_STATE_ASCENT;
+    switch (r[0])
+    {
+    case FLOG_IMU:
+        if (t >= 0 && s->thrust)
+        {
+            float a2 = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                int16_t raw = get16(r + 5 + 2 * i);
+                float a     = raw * s->reader.header.accel_lsb;
+                a2 += a * a;
+                s->result.accel_limited |= raw >= FLOG_SATURATED || raw <= -FLOG_SATURATED;
+            }
+            s->accel2 = fmaxf(s->accel2, a2);
+        }
+        break;
+    case FLOG_ESTIMATE:
+        if (up)
+        {
+            highest(s, t, (int32_t)get32(r + 5) / 100.0f);
+        }
+        break;
+    case FLOG_BARO:
+        if (t >= 0)
+        {
+            // The limit also stops damaged times from looping for long
+            while (s->count < (size_t)(t / BLOCK_TICKS) && s->count < s->size)
+            {
+                next_block(s);
+            }
+            if (s->count == (size_t)(t / BLOCK_TICKS))
+            {
+                s->sum += baro_height(&s->reader.header, get32(r + 5) / 100.0);
+                s->n++;
+            }
+        }
+        break;
+    case FLOG_EVENT:
+        if (r[5] == FLIGHT_EVENT_BURNOUT || r[5] == FLIGHT_EVENT_RELIGHT)
+        {
+            s->thrust = r[5] == FLIGHT_EVENT_RELIGHT;
+        }
+        else if (r[5] == FLIGHT_EVENT_STATE)
+        {
+            s->state = r[7];
+            if (s->state == FLIGHT_STATE_DESCENT && up)
+            {
+                highest(s, t, (int32_t)get32(r + 9) / 100.0f);
+                s->apogee = t > 0 ? (size_t)(t / BLOCK_TICKS) + 1 : 0;
+                s->thrust = false;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void flog_summary_init(flog_summarizer_t *s, float *heights, size_t size)
+{
+    *s = (flog_summarizer_t){ .reader  = { .record = summary_record, .arg = s },
+                              .state   = FLIGHT_STATE_ARMED,
+                              .thrust  = true,
+                              .heights = heights,
+                              .size    = size };
+}
+
+bool flog_summary_feed(flog_summarizer_t *s, const uint8_t *data, size_t length)
+{
+    return flog_reader_feed(&s->reader, data, length);
+}
+
+static void find_landing(flog_summarizer_t *s)
+{
+    const float *h = s->heights;
+    size_t end     = s->count;
+    if (s->apogee == 0 || end >= s->size || end < s->apogee + END_BLOCKS)
+    {
+        return;
+    }
+    // At rest: the last 8 s stay within the band
+    double sum = 0;
+    int n      = 0;
+    for (size_t i = end - END_BLOCKS; i < end; i++)
+    {
+        if (!isnan(h[i]))
+        {
+            sum += h[i];
+            n++;
+        }
+    }
+    if (n < END_BLOCKS / 2)
+    {
+        return;
+    }
+    float ground = (float)(sum / n);
+    size_t last  = end; // last block above the band
+    while (last > s->apogee && (isnan(h[last - 1]) || fabsf(h[last - 1] - ground) <= LAND_BAND))
+    {
+        last--;
+    }
+    if (last > end - END_BLOCKS || last <= s->apogee)
+    {
+        return;
+    }
+    // Straight line through the last 4 s in the air
+    size_t first = last > s->apogee + SPEED_TIME ? last - SPEED_TIME : s->apogee;
+    double st = 0, sh = 0, stt = 0, sth = 0;
+    n = 0;
+    for (size_t i = first; i < last; i++)
+    {
+        if (!isnan(h[i]))
+        {
+            double x = (double)(i - first) * 0.25;
+            st += x;
+            sh += h[i];
+            stt += x * x;
+            sth += x * h[i];
+            n++;
+        }
+    }
+    double d = n * stt - st * st;
+    if (n < 4 || d <= 0)
+    {
+        return;
+    }
+    double speed = -(n * sth - st * sh) / d;
+    if (speed <= 0.5)
+    {
+        return;
+    }
+    s->result.landed        = true;
+    s->result.landing_speed = (float)speed;
+    // Middle of the last block, plus the time for the rest of the way down
+    s->result.duration_s = (float)(((double)last - 0.5) * 0.25 + fmax(0, h[last - 1] - ground) / speed);
+}
+
+bool flog_summary_finish(flog_summarizer_t *s, flog_summary_t *result)
+{
+    find_landing(s);
+    s->result.max_accel = sqrtf(s->accel2);
+    *result             = s->result;
+    return s->reader.have_header && s->state >= FLIGHT_STATE_LAUNCH;
+}
+
+/* ---------- CSV ---------- */
+
 static void flush(flog_csv_t *c)
 {
     if (c->out_n > 0 && !c->failed)
@@ -288,14 +513,6 @@ static void flush(flog_csv_t *c)
         c->failed = !c->write(c->out, c->out_n, c->arg);
     }
     c->out_n = 0;
-}
-
-void flog_csv_init(flog_csv_t *c, flog_write_t write, void *arg)
-{
-    memset(c, 0, sizeof(*c));
-    c->write = write;
-    c->arg   = arg;
-    c->state = FLIGHT_STATE_ARMED;
 }
 
 static void csv_row(flog_csv_t *c, const uint8_t *r)
@@ -306,7 +523,7 @@ static void csv_row(flog_csv_t *c, const uint8_t *r)
     }
     char *p         = c->out + c->out_n;
     const char *end = c->out + sizeof(c->out);
-    int32_t t       = (int32_t)(get32(r + 1) - c->header.launch_time);
+    int32_t t       = (int32_t)(get32(r + 1) - c->reader.header.launch_time);
     uint32_t u      = t < 0 ? 0u - (uint32_t)t : (uint32_t)t;
     p += snprintf(p,
                   (size_t)(end - p),
@@ -328,7 +545,10 @@ static void csv_row(flog_csv_t *c, const uint8_t *r)
     {
         int16_t raw = get16(r + 5 + 2 * i);
         limit |= raw >= FLOG_SATURATED || raw <= -FLOG_SATURATED;
-        p += snprintf(p, (size_t)(end - p), ",%.4f", raw * (double)(i < 3 ? c->header.accel_lsb : c->header.gyro_lsb));
+        p += snprintf(p,
+                      (size_t)(end - p),
+                      ",%.4f",
+                      raw * (double)(i < 3 ? c->reader.header.accel_lsb : c->reader.header.gyro_lsb));
     }
     if (c->have_battery)
     {
@@ -342,8 +562,9 @@ static void csv_row(flog_csv_t *c, const uint8_t *r)
     c->out_n = (size_t)(p - c->out);
 }
 
-static void csv_record(flog_csv_t *c, const uint8_t *r)
+static void csv_record(const uint8_t *r, void *arg)
 {
+    flog_csv_t *c = arg;
     switch (r[0])
     {
     case FLOG_IMU:
@@ -352,8 +573,7 @@ static void csv_record(flog_csv_t *c, const uint8_t *r)
     case FLOG_BARO:
         c->pressure    = get32(r + 5) / 100.0;
         c->temperature = get16(r + 9) / 100.0;
-        c->height      = 44330.8 * (pow((double)c->header.ground_pressure / 101325.0, 0.190263) -
-                               pow(c->pressure / 101325.0, 0.190263));
+        c->height      = baro_height(&c->reader.header, c->pressure);
         c->have_baro   = true;
         break;
     case FLOG_BATTERY:
@@ -371,46 +591,22 @@ static void csv_record(flog_csv_t *c, const uint8_t *r)
     }
 }
 
+void flog_csv_init(flog_csv_t *c, flog_write_t write, void *arg)
+{
+    memset(c, 0, sizeof(*c));
+    c->write  = write;
+    c->arg    = arg;
+    c->state  = FLIGHT_STATE_ARMED;
+    c->reader = (flog_reader_t){ .record = csv_record, .arg = c };
+    c->out_n  = sizeof(CSV_HEAD) - 1;
+    memcpy(c->out, CSV_HEAD, c->out_n);
+}
+
 bool flog_csv_feed(flog_csv_t *c, const uint8_t *data, size_t length)
 {
-    for (size_t i = 0; i < length && !c->failed; i++)
+    if (!flog_reader_feed(&c->reader, data, length))
     {
-        c->pending[c->pending_n++] = data[i];
-        if (!c->have_header)
-        {
-            if (c->pending_n == FLOG_HEADER_SIZE)
-            {
-                if (!flog_decode_header(c->pending, &c->header))
-                {
-                    c->failed = true;
-                    return false;
-                }
-                c->have_header = true;
-                c->pending_n   = 0;
-                memcpy(c->out, CSV_HEAD, sizeof(CSV_HEAD) - 1);
-                c->out_n = sizeof(CSV_HEAD) - 1;
-            }
-            continue;
-        }
-        while (c->pending_n > 0)
-        {
-            size_t n = flog_record_size(c->pending[0]);
-            if (n > c->pending_n)
-            {
-                break; // not complete yet
-            }
-            if (n > 0 && crc8(c->pending, n - 1) == c->pending[n - 1])
-            {
-                csv_record(c, c->pending);
-            }
-            else
-            { // Damaged: look for the next record one byte further
-                n = 1;
-                c->bad_bytes++;
-            }
-            c->pending_n -= n;
-            memmove(c->pending, c->pending + n, c->pending_n);
-        }
+        c->failed = true;
     }
     return !c->failed;
 }
@@ -418,5 +614,5 @@ bool flog_csv_feed(flog_csv_t *c, const uint8_t *data, size_t length)
 bool flog_csv_finish(flog_csv_t *c)
 {
     flush(c);
-    return c->have_header && !c->failed;
+    return c->reader.have_header && !c->failed;
 }

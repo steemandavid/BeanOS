@@ -6,6 +6,7 @@
 <title>Skybean</title>
 <style>
 :root {
+  color-scheme: dark;
   --bg: #14181f;
   --card: #1d232d;
   --text: #e6e9ee;
@@ -61,16 +62,38 @@ button.small, td button {
 }
 #connect-btn { width: auto; padding: 10px 18px; margin: 0; font-size: 1rem; background: var(--accent); }
 button.accent { background: var(--accent); }
-.form-grid { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; align-items: center; margin: 10px 0; }
-.form-grid label { color: var(--muted); }
-.form-grid input, .form-grid select {
-  padding: 8px; font-size: 1rem; color: var(--text);
-  background: var(--bg); border: 1px solid #333c49; border-radius: 6px; width: 100%;
+.note { color: var(--muted); font-size: .9rem; margin: 8px 0; }
+.warn { color: #ffb454; }
+.bad { color: #ff8a8d; }
+.setting { padding: 10px 0; border-top: 1px solid #2a323e; }
+.setting .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.setting label { font-weight: 500; }
+.setting .field { display: flex; align-items: center; gap: 6px; flex: 0 1 55%; justify-content: flex-end; }
+.setting input:not([type=checkbox]), .setting select {
+  width: 100%; min-width: 0; padding: 8px; font-size: 1rem; color: var(--text);
+  background: var(--bg); border: 1px solid #333c49; border-radius: 6px;
 }
-.form-grid input:focus, .form-grid select:focus { outline: none; border-color: var(--accent); }
-#wifi-note { color: var(--muted); margin-top: 10px; }
-#wifi-note button { margin-left: 8px; }
-td button.danger { background: var(--armed); }
+.setting input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--accent); }
+.setting.changed label::after { content: ' •'; color: var(--accent); }
+.setting .field:has(input[type=checkbox]) { flex: none; }
+.setting .unit { color: var(--muted); white-space: nowrap; }
+.setting p { color: var(--muted); font-size: .82rem; margin-top: 4px; }
+.setting p.bad { color: #ff8a8d; }
+h3 { font-size: .95rem; margin: 18px 0 6px; }
+summary { cursor: pointer; padding: 12px 0; font-weight: 600; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.buttons button { flex: 1 1 45%; margin: 0; padding: 10px; font-size: .95rem; background: #333c49; }
+.buttons button.accent { background: var(--accent); }
+.buttons button.danger { background: var(--armed); }
+dialog {
+  width: min(440px, calc(100% - 24px)); max-height: 85vh; margin: auto; padding: 18px;
+  color: var(--text); background: var(--card); border: 1px solid #333c49; border-radius: 10px;
+}
+dialog::backdrop { background: rgba(0, 0, 0, .6); }
+dialog ul { padding-left: 18px; margin: 10px 0; font-size: .92rem; overflow-wrap: anywhere; }
+dialog li { margin: 6px 0; }
+input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.danger, td button.danger { background: var(--armed); }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 6px 4px; text-align: left; font-size: .9rem; }
 th { color: var(--muted); font-weight: 500; }
@@ -79,6 +102,7 @@ a { color: var(--accent); text-decoration: none; }
 footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 8px; }
 #problems { color: #ffb454; margin: 8px 0; }
 #no-logs { color: var(--muted); padding: 8px 4px; }
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -125,23 +149,19 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 
   </div>
 </section>
 
-<section class="card">
-  <h2>WiFi settings</h2>
-  <div class="form-grid">
-    <label for="wifi-mode">Mode</label>
-    <select id="wifi-mode">
-      <option value="ap">Access point only</option>
-      <option value="apsta">Access point + join network</option>
-      <option value="sta">Join network (AP if not found)</option>
-    </select>
-    <label for="sta-ssid">Network SSID</label>
-    <input type="text" id="sta-ssid" autocomplete="off" spellcheck="false">
-    <label for="sta-psk">Password</label>
-    <input type="password" id="sta-psk" autocomplete="off">
+<section class="card" id="flight-card" hidden>
+  <div class="card-head">
+    <h2>Flight result</h2>
+    <span id="flight-name" class="note"></span>
   </div>
-  <button id="wifi-save" class="accent" disabled>Save WiFi settings</button>
-  <p id="wifi-note" hidden>Saved. Settings apply after a reboot.
-    <button id="reboot-btn" class="small">Reboot now</button></p>
+  <div class="grid">
+    <span>Highest point</span><span id="f-height">–</span>
+    <span>Time to highest point</span><span id="f-apogee">–</span>
+    <span>Highest acceleration</span><span id="f-accel">–</span>
+    <span>Flight time</span><span id="f-time">–</span>
+    <span>Landing speed</span><span id="f-speed">–</span>
+  </div>
+  <p id="f-note" class="note warn" hidden></p>
 </section>
 
 <section class="card">
@@ -156,7 +176,41 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 
   <p id="no-logs" hidden>No logs on the device.</p>
 </section>
 
+<section class="card">
+  <h2>Settings</h2>
+  <p id="cfg-state" class="note">Not loaded yet.</p>
+  <form id="cfg-form" autocomplete="off" hidden>
+    <div id="cfg-basic"></div>
+    <details id="cfg-more">
+      <summary>Advanced</summary>
+      <p class="note">The defaults suit every rocket. Change these only with a reason.</p>
+      <div id="cfg-advanced"></div>
+      <h3>Settings file</h3>
+      <div class="buttons">
+        <button type="button" id="cfg-export">Export</button>
+        <button type="button" id="cfg-import">Import</button>
+        <button type="button" id="cfg-restore">Previous settings</button>
+        <button type="button" id="cfg-reset">All defaults</button>
+      </div>
+      <input type="file" id="cfg-file" accept=".json,application/json" hidden>
+    </details>
+    <button type="submit" id="cfg-save" class="accent" disabled>Save settings</button>
+  </form>
+  <p id="restart-note" class="note warn" hidden>Saved. The WiFi and web page settings work after a restart.
+    <button type="button" id="reboot-btn" class="small">Restart now</button></p>
+</section>
+
 </main>
+
+<dialog id="dlg">
+  <h2 id="dlg-title"></h2>
+  <p id="dlg-text" class="note"></p>
+  <ul id="dlg-list"></ul>
+  <div class="buttons">
+    <button type="button" id="dlg-no">Cancel</button>
+    <button type="button" id="dlg-yes" class="accent">Save</button>
+  </div>
+</dialog>
 <footer>Skybean flight logger · <span id="host-label">not connected</span></footer>
 
 <script>
@@ -192,7 +246,7 @@ if (!SERVED_FROM_DEVICE) {
     if (ws) ws.close(); else connectWs();
     refreshStatus();
     refreshLogs();
-    loadWifiSettings();
+    loadSettings();
   };
   $('connect-btn').addEventListener('click', connect);
   $('host-input').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') connect(); });
@@ -229,6 +283,8 @@ function applyStatus(st) {
   $('power').textContent = st.usb_powered ? (st.charging ? 'USB, charging' : 'USB') : 'battery';
   $('fw').textContent = st.fw_version;
   $('uptime').textContent = fmtUptime(st.uptime_ms);
+  if (st.restart_needed !== undefined) $('restart-note').hidden = !st.restart_needed;
+  updateLock();
   $('heap').textContent = Math.round(st.free_heap / 1024) + ' kB';
 }
 
@@ -272,7 +328,11 @@ function connectWs() {
     $('tc').textContent = d.tc.toFixed(2) + ' °C';
     for (const k of ['ax', 'ay', 'az']) $(k).textContent = d[k].toFixed(2);
     for (const k of ['gx', 'gy', 'gz']) $(k).textContent = d[k].toFixed(3);
-    if (d.state !== state) { state = d.state; refreshStatus(); refreshLogs(); }
+    if (d.state !== state) {
+      state = d.state;
+      refreshStatus().then(refreshLogs);
+      if (state === 'LANDED') setTimeout(refreshLogs, 3000); // the file gets its name just after the landing
+    }
   };
   ws.onclose = () => {
     ws = null;
@@ -282,41 +342,305 @@ function connectWs() {
   };
 }
 
-/* ---------- wifi settings ---------- */
+/* ---------- settings ---------- */
 
-async function loadWifiSettings() {
-  if (!host) return;
-  try {
-    const cfg = await (await fetch(api('/api/config'))).json();
-    const wifi = cfg.bean_webui.wifi;
-    $('wifi-mode').value = wifi.mode;
-    $('sta-ssid').value = wifi.sta.ssid;
-    $('sta-psk').value = wifi.sta.password;
-    $('wifi-save').disabled = false;
-  } catch (e) { /* stays disabled until connected */ }
+/* The device sends type, limits and defaults (GET /api/config/rules). Here only the words.
+   [path, label, unit, explanation, extra] */
+const BASIC = [
+  ['flight.auto_arm_on_boot', 'Arm automatically', '',
+   'Arms by itself after switching on, when the rocket stands still. No phone needed at the pad.'],
+  ['bean_webui.wifi.mode', 'WiFi', '', 'The own network always works at the field. Joining a network is handy at home.',
+   { ap: 'Own network', apsta: 'Own network + join', sta: 'Join, own as backup' }],
+  ['bean_webui.wifi.sta.ssid', 'Network to join', '', 'Name of your network. Empty: join nothing.'],
+  ['bean_webui.wifi.sta.password', 'Password of that network', '', ''],
+];
+const ADVANCED = [
+  ['Flight'],
+  ['flight.launch_accel_g', 'Launch threshold', 'g', 'Net acceleration that counts as a launch.'],
+  ['flight.imu_fast_hz', 'Fast logging', 'Hz', 'Samples per second from launch to 3 s after the highest point.'],
+  ['flight.imu_slow_hz', 'Slow logging', 'Hz', 'Samples per second during the descent.'],
+  ['flight.wifi_off_in_flight', 'WiFi off in flight', '', 'Goes off when the flight is confirmed, and on after landing.'],
+  ['Own WiFi network'],
+  ['bean_webui.wifi.ap.ssid', 'Name', '', 'Empty: Skybean-XXXX.'],
+  ['bean_webui.wifi.ap.password', 'Password', '', 'Without a password, anybody nearby can arm or disarm.'],
+  ['bean_webui.wifi.ap.channel', 'Channel', '', ''],
+  ['bean_webui.wifi.ap.max_connections', 'Devices at the same time', '', ''],
+  ['Web page'],
+  ['bean_webui.enabled', 'Web page and WiFi', '', 'When off, only conf.json on the USB stick can switch them on again.'],
+  ['bean_webui.mdns_hostname', 'Address', '.local', 'Name of this page on the network.'],
+  ['bean_webui.sensor_update_hz', 'Live values', 'per s', ''],
+  ['Battery light'],
+  ['bean_battery.low_voltage_v', 'Yellow from', 'V', 'Arming is always refused below 3.5 V.'],
+  ['bean_battery.critical_voltage_v', 'Red from', 'V', ''],
+];
+const LABELS = new Map([...BASIC, ...ADVANCED].filter((r) => r.length > 1).map((r) => [r[0], r]));
+const PASSWORD_KEEP = Symbol('keep');
+
+let cfg = null;       // as saved on the device, without passwords
+let fields = new Map(); // path -> { read, rule, box, error }
+
+const getPath = (o, path) => path.split('.').reduce((x, k) => (x == null ? undefined : x[k]), o);
+function setPath(o, path, v) {
+  const keys = path.split('.'), last = keys.pop();
+  for (const k of keys) o = o[k] ??= {};
+  o[last] = v;
+}
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+
+function hint(rule, unit) {
+  if (rule.type === 'number' && !rule.options) return `${rule.min} to ${rule.max}${unit ? ' ' + unit : ''}, default ${rule.default}.`;
+  if (rule.type === 'number') return `Default ${rule.default}.`;
+  if (rule.type === 'password') return `${rule.min} to ${rule.max} characters.`;
+  return '';
 }
 
-$('wifi-save').addEventListener('click', async () => {
-  const mode = $('wifi-mode').value;
-  const ssid = $('sta-ssid').value.trim();
-  if (mode !== 'ap' && !ssid) { alert('Enter the network SSID to join.'); return; }
-  const body = { bean_webui: { wifi: { mode, sta: { ssid, password: $('sta-psk').value } } } };
-  $('wifi-save').disabled = true;
-  try {
-    const res = await (await fetch(api('/api/config'), { method: 'POST', body: JSON.stringify(body) })).json();
-    if (res.type_mismatches) alert('Some settings were rejected by the device.');
-    $('wifi-note').hidden = false;
-  } catch (e) {
-    alert('Saving failed — check the connection.');
+function addField(parent, rule, [path, label, unit, help, names]) {
+  const id = 'c-' + path.replace(/\W/g, '-');
+  const field = el('div', { className: 'field' });
+  const box = el('div', { className: 'setting' });
+  const error = el('p', { className: 'bad', hidden: true });
+  const saved = getPath(cfg, path);
+  let input, read;
+  if (rule.type === 'bool') {
+    input = el('input', { type: 'checkbox', checked: saved });
+    read = () => input.checked;
+  } else if (rule.options) {
+    input = el('select', {}, ...rule.options.map((o) => el('option', { value: o, textContent: names?.[o] ?? o })));
+    input.value = saved;
+    read = () => (rule.type === 'number' ? Number(input.value) : input.value);
+  } else if (rule.type === 'password') {
+    input = el('input', { type: 'password', autocomplete: 'new-password', placeholder: rule.set ? 'unchanged' : 'none' });
+    const clear = el('input', { type: 'checkbox', id: id + '-none' });
+    read = () => (clear.checked ? '' : input.value || PASSWORD_KEEP);
+    clear.addEventListener('change', () => { input.disabled = clear.checked; changed(); });
+    if (rule.set) box.clearRow = el('p', {}, clear, el('label', { htmlFor: clear.id, textContent: ' No password' }));
+  } else {
+    // A text field for numbers too: some phones write a comma, and number fields then return nothing
+    input = el('input', { type: 'text', value: saved, inputMode: rule.type === 'number' ? 'decimal' : 'text', spellcheck: false, autocapitalize: 'off' });
+    read = () => {
+      if (rule.type !== 'number') return input.value;
+      const t = input.value.trim().replace(',', '.');
+      return t === '' || isNaN(t) ? input.value : Number(t);
+    };
   }
-  $('wifi-save').disabled = false;
+  input.id = id;
+  input.addEventListener('input', changed);
+  field.append(input);
+  if (unit) field.append(el('span', { className: 'unit', textContent: unit }));
+  box.append(el('div', { className: 'row' }, el('label', { htmlFor: id, textContent: label }), field));
+  if (box.clearRow) box.append(box.clearRow);
+  const text = [help, hint(rule, unit)].filter(Boolean).join(' ');
+  if (text) box.append(el('p', { textContent: text }));
+  box.append(error);
+  parent.append(box);
+  fields.set(path, { read, rule, box, error, input });
+}
+
+/* Only what differs from the device, so nothing else can be overwritten */
+function formChanges() {
+  const body = { config_version: cfg.config_version };
+  let n = 0;
+  for (const [path, f] of fields) {
+    const v = f.read(), same = v === PASSWORD_KEEP || (f.rule.type !== 'password' && v === getPath(cfg, path));
+    f.box.classList.toggle('changed', !same);
+    if (!same) { setPath(body, path, v); n++; }
+  }
+  return n ? body : null;
+}
+
+function changed() {
+  for (const f of fields.values()) f.error.hidden = true;
+  updateLock();
+}
+
+/* CFG-06: settings change only before arming */
+function updateLock() {
+  if (!cfg) return;
+  const free = state === 'PRELAUNCH';
+  const dirty = formChanges() !== null;
+  $('cfg-save').disabled = !free || !dirty;
+  for (const id of ['cfg-import', 'cfg-restore', 'cfg-reset']) $(id).disabled = !free;
+  $('cfg-state').textContent = free ? (dirty ? 'Changes are not saved yet.' : '')
+    : state === 'LANDED' ? 'Press "Ready for next flight" to change settings.' : 'Disarm to change settings.';
+  $('cfg-state').hidden = free && !dirty;
+}
+
+async function loadSettings() {
+  if (!host) return;
+  let rules;
+  try {
+    [cfg, rules] = await Promise.all(['/api/config', '/api/config/rules'].map(async (p) => {
+      const res = await fetch(api(p));
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }));
+  } catch (e) {
+    cfg = null;
+    $('cfg-form').hidden = true;
+    $('cfg-state').hidden = false;
+    $('cfg-state').textContent = 'The settings could not be loaded. Trying again.';
+    setTimeout(loadSettings, 3000);
+    return;
+  }
+  fields = new Map();
+  $('cfg-basic').textContent = $('cfg-advanced').textContent = '';
+  const byPath = new Map(rules.map((r) => [r.path, r]));
+  for (const row of BASIC) if (byPath.has(row[0])) addField($('cfg-basic'), byPath.get(row[0]), row);
+  for (const row of ADVANCED) {
+    if (row.length === 1) $('cfg-advanced').append(el('h3', { textContent: row[0] }));
+    else if (byPath.has(row[0])) addField($('cfg-advanced'), byPath.get(row[0]), row);
+  }
+  // A setting this page has no words for yet
+  for (const r of rules) if (!fields.has(r.path)) addField($('cfg-advanced'), r, [r.path, r.path, '', '']);
+  $('cfg-form').hidden = false;
+  updateLock();
+}
+
+const nameOf = (path) => LABELS.get(path)?.[1] ?? path;
+/* The own network and the joined one both have a name and a password */
+const fullName = (path) => nameOf(path) + (path.includes('wifi.ap.') ? ' (own network)' : '');
+function show(path, v) {
+  if (typeof v === 'boolean') return v ? 'on' : 'off';
+  if (v === '') return 'empty';
+  return (LABELS.get(path)?.[4]?.[v] ?? v) + (LABELS.get(path)?.[2] ? ' ' + LABELS.get(path)[2] : '');
+}
+
+/* Resolves to true after the yes button. Without yes it only informs */
+function ask(title, text, items, yes, danger) {
+  $('dlg-title').textContent = title;
+  $('dlg-text').textContent = text;
+  $('dlg-list').replaceChildren(...items.map((t) => el('li', { textContent: t })));
+  $('dlg-yes').hidden = !yes;
+  $('dlg-yes').textContent = yes || '';
+  $('dlg-yes').className = danger ? 'danger' : 'accent';
+  $('dlg-no').textContent = yes ? 'Cancel' : 'Close';
+  const dlg = $('dlg');
+  dlg.returnValue = '';
+  dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'yes'), { once: true }));
+}
+$('dlg-yes').addEventListener('click', () => $('dlg').close('yes'));
+$('dlg-no').addEventListener('click', () => $('dlg').close(''));
+
+/* -> answer of the device, or null after showing what went wrong. 400 with a list of errors is an answer */
+async function postConfig(path, body) {
+  try {
+    const res = await fetch(api(path), { method: 'POST', body });
+    const text = await res.text();
+    let answer = null;
+    try { answer = JSON.parse(text); } catch (e) {}
+    if (answer?.errors) return answer;
+    await ask('Not saved', answer?.error || text || 'The device refused.', []);
+  } catch (e) {
+    await ask('Not saved', 'No answer from the device. Check the connection, and look at the settings before you try again.', []);
+  }
+  return null;
+}
+
+function saved(answer) {
+  if (answer.restart) $('restart-note').hidden = false;
+  loadSettings();
+}
+
+const errorLines = (answer) => answer.errors.map((e) => `${fullName(e.path)}: ${e.text}` + (nameOf(e.path) === e.path ? '' : ` (${e.path})`));
+const changeLines = (answer) => answer.changes.map((c) => ('to' in c
+  ? `${fullName(c.path)}: ${show(c.path, c.from)} → ${show(c.path, c.to)}` : `${fullName(c.path)}: changes`));
+
+$('cfg-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const body = formChanges();
+  if (!body) return;
+  if (getPath(body, 'bean_webui.enabled') === false &&
+      !await ask('Switch off this web page?', 'After the restart there is no WiFi. Only conf.json on the USB stick can switch it on again.', [], 'Switch off', true)) return;
+  $('cfg-save').disabled = true;
+  const answer = await postConfig('/api/config', JSON.stringify(body));
+  if (answer?.ok) { saved(answer); return; }
+  updateLock();
+  if (!answer) return;
+  let first = null;
+  for (const e of answer.errors) {
+    const f = fields.get(e.path);
+    if (!f) continue;
+    f.error.textContent = e.text;
+    f.error.hidden = false;
+    first ??= f;
+  }
+  if (!first) { ask('Not saved', 'Nothing was changed.', errorLines(answer)); return; }
+  if ($('cfg-advanced').contains(first.box)) $('cfg-more').open = true;
+  first.input.focus();
+});
+
+$('cfg-export').addEventListener('click', () => { location.href = api('/api/config?download=1'); });
+
+/* Check on the device, show the differences, save after confirmation (CFG-10) */
+async function proposal(title, path, body) {
+  const check = await postConfig(path + '?check=1', body);
+  if (!check) return;
+  if (!check.ok) { ask('This file has errors', 'Nothing was changed. Correct these lines and try again.', errorLines(check)); return; }
+  const lines = [...changeLines(check), ...check.notes.map((n) => 'Note: ' + n)];
+  if (!check.changes.length) { ask(title, 'These settings are the same as on the device.', lines); return; }
+  if (!await ask(title, check.restart ? 'These settings change. Some need a restart.' : 'These settings change.', lines, 'Save')) return;
+  const answer = await postConfig(path, body);
+  if (answer?.ok) saved(answer);
+}
+
+$('cfg-import').addEventListener('click', () => $('cfg-file').click());
+$('cfg-file').addEventListener('change', async () => {
+  const file = $('cfg-file').files[0];
+  $('cfg-file').value = ''; // the same file can be chosen again
+  if (!file) return;
+  if (file.size > 16384) { ask('Not a settings file', 'A settings file is smaller than 16 kB.', []); return; }
+  const text = (await file.text()).replace(/^﻿/, '');
+  try { JSON.parse(text); } catch (e) { ask('This file cannot be read', 'It is not valid JSON. Nothing was changed.', [e.message]); return; }
+  proposal('Import settings', '/api/config', text);
+});
+$('cfg-restore').addEventListener('click', () => proposal('Previous settings', '/api/config/restore'));
+$('cfg-reset').addEventListener('click', async () => {
+  if (!await ask('Back to all defaults?', 'Everything becomes as on a new device, including WiFi. After a restart the device has its own network again, with the standard password. "Previous settings" brings back what you have now.', [], 'Reset', true)) return;
+  const answer = await postConfig('/api/config/reset');
+  if (answer?.ok) saved(answer);
 });
 
 $('reboot-btn').addEventListener('click', async () => {
-  if (!confirm('Reboot the Skybean now?')) return;
-  try { await fetch(api('/api/reboot'), { method: 'POST' }); } catch (e) {}
-  $('wifi-note').hidden = true;
+  if (!await ask('Restart the Skybean?', 'The page comes back after a few seconds. With other WiFi settings, connect to the new network first.', [], 'Restart')) return;
+  try {
+    const res = await fetch(api('/api/reboot'), { method: 'POST' });
+    if (!res.ok) ask('Not restarted', (await res.json()).error, []);
+  } catch (e) {}
 });
+
+/* ---------- flight result ---------- */
+
+const results = new Map(); // name and size -> answer
+let shownFlight = '';
+
+async function showFlight(f) {
+  const key = f.name + f.size;
+  shownFlight = key;
+  $('flight-card').hidden = false;
+  $('flight-name').textContent = f.name;
+  for (const id of ['f-height', 'f-apogee', 'f-accel', 'f-time', 'f-speed']) $(id).textContent = '…';
+  $('f-note').hidden = true;
+  let r = results.get(key), problem = '';
+  if (!r) {
+    try {
+      const res = await fetch(api('/api/logs/summary?name=' + encodeURIComponent(f.name)));
+      if (!res.ok) problem = await res.text(); else results.set(key, r = await res.json());
+    } catch (e) { problem = 'No answer from the device.'; }
+  }
+  if (shownFlight !== key) return; // another flight was chosen meanwhile
+  $('f-height').textContent = r ? r.max_height_m.toFixed(0) + ' m' : '–';
+  $('f-apogee').textContent = r ? r.apogee_s.toFixed(1) + ' s' : '–';
+  $('f-accel').textContent = r ? (r.accel_limited ? 'more than ' : '') + (r.max_accel_ms2 / 9.80665).toFixed(1) + ' g' : '–';
+  $('f-time').textContent = r?.landed ? r.duration_s.toFixed(0) + ' s' : '–';
+  $('f-speed').textContent = r?.landed ? r.landing_speed_ms.toFixed(1) + ' m/s' : '–';
+  const fast = r?.landed && r.landing_speed_ms > 11;
+  $('f-speed').className = fast ? 'bad' : '';
+  const notes = [problem, r && !r.landed ? 'The landing is not complete in this log.' : '',
+    fast ? 'Landed faster than 11 m/s, the limit in the Tripoli safety code. Use a larger parachute.' : ''].filter(Boolean);
+  $('f-note').textContent = notes.join(' ');
+  $('f-note').hidden = !notes.length;
+}
 
 /* ---------- flight logs ---------- */
 
@@ -344,6 +668,12 @@ async function refreshLogs() {
     const name = document.createElement('td');
     name.textContent = f.name + (f.active ? ' •' : '');
     name.title = f.active ? 'currently being written' : '';
+
+    if (isFlight(f) && !f.active) {
+      const open = el('button', { className: 'small', textContent: f.name, title: 'show the result' });
+      open.addEventListener('click', () => { showFlight(f); $('flight-card').scrollIntoView({ behavior: 'smooth' }); });
+      name.replaceChildren(open);
+    }
 
     const size = document.createElement('td');
     size.textContent = fmtSize(f.size);
@@ -376,18 +706,25 @@ async function refreshLogs() {
     tr.append(name, size, dl, del);
     tbody.appendChild(tr);
   }
+
+  // After a landing the newest flight shows by itself. Not while armed: reading a file keeps the flash busy
+  const last = files.filter((f) => isFlight(f) && !f.active).sort((a, b) => parseInt(a.name.slice(7)) - parseInt(b.name.slice(7))).pop();
+  if (!last) $('flight-card').hidden = true;
+  else if (newestFlight !== last.name && (state === 'PRELAUNCH' || state === 'LANDED')) { newestFlight = last.name; showFlight(last); }
 }
+let newestFlight = '';
+
+const isFlight = (f) => /^flight_\d+\.bin$/i.test(f.name);
 
 $('refresh-logs').addEventListener('click', refreshLogs);
 
 /* ---------- init ---------- */
 
 setHost();
-refreshStatus();
+refreshStatus().then(refreshLogs); // the state decides whether the last flight is read
 setInterval(refreshStatus, 5000);
 connectWs();
-refreshLogs();
-loadWifiSettings();
+loadSettings();
 </script>
 </body>
 </html>

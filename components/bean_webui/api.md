@@ -42,6 +42,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "ready": true,
     "problems": "",
     "config_warnings": "",
+    "restart_needed": false,
     "slow_only": false,
     "free_kb": 1936,
     "max_height_m": 0,
@@ -59,7 +60,8 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   ```
   * `flight_state`: `PRELAUNCH`, `ARMED`, `LAUNCH` (not confirmed yet), `ASCENT`, `DESCENT` or `LANDED`. **Clients must tolerate unknown values.**
   * `ready`: arming is possible. `problems`: text with every fault and warning, empty when there are none.
-  * `config_warnings`: values of `conf.json` that were replaced.
+  * `config_warnings`: what the device changed in `conf.json` at the start. Empty again after saving.
+  * `restart_needed`: saved settings wait for a restart.
   * `slow_only`: armed automatically with less than 150 kB free, so only slow logging.
   * `longest_gap_us`, `missed_samples`, `dropped_records`: since arming.
   * `battery_mv`: `-1` until the first measurement.
@@ -87,23 +89,44 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 * **Success Response (200 OK):** chunked stream with `Content-Disposition: attachment`. `format=csv` converts a flight, with the same result as `tools/flightlog.py`.
 * **Errors:** `400` invalid name (only `[A-Za-z0-9._-]`, no leading dot, < 32 chars), `404` no such file.
 
-### 2.5 Delete a log
+### 2.5 Flight result
+* **Endpoint:** `GET /api/logs/summary?name=flight_NNN.bin`
+* **Success Response (200 OK):**
+  ```json
+  {"max_height_m":312.4,"apogee_s":7.9,"max_accel_ms2":98.1,"accel_limited":false,
+   "landed":true,"duration_s":68.0,"landing_speed_ms":5.2}
+  ```
+  * Height: the estimate up to the detected highest point, so without the pressure pulse of the ejection. Acceleration: the measured vector while the motor burns, 9.8 at rest.
+  * Landing speed: barometer, over the last 4 s before touchdown. `duration_s` and `landing_speed_ms` are missing when `landed` is false.
+  * `tools/flightlog.py` gives the same values.
+* **Errors:** `400` invalid name, `404` no such file, `500` no flight in this file.
+
+### 2.5.1 Delete a log
 * **Endpoint:** `DELETE /api/logs?name=<file>`
 * **Success Response (200 OK):** `{"deleted":true}`
 * **Errors:** `400` invalid name, `404` no such file, `409 Conflict` `{"error":"log file is active"}` when the logger holds the file open.
 
-### 2.6 Read / update device configuration
-* **Endpoint:** `GET /api/config`
-* **Success Response (200 OK):** the full live configuration tree (contents of `conf.json` merged over firmware defaults). Note: includes the WiFi credentials in plain text.
+### 2.6 Settings
+The rules are in `components/bean_context/config_rules.c`, the defaults in `default.json`. Settings change only in `PRELAUNCH`; otherwise the answer is `409` `{"error":"reason"}`.
 
-* **Endpoint:** `POST /api/config`
-* **Request body:** a JSON object with any subset of the configuration tree, e.g.:
-  ```json
-  {"bean_webui":{"wifi":{"sta":{"enabled":true,"ssid":"MyNet","password":"secret"}}}}
-  ```
-  Values are deep-merged into the live config: unknown keys are ignored, type mismatches keep the current value. On change the result is persisted to `conf.json`. Body limit 4 KB. Most settings (WiFi, sample rate) take effect **after reboot** (see §2.7).
-* **Success Response (200 OK):** `{"updated":3,"ignored":0,"type_mismatches":0,"out_of_range":0}`. A number outside its limits is replaced by the default
-* **Errors:** `400` missing/oversized body or invalid JSON, `409` while armed or in flight, `500` persist failure.
+* **`GET /api/config[?download=1]`**: all settings, **without passwords**. With `download=1` as a file that can be imported again.
+* **`GET /api/config/rules`**: list with `path`, `type` (`bool`, `number`, `option`, `text`, `hostname`, `password`), `restart` and, where they apply, `default`, `min`, `max`, `whole`, `options`. A password has `set` (present or not) and no default.
+* **`POST /api/config[?check=1]`**: any part of the settings, or a whole file, up to 16 kB. Settings that are missing keep their value, so do passwords. With one error nothing changes. With `check=1` nothing is saved.
+* **`POST /api/config/reset`**: all defaults, including WiFi.
+* **`POST /api/config/restore[?check=1]`**: the settings from before the last save (`conf.bak`). `404` when there are none.
+
+The three `POST` requests answer `200`, or `400` when there are errors:
+```json
+{"ok":false,"saved":false,"restart":false,
+ "errors":[{"path":"flight.launch_accel_g","text":"must be a number from 1.5 to 5"}],
+ "changes":[{"path":"flight.imu_fast_hz","from":400,"to":200},{"path":"bean_webui.wifi.sta.password"}],
+ "notes":["bean_battery.low_voltage has a new name"]}
+```
+* `restart`: a change works after a restart (WiFi, host name, web page on or off). The rest works immediately, or from the next arming.
+* `changes` never contains a password, only its path.
+* Other failures give plain text: `400` no readable JSON, `500` not saved.
+
+`config_version` is the layout of the file, now 2. A file without it counts as version 1: old names are converted, and settings that no longer exist give a note. In a file of the present version an unknown name is an error, because it is probably a typing mistake.
 
 #### WiFi mode (`bean_webui.wifi.mode`)
 | Value | Behavior |
@@ -114,7 +137,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warning.
 
-### 2.7 Reboot
+### 2.7 Restart
 * **Endpoint:** `POST /api/reboot`
 * **Success Response (200 OK):** `{"rebooting":true}` — the device restarts ~0.5 s later. Used to apply saved WiFi settings in the field.
 

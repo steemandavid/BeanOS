@@ -187,6 +187,30 @@ int log_csv(const uint8_t *data, int n, int chunk, char *out, int max)
     return flog_csv_finish(&c) ? (int)s.n : -1;
 }
 
+int log_summary(const uint8_t *data, int n, int chunk, double *out)
+{
+    static flog_summarizer_t s;
+    static float heights[4400];
+    flog_summary_t r;
+    flog_summary_init(&s, heights, 4400);
+    for (int i = 0; i < n; i += chunk)
+    {
+        if (!flog_summary_feed(&s, data + i, (size_t)(n - i < chunk ? n - i : chunk)))
+        {
+            return 0;
+        }
+    }
+    if (!flog_summary_finish(&s, &r))
+    {
+        return 0;
+    }
+    const double v[] = {
+        r.max_height, r.apogee_s, r.max_accel, r.accel_limited, r.landed, r.duration_s, r.landing_speed
+    };
+    memcpy(out, v, sizeof(v));
+    return 1;
+}
+
 // Flash model for safe_sector: the power fails during operation number `cut`, halfway that operation
 #define T_SECTORS 4
 static uint8_t flash_j[4][SAFE_SECTOR_SIZE], flash_t[T_SECTORS][SAFE_SECTOR_SIZE];

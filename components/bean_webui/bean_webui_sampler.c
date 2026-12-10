@@ -10,7 +10,6 @@
 static const char *TAG = "BEAN_WEBUI_SAMPLER";
 
 static TaskHandle_t sampler_task_handle = NULL;
-static uint32_t period_ms;
 
 static void vtask_webui_sampler(void *pvParameter)
 {
@@ -19,7 +18,8 @@ static void vtask_webui_sampler(void *pvParameter)
 
     while (1)
     {
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(period_ms));
+        int hz = config_store_live().live_hz; // can change while running (CFG-07)
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000 / (hz > 0 ? hz : 5)));
 
         static bool had_clients = false;
         bool has_clients        = bean_webui_ws_has_clients();
@@ -59,22 +59,14 @@ static void vtask_webui_sampler(void *pvParameter)
     }
 }
 
-esp_err_t bean_webui_sampler_start(bean_context_t *ctx, int update_hz)
+esp_err_t bean_webui_sampler_start(bean_context_t *ctx)
 {
-    if (update_hz < 1)
-        update_hz = 1;
-    if (update_hz > 10)
-        update_hz = 10;
-
-    period_ms = 1000 / update_hz;
-
     xTaskCreate(&vtask_webui_sampler, "webui_sampler", 4096, NULL, tskIDLE_PRIORITY + 1, &sampler_task_handle);
     if (sampler_task_handle == NULL)
     {
         ESP_LOGE(TAG, "Failed to create sampler task");
         return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "Live values at %d Hz", update_hz);
     return ESP_OK;
 }
 

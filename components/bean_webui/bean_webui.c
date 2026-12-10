@@ -29,10 +29,7 @@ esp_err_t bean_webui_init(bean_context_t *ctx)
     ESP_RETURN_ON_ERROR(bean_webui_wifi_init(webui_cfg), TAG, "WiFi init failed");
     ESP_RETURN_ON_ERROR(bean_webui_http_init(ctx), TAG, "HTTP server init failed");
 
-    const cJSON *hz = cJSON_GetObjectItem(webui_cfg, "sensor_update_hz");
-    ESP_RETURN_ON_ERROR(bean_webui_sampler_start(ctx, cJSON_IsNumber(hz) ? (int)cJSON_GetNumberValue(hz) : 5),
-                        TAG,
-                        "Sampler start failed");
+    ESP_RETURN_ON_ERROR(bean_webui_sampler_start(ctx), TAG, "Sampler start failed");
 
     running = true;
     ESP_LOGI(TAG, "Web UI up");

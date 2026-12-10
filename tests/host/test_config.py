@@ -1,0 +1,93 @@
+"""Settings: limits, import, older files and saving (CFG-02, CFG-03, CFG-08 to CFG-14)"""
+import copy, json, os, tempfile, unittest
+from pathlib import Path
+from configlib import *
+V = {"config_version": 2}; RULES = {r["path"]: r for r in describe()}
+WIFI = "bean_webui.wifi."; MINE = update({**V, "bean_webui": {"wifi": {"ap": {"password": "ap-secret-1"}, "sta": {"ssid": "Home", "password": "home-secret-2"}}}})["config"]
+paths = lambda r, k="errors": [e["path"] for e in r[k]]
+read = lambda *p: Path(ROOT, *p).read_text(encoding="utf-8")
+
+class Rules(unittest.TestCase):
+    def test_every_setting_is_known_everywhere(s):
+        s.assertEqual(set(RULES) | {"config_version"}, set(leaves(DEFAULTS))); page = read("components", "bean_webui", "web", "index.html"); text = read("components", "bean_storage", "conf_help.txt")
+        for p in RULES: s.assertTrue("'%s'" % p in page, p); s.assertRegex(text, r"\b%s\b" % p.split(".")[-1] if ".ap." not in p and ".sta." not in p else r"wifi\.(ap|sta)")
+        s.assertTrue(update(DEFAULTS)["ok"])
+    def test_limits(s):                                                  # CFG-02
+        for p, r in RULES.items():
+            if r["type"] != "number": continue
+            for v in r.get("options", [r["min"], r["max"]]): s.assertEqual([e for e in paths(update({**V, **at(p, v)})) if e == p and "voltage" not in p], [], (p, v))
+            bad = [r["min"]-.01, r["max"]+.01, -1e300, 1e300, "3", None, True, [], {}] + ([r["min"]+.5] if r["whole"] else []) + ([x+1 for x in r["options"]] if "options" in r else [])
+            for v in bad:
+                u = update({**V, **at(p, v)}); s.assertFalse(u["ok"], (p, v)); s.assertIn(p, paths(u))
+                f = update(at(p, v), fix=True); s.assertTrue(f["ok"]); s.assertEqual(leaves(f["config"]), leaves(DEFAULTS)); s.assertIn(p, paths(f))
+    def test_other_types(s):
+        good = {"flight.auto_arm_on_boot": [True, False], "bean_webui.mdns_hostname": ["a", "my-rocket2", "x"*31], WIFI+"mode": ["ap", "apsta", "sta"], WIFI+"ap.ssid": ["", "x"*32, "Café"],
+                WIFI+"sta.ssid": ["", "é"*16], WIFI+"sta.password": ["", "12345678", "x"*63]}
+        bad = {"flight.auto_arm_on_boot": [0, 1, "true", None], "bean_webui.mdns_hostname": ["", "-a", "a-", "a b", "a.b", "é", "x"*32, 5], WIFI+"mode": ["", "AP", 1], WIFI+"ap.ssid": ["x"*33, "a\nb", 1],
+               WIFI+"sta.ssid": ["é"*17], WIFI+"sta.password": ["1234567", "x"*64, "passéword", "tab\t12345", 12345678]}
+        for p, L in good.items():
+            for v in L: u = update({**V, **at(p, v)}); s.assertTrue(u["ok"], (p, v, u["errors"])); s.assertEqual(leaves(u["config"])[p], v)
+        for p, L in bad.items():
+            for v in L: s.assertEqual(paths(update({**V, **at(p, v)})), [p], v)
+    def test_voltages_together(s):
+        s.assertFalse(update({**V, "bean_battery": {"low_voltage_v": 3.4, "critical_voltage_v": 3.6}})["ok"]); s.assertTrue(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.6}})["ok"])
+        s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.1}}, fix=True)["config"], DEFAULTS)
+    def test_bad_text(s):                                                # CFG-03
+        for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
+        s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})
+
+class Import(unittest.TestCase):
+    def test_one_error_changes_nothing_and_all_are_listed(s):            # CFG-10
+        bad = {**V, "flight": {"launch_accel_g": 9, "imu_fast_hz": 200, "lunch": 1}, "bean_webui": 5, "other": {}}
+        u = update(bad, MINE); s.assertFalse(u["ok"]); s.assertEqual(sorted(paths(u)), ["bean_webui", "flight.launch_accel_g", "flight.lunch", "other"])
+    def test_missing_settings_stay(s):
+        u = update({**V, "flight": {"imu_fast_hz": 200}}, MINE); want = copy.deepcopy(MINE); want["flight"]["imu_fast_hz"] = 200
+        s.assertEqual(u["config"], want); s.assertEqual(u["changes"], [{"path": "flight.imu_fast_hz", "from": 400, "to": 200}]); s.assertFalse(u["restart"])
+    def test_export_reset_import(s):                                     # CFG-08, CFG-10, CFG-14
+        mine = update({**V, "flight": {"launch_accel_g": 3.25, "auto_arm_on_boot": True}, "bean_battery": {"low_voltage_v": 3.7}}, MINE)["config"]; out = public(mine)
+        reset = update(DEFAULTS, mine)["config"]; s.assertEqual(reset, DEFAULTS); back = update(out, reset); s.assertTrue(back["ok"]); s.assertEqual(public(back["config"]), out)
+        s.assertEqual(update(out, mine)["config"], mine); s.assertEqual(update(out, mine)["changes"], [])
+    def test_passwords_never_leave(s):                                   # CFG-09
+        u = update({"bean_webui": {"wifi": {"sta": {"password": "new-secret-3"}}}}, MINE)
+        for t in (public(MINE), describe(MINE), u["changes"], u["errors"], update(at(WIFI+"sta.password", "short-4"), MINE)["errors"], update(at(WIFI+"sta.password", "short-4"), MINE)["changes"]): s.assertNotRegex(json.dumps(t), "secret|short-|password\":")
+        s.assertEqual(u["changes"], [{"path": WIFI+"sta.password"}]); s.assertTrue(u["restart"]); d = {r["path"]: r for r in describe(MINE)}
+        s.assertTrue(d[WIFI+"sta.password"]["set"]); s.assertFalse(RULES[WIFI+"sta.password"]["set"])
+    def test_order_is_fixed(s):                                          # CFG-11
+        u = update({"bean_battery": {"critical_voltage_v": 3.2}, **V, "flight": {"imu_slow_hz": 50, "launch_accel_g": 3}}); s.assertEqual(list(leaves(u["config"])), list(leaves(DEFAULTS)))
+
+class OlderFiles(unittest.TestCase):                                     # CFG-13
+    def test_first_version(s):
+        old = json.loads(read("tests", "host", "data", "conf_v1.json")); old["bean_battery"] = {"low_voltage": 3.65, "critical_voltage": 3.45}; old["bean_webui"]["wifi"]["sta"] = {"ssid": "Home", "password": "home-secret-2"}
+        for fix in (True, False):
+            u = update(old, fix=fix); c = u["config"]; s.assertTrue(u["ok"]); s.assertEqual(c["bean_battery"], {"low_voltage_v": 3.65, "critical_voltage_v": 3.45}); s.assertEqual(c["bean_webui"]["wifi"]["sta"]["password"], "home-secret-2")
+            s.assertEqual((c["config_version"], len(u["notes"]), u["errors"]), (2, 2, []))
+    def test_original_beanos(s):
+        old = json.loads(read("tests", "host", "data", "conf_upstream.json")); old["bean_webui"]["wifi"]["sta"]["ssid"] = "Home"
+        for fix in (True, False): u = update(old, fix=fix); s.assertTrue(u["ok"], u["errors"]); s.assertEqual(u["config"]["bean_webui"]["wifi"]["sta"]["ssid"], "Home"); s.assertTrue(any("bean_core" in n for n in u["notes"])); s.assertEqual(set(leaves(u["config"])), set(leaves(DEFAULTS)))
+    def test_new_name_wins(s): s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.8, "low_voltage": 3.6}})["config"]["bean_battery"]["low_voltage_v"], 3.8)
+    def test_newer_or_strange_version(s):
+        for v in (3, 0, 1.5, "2", None): s.assertFalse(update({"config_version": v})["ok"], v); u = update({"config_version": v, "flight": {"launch_accel_g": 3, "new": 1}}, fix=True); s.assertEqual((u["config"]["flight"]["launch_accel_g"], u["config"]["config_version"]), (3, 2))
+
+class Saving(unittest.TestCase):                                         # CFG-12
+    def setUp(s): t = tempfile.TemporaryDirectory(); s.addCleanup(t.cleanup); s.d = t.name; s.f = lambda n: os.path.join(s.d, n)
+    def put(s, n, b): Path(s.f(n)).write_bytes(b)
+    def test_save_load_and_previous(s):
+        s.assertEqual(load(s.d), (MISSING, None)); s.assertEqual(save(s.d, DEFAULTS)[0], 1); s.assertIsNone(previous(s.d)); s.assertEqual(save(s.d, MINE)[0], 1)
+        s.assertEqual(load(s.d), (OK, MINE)); s.assertEqual(previous(s.d), DEFAULTS); s.assertEqual(sorted(os.listdir(s.d)), ["conf.bak", "conf.json"]); s.assertIn("\n\t", Path(s.f("conf.json")).read_text())
+    def test_power_loss_at_every_step(s):
+        n = None
+        for cut in range(1, 99):
+            for x in os.listdir(s.d): os.unlink(s.f(x))
+            save(s.d, MINE); save(s.d, DEFAULTS); r, ops = save(s.d, MINE, cut)
+            if r == 1: n = cut; break
+            got, c = load(s.d); s.assertEqual(got, OK, cut); s.assertIn(c, (DEFAULTS, MINE), cut)
+            s.assertEqual(save(s.d, MINE)[0], 1); s.assertEqual(load(s.d), (OK, MINE)); s.assertIsNotNone(previous(s.d))
+        s.assertGreater(n, 5)
+    def test_damaged_file_is_kept(s):                                    # CFG-03
+        for b in (b"", b'{"flight": {', b"x"*20000):
+            save(s.d, MINE); s.put("conf.json", b); s.assertEqual(load(s.d), (DAMAGED, None)); s.assertEqual(Path(s.f("conf.bad")).read_bytes(), b); s.assertEqual(load(s.d), (MISSING, None))
+    def test_removed_file_gives_defaults(s): save(s.d, MINE); save(s.d, MINE); os.unlink(s.f("conf.json")); s.assertEqual(load(s.d), (MISSING, None))
+    def test_windows_editor(s): s.put("conf.json", b"\xef\xbb\xbf" + json.dumps(MINE, indent=1).replace("\n", "\r\n").encode()); s.assertEqual(load(s.d), (OK, MINE))
+    def test_no_space(s): s.assertEqual(save(s.f("missing"), MINE)[0], 0)
+
+if __name__ == "__main__": unittest.main()

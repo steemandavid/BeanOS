@@ -8,26 +8,32 @@
 #include "pins.h"
 #include <stdbool.h>
 #include "cJSON.h"
+#include "config_rules.h"
 
 typedef struct bean_context
 {
     EventGroupHandle_t system_event_group;
 } bean_context_t;
 
-typedef struct config_merge_result
+// Settings that tasks read while the web page can change them
+typedef struct
 {
-    bool config_changed;
-    bool needs_storage_update;
-    int items_updated;
-    int items_ignored;
-    int type_mismatches;
-    int out_of_range; // replaced by the default
-} config_merge_result_t;
-
-const cJSON *config_store_get(void);
-const char *config_store_warnings(void); // problems found in the last merge, empty when none
-void config_store_add_warning(const char *text);
-
-config_merge_result_t bean_context_initialize_config(cJSON *config);
+    bool wifi_off_in_flight;
+    int low_mv, critical_mv;
+    int live_hz;
+} config_live_t;
 
 esp_err_t bean_context_init(bean_context_t **ctx);
+
+// The tree can be replaced by the web server task. Use it only there or before that task starts. Other tasks use
+// config_store_live
+const cJSON *config_store_get(void);
+const cJSON *config_store_defaults(void);
+config_live_t config_store_live(void);
+
+bool config_store_load(const cJSON *stored); // at the start. true: the file needs an update
+void config_store_replace(config_update_t *update); // takes over update->config
+bool config_store_restart_needed(void); // a saved change waits for a restart
+
+const char *config_store_warnings(void); // about conf.json at the start, empty when there are none
+void config_store_add_warning(const char *text);

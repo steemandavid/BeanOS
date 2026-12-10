@@ -1,13 +1,17 @@
-# Flight logic tests on the PC
+# Tests on the PC
 
-`components/bean_flight/flight_logic.c` has no hardware dependency, so the same code runs here (FL-14). Needs only `gcc` and Python 3.
+`components/bean_flight/flight_logic.c` has no hardware dependency, so the same code runs here (FL-14). The settings code runs here too. Needs `gcc` and Python 3, and cJSON for the settings: from `managed_components` after a build, or the package `libcjson-dev`.
 
-    cd tests/host && python3 -m unittest -v test_flights test_simulated test_log test_storage
+    cd tests/host && python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_page
 
 - `test_flights.py` replays 34 real logs. A change may not make the result worse.
 - `test_simulated.py` covers small rockets, sensor faults, false launches, restarts and each protection separately.
 - `test_log.py` covers the log format, the ring buffer and the CSV of device and PC.
 - `test_storage.py` cuts the power at every flash step while the file list changes.
+- `test_summary.py` compares the flight result with simulated and real flights.
+- `test_config.py` covers limits, import, files of older firmware and a power loss at every step of saving.
+- `test_page.py` uses the web page in a browser. Needs `playwright` and is skipped without it.
+- `fake_device.py` shows the web page without a device: `python3 fake_device.py`, then open http://localhost:8000.
 - `export_flights.py` rebuilds `data/flights.json.gz`.
 
 The flight data comes from [AerospaceNU/rocket-flight-data](https://github.com/AerospaceNU/rocket-flight-data), commit `406faa7`, GPL-3.0. It is resampled and shortened. The reference apogee is a parabola through the barometer data before ejection, so it is not fully independent of the logic.

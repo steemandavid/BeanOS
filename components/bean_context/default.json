@@ -1,4 +1,5 @@
 {
+    "config_version": 2,
     "flight": {
         "auto_arm_on_boot": false,
         "launch_accel_g": 2,
@@ -25,7 +26,7 @@
         }
     },
     "bean_battery": {
-        "low_voltage": 3.5,
-        "critical_voltage": 3.3
+        "low_voltage_v": 3.5,
+        "critical_voltage_v": 3.3
     }
 }

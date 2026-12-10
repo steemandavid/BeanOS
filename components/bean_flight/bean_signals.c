@@ -48,19 +48,17 @@ static void beep_height(float height)
 
 static led_color_rgb_t battery_color(void)
 {
-    const cJSON *section  = cJSON_GetObjectItem(config_store_get(), "bean_battery");
-    const cJSON *low      = cJSON_GetObjectItem(section, "low_voltage");
-    const cJSON *critical = cJSON_GetObjectItem(section, "critical_voltage");
-    int mv                = bean_battery_get_voltage_mv();
+    config_live_t config = config_store_live();
+    int mv               = bean_battery_get_voltage_mv();
     if (mv < 0)
     {
         return OFF;
     }
-    if (mv <= (cJSON_IsNumber(critical) ? critical->valuedouble : 3.3) * 1000)
+    if (mv <= config.critical_mv)
     {
         return RED;
     }
-    return mv <= (cJSON_IsNumber(low) ? low->valuedouble : 3.5) * 1000 ? YELLOW : GREEN;
+    return mv <= config.low_mv ? YELLOW : GREEN;
 }
 
 static void signals_task(void *arg)

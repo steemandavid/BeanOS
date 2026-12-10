@@ -24,7 +24,6 @@
 #include "driver/gpio.h"
 #include "bean_webui.h"
 #include "hal/usb_serial_jtag_ll.h"
-#include "cJSON.h"
 
 static char TAG[] = "MAIN";
 
@@ -56,12 +55,6 @@ static esp_err_t bean_init(void)
         imu_ok  = imu_ok || bean_imu_init() == ESP_OK;
     }
     return ESP_OK;
-}
-
-static bool wifi_off_in_flight(void)
-{
-    const cJSON *section = cJSON_GetObjectItem(config_store_get(), "flight");
-    return !cJSON_IsFalse(cJSON_GetObjectItem(section, "wifi_off_in_flight"));
 }
 
 void app_main()
@@ -134,7 +127,7 @@ void app_main()
     {
         bean_flight_status_t status;
         bean_flight_get_status(&status);
-        bool want = !bean_flight_in_flight(status.state) || (!interrupted && !wifi_off_in_flight());
+        bool want = !bean_flight_in_flight(status.state) || (!interrupted && !config_store_live().wifi_off_in_flight);
         if (want && !started)
         {
             started = radio = true;
