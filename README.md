@@ -10,6 +10,7 @@ A miniature ESP32-based DIY rocket flightcomputer and data logger.
 - [Web API and flight files](components/bean_webui/api.md)
 - [PC tests](tests/host/README.md)
 - [V1 bench test results](docs/TESTS_V1.md)
+- [V2 test results](docs/TESTS_V2.md)
 
 See the linked documents above for setup instructions, architecture, and coding standards.
 

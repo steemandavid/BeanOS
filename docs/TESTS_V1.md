@@ -17,4 +17,4 @@ Bench tests of 2026-12-09 on one SkyBean Nano (PCB E2.10), USB power, no battery
 | ARM-05 | WiFi | Off in flight, back about 1 s after landing |
 | CFG-02 | Values below, on and above the limits of three settings | All correct |
 
-Not tested yet: battery power, a real power cut, LEDs and buzzer, a sensor that fails, a damaged `conf.json`, USB plugged in while armed, and a real flight. Reserving the file causes gaps up to 50 ms in the first seconds after arming.
+Not tested yet: battery power, a real power cut, LEDs and buzzer, a sensor that fails, USB plugged in while armed, and a real flight. Reserving the file causes gaps up to 50 ms in the first seconds after arming.

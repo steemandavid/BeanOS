@@ -111,7 +111,7 @@ The rules are in `components/bean_context/config_rules.c`, the defaults in `defa
 
 * **`GET /api/config[?download=1]`**: all settings, **without passwords**. With `download=1` as a file that can be imported again.
 * **`GET /api/config/rules`**: list with `path`, `type` (`bool`, `number`, `option`, `text`, `hostname`, `password`), `restart` and, where they apply, `default`, `min`, `max`, `whole`, `options`. A password has `set` (present or not) and no default.
-* **`POST /api/config[?check=1]`**: any part of the settings, or a whole file, up to 16 kB. Settings that are missing keep their value, so do passwords. With one error nothing changes. With `check=1` nothing is saved.
+* **`POST /api/config[?check=1]`**: any part of the settings, or a whole file, up to 16 kB, 400 items and 8 levels. At most 25 errors and 25 notes are listed. Settings that are missing keep their value, so do passwords. With one error nothing changes. With `check=1` nothing is saved.
 * **`POST /api/config/reset`**: all defaults, including WiFi.
 * **`POST /api/config/restore[?check=1]`**: the settings from before the last save (`conf.bak`). `404` when there are none.
 
