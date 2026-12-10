@@ -17,7 +17,8 @@ typedef struct
     bool restart; // a change works after a restart
 } config_update_t;
 
-// NULL when the text is not a JSON object. Also refuses deep nesting, which would overflow the stack
+// NULL when the text is not a JSON object. Also refuses deep nesting and very long lists,
+// which would overflow the stack or fill the memory
 cJSON *config_parse(const char *text, size_t length);
 
 // Applies incoming to a copy of current. Settings that are missing keep their value.

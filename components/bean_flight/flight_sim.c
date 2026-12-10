@@ -140,6 +140,12 @@ static void list_cb(const char *name, size_t size, void *arg)
     printf("@L %s %u\n", name, (unsigned)size);
 }
 
+static unsigned stack_left(const char *task)
+{
+    TaskHandle_t handle = xTaskGetHandle(task);
+    return handle != NULL ? (unsigned)uxTaskGetStackHighWaterMark(handle) : 0;
+}
+
 static void run(char *c)
 {
     bean_flight_status_t s;
@@ -228,7 +234,7 @@ static void run(char *c)
         bean_flight_get_status(&s);
         recorder_get_stats(&r);
         printf("\n@? %s h=%.1f v=%.1f max=%.1f tilt=%.1f problems=%lx free=%lu gap=%lu missed=%lu dropped=%lu fill=%lu "
-               "write=%lu failed=%d sim=%.1f heap=%lu slow=%d\n",
+               "write=%lu failed=%d sim=%.1f heap=%lu slow=%d minheap=%lu main=%u httpd=%u\n",
                flight_logic_state_name(s.state),
                s.height,
                s.velocity,
@@ -244,7 +250,10 @@ static void run(char *c)
                r.write_failed,
                sim.magic == SIM_FLYING ? sim.h : 0.0f,
                (unsigned long)esp_get_free_heap_size(),
-               s.slow_only);
+               s.slow_only,
+               (unsigned long)esp_get_minimum_free_heap_size(),
+               stack_left("main"),
+               stack_left("httpd"));
         break;
     default:
         break;

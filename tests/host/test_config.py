@@ -40,6 +40,9 @@ class Import(unittest.TestCase):
     def test_one_error_changes_nothing_and_all_are_listed(s):            # CFG-10
         bad = {**V, "flight": {"launch_accel_g": 9, "imu_fast_hz": 200, "lunch": 1}, "bean_webui": 5, "other": {}}
         u = update(bad, MINE); s.assertFalse(u["ok"]); s.assertEqual(sorted(paths(u)), ["bean_webui", "flight.launch_accel_g", "flight.lunch", "other"])
+    def test_many_errors(s):
+        many = lambda n: {**V, "x": 1, "flight": {"k%d" % i: 1 for i in range(n)}}; u = update(many(300)); s.assertFalse(u["ok"]); s.assertEqual((len(u["errors"]), u["errors"][-1]["path"]), (26, "")); s.assertIsNone(parse(json.dumps(many(500)).encode()))
+        s.assertEqual(len(update({"flight": {"k%d" % i: 1 for i in range(300)}})["notes"]), 25)
     def test_missing_settings_stay(s):
         u = update({**V, "flight": {"imu_fast_hz": 200}}, MINE); want = copy.deepcopy(MINE); want["flight"]["imu_fast_hz"] = 200
         s.assertEqual(u["config"], want); s.assertEqual(u["changes"], [{"path": "flight.imu_fast_hz", "from": 400, "to": 200}]); s.assertFalse(u["restart"])
@@ -80,7 +83,7 @@ class Saving(unittest.TestCase):                                         # CFG-1
             for x in os.listdir(s.d): os.unlink(s.f(x))
             save(s.d, MINE); save(s.d, DEFAULTS); r, ops = save(s.d, MINE, cut)
             if r == 1: n = cut; break
-            got, c = load(s.d); s.assertEqual(got, OK, cut); s.assertIn(c, (DEFAULTS, MINE), cut)
+            got, c = load(s.d); s.assertEqual(got, OK, cut); s.assertIn(c, (DEFAULTS, MINE), cut); s.assertNotIn("conf.tmp", os.listdir(s.d))
             s.assertEqual(save(s.d, MINE)[0], 1); s.assertEqual(load(s.d), (OK, MINE)); s.assertIsNotNone(previous(s.d))
         s.assertGreater(n, 5)
     def test_damaged_file_is_kept(s):                                    # CFG-03

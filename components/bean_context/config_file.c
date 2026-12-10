@@ -81,6 +81,11 @@ config_file_result_t config_file_load(const char *directory, cJSON **config)
         unlink(full(other, directory, "conf.tmp"));
         return CONFIG_FILE_DAMAGED;
     }
+    // Left by an interrupted save. It must not come back when the user removes conf.json later
+    if (access(full(other, directory, "conf.tmp"), F_OK) == 0)
+    {
+        unlink(other);
+    }
     return CONFIG_FILE_OK;
 }
 

@@ -542,7 +542,7 @@ function saved(answer) {
   loadSettings();
 }
 
-const errorLines = (answer) => answer.errors.map((e) => `${fullName(e.path)}: ${e.text}` + (nameOf(e.path) === e.path ? '' : ` (${e.path})`));
+const errorLines = (answer) => answer.errors.map((e) => (e.path ? fullName(e.path) + ': ' : '') + e.text + (nameOf(e.path) === e.path ? '' : ` (${e.path})`));
 const changeLines = (answer) => answer.changes.map((c) => ('to' in c
   ? `${fullName(c.path)}: ${show(c.path, c.from)} → ${show(c.path, c.to)}` : `${fullName(c.path)}: changes`));
 

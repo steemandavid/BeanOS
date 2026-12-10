@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MAX_DEPTH 8
-#define MAX_PATH  96
+#define MAX_DEPTH  8
+#define MAX_PATH   96
+#define MAX_ITEMS  400 // in a file. The largest one of older firmware has 159
+#define MAX_ERRORS 25 // listed, also for notes. A list without end would fill the memory
 
 typedef enum
 {
@@ -70,7 +72,7 @@ typedef struct
 
 cJSON *config_parse(const char *text, size_t length)
 {
-    int depth   = 0;
+    int depth = 0, items = 0;
     bool quoted = false;
     for (size_t i = 0; i < length; i++)
     {
@@ -94,6 +96,10 @@ cJSON *config_parse(const char *text, size_t length)
         else if (c == '}' || c == ']')
         {
             depth--;
+        }
+        else if (c == ',' && ++items > MAX_ITEMS)
+        {
+            return NULL;
         }
     }
     const char *end = NULL;
@@ -146,6 +152,16 @@ static const rule_t *find_rule(const char *path)
 
 static void add_error(work_t *w, const char *path, const char *text)
 {
+    int n = cJSON_GetArraySize(w->out->errors);
+    if (n > MAX_ERRORS)
+    {
+        return;
+    }
+    if (n == MAX_ERRORS)
+    {
+        path = "";
+        text = "there are more errors";
+    }
     cJSON *e = cJSON_CreateObject();
     if (cJSON_AddStringToObject(e, "path", path) == NULL || cJSON_AddStringToObject(e, "text", text) == NULL ||
         !cJSON_AddItemToArray(w->out->errors, e))
@@ -157,6 +173,10 @@ static void add_error(work_t *w, const char *path, const char *text)
 
 static void add_note(work_t *w, const char *path, const char *text)
 {
+    if (cJSON_GetArraySize(w->out->notes) >= MAX_ERRORS)
+    {
+        return;
+    }
     char line[MAX_PATH + 64];
     snprintf(line, sizeof(line), "%s %s", path, text);
     cJSON *note = cJSON_CreateString(line);
