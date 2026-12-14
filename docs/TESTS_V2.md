@@ -21,4 +21,4 @@
 
 Known: a reset during saving can leave space occupied on the flash, on average about 1 kB per reset in this test. No data is lost.
 
-Not tested yet: a real power cut during saving, every setting one by one, the WiFi modes, the password of the own network, the result of a long flight, and the averaged battery voltage on battery power.
+Not tested yet: a real power cut during saving, every setting one by one, the WiFi modes, the password of the own network, and the result of a long flight. The averaged battery voltage was checked on the LiPo on 2026-12-13: 30 mV low without USB (see `TESTS_V1.md`).

@@ -17,4 +17,22 @@ Bench tests of 2026-12-09 on one SkyBean Nano (PCB E2.10), USB power, no battery
 | ARM-05 | WiFi | Off in flight, back about 1 s after landing |
 | CFG-02 | Values below, on and above the limits of three settings | All correct |
 
-Not tested yet: battery power, a real power cut, LEDs and buzzer, a sensor that fails, USB plugged in while armed, and a real flight. Reserving the file causes gaps up to 50 ms in the first seconds after arming.
+Not tested yet: a real power cut, LEDs and buzzer, a sensor that fails, USB plugged in while armed, and a real flight. Reserving the file causes gaps up to 50 ms in the first seconds after arming.
+
+## Battery, 2026-12-13
+
+First run on the LiPo, normal build `a59e81f`, measured by David with a multimeter and by Claude over the LAN (`GET /api/status`).
+
+| Test | Result |
+|---|---|
+| Full LiPo on USB for 2 hours | steady 4.15 V on the battery pins: the charger stays at or below 4.2 V, USB and LiPo may be connected together |
+| Voltage on the page with USB | 4.55 to 4.57 V at 4.15 V on the battery. The reading does not follow the battery with USB in; cause not found |
+| Voltage on the page without USB, after settling | 3.96 V at 3.99 V and 3.93 V at 3.96 V: 30 mV low, no calibration needed |
+| USB unplugged while running | stays on, no restart, uptime ran on to 4 h 15 min |
+| Discharge with WiFi on | 3.91 to 3.77 V in 15 minutes, no restart (`testdata/lipo_discharge_2026-12-13.log` in the project root) |
+
+**Known fault:** nothing stops the device at a critical battery. A LiPo left on the bench went down to 3.03 V. The battery management of FSD 1.1 (BAT-01 to BAT-08) is specified and not built. Until then, never leave the device on a battery unattended.
+
+`charging` in the status is always false: the firmware does not read the charge pin.
+
+Not tested yet: runtime and current draw, the beeps, a real power cut on battery power.
