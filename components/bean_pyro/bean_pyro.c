@@ -15,6 +15,7 @@
 #include "pyro_logic.h"
 #include "bean_context.h" // PIN_PYRO_*
 #include "bean_battery.h" // SAF-02: bean_battery_is_usb_powered()
+#include <stdint.h>
 #include <driver/gpio.h>
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -47,6 +48,7 @@ typedef struct
 {
     int channel;
     int pulse_ms;
+    uint32_t delay_ms; // wait this long before driving (apogee_lock_s / apogee_delay_s), 0 = now
 } pyro_request_t;
 
 #ifdef BEAN_PYRO_SIM
@@ -84,16 +86,22 @@ static void fire_task(void *arg)
         if (req.channel < 0 || req.channel >= PYRO_CHANNELS)
             continue; // never drive an unknown pin (SAF-01)
 
-        // One channel at a time (SAF-04). Held for the whole pulse.
+        // One channel at a time (SAF-04). Held for the whole delay plus pulse.
         if (xSemaphoreTake(fire_mutex, portMAX_DELAY) != pdPASS)
             continue;
+        if (req.delay_ms)
+            vTaskDelay(pdMS_TO_TICKS(req.delay_ms)); // apogee lock / post-apogee delay
+        // Re-check right before driving: a disarm or USB power during the wait cancels.
+        if (py.armed && !bean_battery_is_usb_powered())
+        {
 #ifdef BEAN_PYRO_SIM
-        sim_last_channel = req.channel;
-        sim_last_pulse   = req.pulse_ms;
-        sim_fire_count++;
+            sim_last_channel = req.channel;
+            sim_last_pulse   = req.pulse_ms;
+            sim_fire_count++;
 #else
-        pyro_drive(req.channel, req.pulse_ms);
+            pyro_drive(req.channel, req.pulse_ms);
 #endif
+        }
         xSemaphoreGive(fire_mutex);
     }
 }
@@ -136,7 +144,7 @@ void bean_pyro_disarm(void)
         pyro_logic_disarm(&py);
 }
 
-pyro_reason_t bean_pyro_on_apogee(bool recovery_set)
+pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms)
 {
     if (!pyro_ready)
         return PYRO_NOT_ARMED;
@@ -153,7 +161,7 @@ pyro_reason_t bean_pyro_on_apogee(bool recovery_set)
     if (reason == PYRO_FIRED)
     {
         // Armed channel and pulse, set by pyro_logic_arm(); read back to queue them.
-        pyro_request_t req = { .channel = py.channel, .pulse_ms = py.pulse_ms };
+        pyro_request_t req = { .channel = py.channel, .pulse_ms = py.pulse_ms, .delay_ms = delay_ms };
         // Non-blocking: never stall the flight. A fired channel cannot re-fire
         // (SAF-04), so a full queue means the pulse is already in flight, and we
         // report it as such rather than blocking the flight task.

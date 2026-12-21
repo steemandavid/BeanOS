@@ -35,6 +35,12 @@ static const rule_t rules[] = {
     { "flight.launch_accel_g", RULE_NUMBER, .min = 1.5, .max = 5 },
     { "flight.imu_fast_hz", RULE_NUMBER, .whole = true, .min = 100, .max = 400, .list = { 100, 200, 400 } },
     { "flight.imu_slow_hz", RULE_NUMBER, .whole = true, .min = 10, .max = 100, .list = { 10, 25, 50, 100 } },
+    { "flight.recovery", RULE_OPTION, .options = { "logger", "single" } },
+    { "flight.apogee_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
+    { "flight.pulse_ms", RULE_NUMBER, .whole = true, .min = 100, .max = 2000 },
+    { "flight.auto_arm_pyros", RULE_BOOL, .restart = false },
+    { "flight.apogee_lock_s", RULE_NUMBER, .whole = true, .min = 0, .max = 30 },
+    { "flight.apogee_delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 5 },
     { "flight.wifi_off_in_flight", RULE_BOOL, .restart = false },
     { "bean_webui.enabled", RULE_BOOL, .restart = true },
     { "bean_webui.mdns_hostname", RULE_HOSTNAME, .restart = true, .min = 1, .max = 31 },
@@ -424,15 +430,27 @@ static void check_together(work_t *w)
 {
     static const char low[] = "bean_battery.low_voltage_v", critical[] = "bean_battery.critical_voltage_v";
     cJSON *a = (cJSON *)config_find(w->out->config, low), *b = (cJSON *)config_find(w->out->config, critical);
-    if (a == NULL || b == NULL || b->valuedouble <= a->valuedouble)
+    if (a != NULL && b != NULL && b->valuedouble > a->valuedouble)
     {
-        return;
+        add_error(w, critical, "must not be higher than low_voltage_v");
+        if (w->fix)
+        {
+            set_value(w, a, config_find(w->defaults, low));
+            set_value(w, b, config_find(w->defaults, critical));
+        }
     }
-    add_error(w, critical, "must not be higher than low_voltage_v");
-    if (w->fix)
+
+    // Arming the parachutes by itself only makes sense when one of them flies (SAF-06)
+    static const char arm_pyros[] = "flight.auto_arm_pyros", recovery[] = "flight.recovery";
+    cJSON *p = (cJSON *)config_find(w->out->config, arm_pyros), *r = (cJSON *)config_find(w->out->config, recovery);
+    if (p != NULL && r != NULL && cJSON_IsString(r) && cJSON_IsTrue(p) && strcmp(r->valuestring, "single") != 0)
     {
-        set_value(w, a, config_find(w->defaults, low));
-        set_value(w, b, config_find(w->defaults, critical));
+        add_error(w, arm_pyros, "needs recovery single");
+        if (w->fix)
+        {
+            set_value(w, p, config_find(w->defaults, arm_pyros));
+            set_value(w, r, config_find(w->defaults, recovery));
+        }
     }
 }
 

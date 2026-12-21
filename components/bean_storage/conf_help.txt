@@ -14,6 +14,17 @@ flight
   launch_accel_g      Net acceleration that counts as a launch, in g. 1.5 to 5. Default 2
   imu_fast_hz         Samples per second from launch to 3 s after apogee. 100, 200 or 400. Default 400
   imu_slow_hz         Samples per second during the descent. 10, 25, 50 or 100. Default 25
+  recovery            What happens after the highest point: "logger" no parachute, "single"
+                      one parachute on the chosen channel. Default "logger"
+  apogee_channel      Channel for the parachute, P0 to P3, the number printed on the board.
+                      Default P0
+  pulse_ms            How long the channel stays high, in ms. 100 to 2000. Default 1000
+  auto_arm_pyros      true or false. Arm the parachutes by itself after 30 s still and upright.
+                      Only with recovery "single". Default false
+  apogee_lock_s       No firing earlier than this many seconds after the launch. 0 to 30.
+                      Default 0
+  apogee_delay_s      Wait this many seconds after the highest point before firing. 0 to 5.
+                      Default 0
   wifi_off_in_flight  true or false. WiFi goes off when the flight is confirmed and on after landing. Default true
 
 bean_webui

@@ -4,6 +4,7 @@
 #include "bean_beep.h"
 #include "bean_context.h"
 #include "bean_flight.h"
+#include "bean_pyro.h"
 #include "bean_led.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -77,6 +78,9 @@ static void signals_task(void *arg)
         }
         bool error      = s.refused || s.slow_only || (s.problems & (BEAN_FAULT_IMU | BEAN_FAULT_BARO | BEAN_FAULT_STORAGE));
         bool slow_blink = ms % 2000 < 1000;
+        // FSD-387 (6.1): armed with pyros is a distinct, more urgent state: red/yellow
+        // alternating on L1 and 3 fast beeps every 2 s.
+        bool pyro_armed = bean_pyro_state() == PYRO_STATE_ARMED;
         battery_state_t bat    = bean_battery_get_state();
         bool critical          = bat == BATTERY_CRITICAL;
         bool low               = bat == BATTERY_LOW;
@@ -89,7 +93,8 @@ static void signals_task(void *arg)
             l1 = error ? RED : BLUE;
             break;
         case FLIGHT_STATE_ARMED:
-            l1    = slow_blink ? YELLOW : (error ? RED : OFF);
+            // FSD-387: with pyros armed, red and yellow alternate (over the plain armed yellow).
+            l1    = pyro_armed ? (slow_blink ? RED : YELLOW) : (slow_blink ? YELLOW : (error ? RED : OFF));
             phase = (int32_t)(ms - beep_at) >= 0;
             break;
         case FLIGHT_STATE_LANDED:
@@ -148,8 +153,19 @@ static void signals_task(void *arg)
             {
                 if (s.state == FLIGHT_STATE_ARMED)
                 {
-                    beep_at = ms + 2000;
-                    bean_beep_sound(NOTE_E7, 80);
+                    beep_at = ms + 2000; // every 2 s
+                    if (pyro_armed)
+                    {
+                        for (int i = 0; i < 3; i++) // FSD-387: 3 fast beeps
+                        {
+                            bean_beep_sound(NOTE_E7, 80);
+                            pause_ms(60);
+                        }
+                    }
+                    else
+                    {
+                        bean_beep_sound(NOTE_E7, 80);
+                    }
                 }
                 else if (s.state == FLIGHT_STATE_LANDED)
                 {

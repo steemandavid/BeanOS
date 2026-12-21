@@ -34,6 +34,7 @@
 #define BARO_SLOW_RUNS  5 // 20 Hz
 #define ESTIMATE_RUNS   10 // 10 Hz
 #define BATTERY_RUNS    100 // 1 Hz
+#define PYRO_HOLD_STEP_US 10000 // SAF-06: one flight-logic run = 10 ms, the dt fed to the auto-arm hold
 
 #define PRE_LAUNCH_US  3050000 // LOG-03
 #define FAST_AFTER_US  3000000 // after apogee
@@ -55,6 +56,13 @@ typedef struct
     flight_config_t logic;
     int fast_hz, slow_hz;
     bool auto_arm;
+    // pyro / recovery (V3): which channel fires, with which pulse, and when
+    bool recovery_single;   // true when flight.recovery is "single" (a parachute flies)
+    int apogee_channel;     // 0..3, the configured apogee channel
+    int pulse_ms;           // 100..2000, the configured pulse
+    int apogee_lock_s;      // 0..30, min seconds since launch before the pyro may fire
+    int apogee_delay_s;     // 0..5, seconds to wait after apogee before the pyro fires
+    bool auto_arm_pyros;    // SAF-06: auto-arm the pyros after 30 s still and upright
 } settings_t;
 
 typedef enum
@@ -90,6 +98,11 @@ static settings_t active;
 static bool slow_only;
 static bool interrupted;
 static saved_t resume_copy;
+
+// SAF-06: whether this ARMED session came from the auto path (service_task) or the manual path
+// (web/serial). Written by arm() before it requests the state change; read by the flight task.
+static bool pyro_arm_auto;
+static pyro_auto_arm_t pyro_hold; // the 30 s still-and-upright hold; only the flight task touches it
 static uint32_t save_count;
 static uint64_t descent_us;
 
@@ -168,7 +181,7 @@ bool bean_flight_interrupted(void)
 
 void bean_flight_load_settings(void)
 {
-    settings_t s         = { .logic = flight_logic_default_config(), .fast_hz = 400, .slow_hz = 25 };
+    settings_t s         = { .logic = flight_logic_default_config(), .fast_hz = 400, .slow_hz = 25, .pulse_ms = PYRO_PULSE_DEFAULT_MS };
     const cJSON *section = cJSON_GetObjectItem(config_store_get(), "flight");
     const cJSON *item    = cJSON_GetObjectItem(section, "launch_accel_g");
     if (cJSON_IsNumber(item))
@@ -186,6 +199,33 @@ void bean_flight_load_settings(void)
         s.slow_hz = item->valueint;
     }
     s.auto_arm = cJSON_IsTrue(cJSON_GetObjectItem(section, "auto_arm_on_boot"));
+
+    // V3 pyro / recovery settings. Clamped here as well as by config_rules, so a value that
+    // somehow slips through can never drive an unknown pin or an out-of-range pulse.
+    const cJSON *recovery = cJSON_GetObjectItem(section, "recovery");
+    s.recovery_single     = cJSON_IsString(recovery) && strcmp(recovery->valuestring, "single") == 0;
+    item = cJSON_GetObjectItem(section, "apogee_channel");
+    if (cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint < PYRO_CHANNELS)
+    {
+        s.apogee_channel = item->valueint;
+    }
+    item = cJSON_GetObjectItem(section, "pulse_ms");
+    if (cJSON_IsNumber(item) && item->valueint >= PYRO_PULSE_MIN_MS && item->valueint <= PYRO_PULSE_MAX_MS)
+    {
+        s.pulse_ms = item->valueint;
+    }
+    item = cJSON_GetObjectItem(section, "apogee_lock_s");
+    if (cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= 30)
+    {
+        s.apogee_lock_s = item->valueint;
+    }
+    item = cJSON_GetObjectItem(section, "apogee_delay_s");
+    if (cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= 5)
+    {
+        s.apogee_delay_s = item->valueint;
+    }
+    s.auto_arm_pyros = cJSON_IsTrue(cJSON_GetObjectItem(section, "auto_arm_pyros"));
+
     taskENTER_CRITICAL(&lock);
     settings = s;
     taskEXIT_CRITICAL(&lock);
@@ -292,18 +332,27 @@ static void handle_event(uint64_t now)
     if (state_change && e->to == FLIGHT_STATE_ARMED)
     {
         recorder_prepare();
-        // V3: a parachute flight arms its recovery pyro with the flight. P0 (SAF-01),
-        // 1000 ms pulse. RAM-only (B20): a reboot leaves it unarmed until re-armed, and
-        // a resumed flight never re-emits ARMED, so it cannot re-arm on its own.
-        // Phase 3: the channel and pulse come from the config (SAF-06/B7 gate).
-        if (!bean_pyro_arm(0, PYRO_PULSE_DEFAULT_MS))
-            recorder_note("pyro not armed at arm (refused)");
+        // V3: a parachute flight arms its recovery pyro with the flight. Channel and pulse
+        // come from the config; a logger flight (recovery "logger") never arms a pyro (B7).
+        // RAM-only (B20): a reboot leaves it unarmed until re-armed, and a resumed flight
+        // never re-emits ARMED, so it cannot re-arm on its own.
+        // SAF-06 (FSD 480): the auto path must first hold still and upright for 30 s before
+        // the pyro arms (the separate auto_arm_pyros option, checked by the flight task).
+        // The manual path is an explicit operator action, so it arms the pyro now.
+        pyro_auto_arm_reset(&pyro_hold);
+        if (active.recovery_single && !pyro_arm_auto)
+        {
+            if (!bean_pyro_arm(active.apogee_channel, active.pulse_ms))
+                recorder_note("pyro not armed at arm (refused)");
+        }
     }
     else if (state_change && e->to == FLIGHT_STATE_PRELAUNCH)
     {
         recorder_discard();
         // SAF-05: disarm immediately when the flight disarms.
         bean_pyro_disarm();
+        // SAF-06: a stale still-and-upright hold must not carry over into a later session.
+        pyro_auto_arm_reset(&pyro_hold);
     }
     recorder_put(record, flog_event(record, ticks(now), e));
     if (!state_change)
@@ -327,8 +376,18 @@ static void handle_event(uint64_t now)
         // before it returns FIRED, and the fire runs on the dedicated fire task so
         // the pulse always completes even if this flight task hangs (SAF-04).
         // SAF-02: pyro_logic_event refuses while USB-powered (defense in depth).
-        // Phase 3: recovery_set comes from the config (SAF-06/B7).
-        pyro_reason_t pyro = bean_pyro_on_apogee(true);
+        // Phase 3: recovery_set comes from the config (B7: only a parachute flight fires).
+        // V3 apogee timing (FSD 452/453): apogee_lock_s is the minimum wait since launch
+        // (guards a false early apogee), apogee_delay_s the wait after the highest point.
+        // The longer of the two waits applies. Both default to 0, so the pyro fires at
+        // apogee unless the operator sets a wait. Since-launch is clamped at 0 (cf.
+        // seconds_since): after a restart launch_us can lie before the zero of the clock.
+        uint64_t lock_us         = (uint64_t)active.apogee_lock_s * 1000000ULL;
+        uint64_t since_launch_us = (now >= fl.launch_us) ? (now - fl.launch_us) : 0;
+        uint64_t wait_lock_us    = (since_launch_us < lock_us) ? (lock_us - since_launch_us) : 0;
+        uint64_t wait_delay_us   = (uint64_t)active.apogee_delay_s * 1000000ULL;
+        uint64_t wait_us         = (wait_lock_us > wait_delay_us) ? wait_lock_us : wait_delay_us;
+        pyro_reason_t pyro       = bean_pyro_on_apogee(active.recovery_single, (uint32_t)(wait_us / 1000));
         recorder_note("pyro at apogee: %s", pyro_reason_name(pyro));
     }
     else if (e->to == FLIGHT_STATE_LANDED)
@@ -544,6 +603,22 @@ static void flight_task(void *arg)
             }
             handle_request(now);
 
+            // SAF-06 (FSD 480): on the auto path the pyro arms only after the craft has been
+            // still and upright (<=20 deg) for 30 s; any movement or tilt restarts the hold.
+            // "Bewegen herstart de 30 s". The manual path armed already in the ARMED event.
+            if (fl.state == FLIGHT_STATE_ARMED && pyro_arm_auto && active.auto_arm_pyros &&
+                active.recovery_single && bean_pyro_state() == PYRO_STATE_SAFE && s.accel_valid)
+            {
+                const bool still_upright = fl.pending_still && pad_tilt_deg(s.accel) <= TILT_WARN_DEG;
+                if (pyro_auto_arm_sample(&pyro_hold, still_upright, PYRO_HOLD_STEP_US))
+                {
+                    if (!bean_pyro_arm(active.apogee_channel, active.pulse_ms))
+                        recorder_note("pyro not armed by auto hold (refused)");
+                    else
+                        recorder_note("pyro armed: still and upright 30 s (SAF-06)");
+                }
+            }
+
             if (recordable && run % ESTIMATE_RUNS == 0)
             {
                 recorder_put(record, flog_estimate(record, ticks(now), &fl));
@@ -636,7 +711,7 @@ static esp_err_t send_request(request_t r, flight_state_t expected)
     return request == REQUEST_NONE && s.state == expected ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
-static esp_err_t arm(const char *who, uint32_t accepted)
+static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
 {
     update_slow_problems();
     bean_flight_status_t s;
@@ -649,6 +724,11 @@ static esp_err_t arm(const char *who, uint32_t accepted)
     esp_err_t err   = ESP_FAIL;
     if (faults == 0)
     {
+        // Record which path armed us before the flight task acts on ARMED (SAF-06): the
+        // manual path arms the pyro at once; the auto path waits for the still-and-upright hold.
+        taskENTER_CRITICAL(&lock);
+        pyro_arm_auto = auto_arm_path;
+        taskEXIT_CRITICAL(&lock);
         err = send_request(s.problems & BEAN_FAULT_SPACE ? REQUEST_ARM_SLOW : REQUEST_ARM, FLIGHT_STATE_ARMED);
     }
     taskENTER_CRITICAL(&lock);
@@ -673,7 +753,8 @@ static esp_err_t arm(const char *who, uint32_t accepted)
 
 esp_err_t bean_flight_arm(const char *who)
 {
-    return arm(who, 0);
+    // Manual arm (web/serial): the operator verified the craft, so the pyro arms at once.
+    return arm(who, 0, false);
 }
 
 esp_err_t bean_flight_disarm(const char *who)
@@ -738,7 +819,7 @@ static void service_task(void *arg)
             low  = fminf(low, mean[i]);
             high = fmaxf(high, mean[i]);
         }
-        if (high - low < STABLE_PA && !(s.problems & BEAN_FAULT_GROUND) && arm("auto", BEAN_FAULT_SPACE) == ESP_OK)
+        if (high - low < STABLE_PA && !(s.problems & BEAN_FAULT_GROUND) && arm("auto", BEAN_FAULT_SPACE, true) == ESP_OK)
         {
             auto_arm = false;
         }
@@ -750,6 +831,8 @@ esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok)
     context = ctx;
     bean_flight_load_settings();
     active          = settings;
+    pyro_arm_auto   = false; // start on the manual path: no stale auto-arm hold in RAM (B20)
+    pyro_auto_arm_reset(&pyro_hold);
     status.problems = BEAN_FAULT_GROUND;
     if (recorder_init(interrupted) != ESP_OK)
     {

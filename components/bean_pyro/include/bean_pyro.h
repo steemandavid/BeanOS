@@ -17,6 +17,7 @@
 // path can never leave a line high.
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "pyro_logic.h"
 
@@ -41,10 +42,13 @@ void bean_pyro_disarm(void);
 
 // Called by the flight exactly once, when it crosses into descent (apogee).
 // recovery_set is the operator/config choice (SAF-03); the USB check (SAF-02) is
-// enforced here, independently, so a caller cannot forget it. On a FIRED decision
+// enforced here, independently, so a caller cannot forget it. delay_ms is the
+// wait the fire task keeps before it actually drives the pin: the apogee lock
+// (apogee_lock_s, from launch) and the post-apogee delay (apogee_delay_s) folded
+// into one wait by the flight. 0 fires as soon as possible. On a FIRED decision
 // the pulse is queued for the fire task and the call returns straight away, so it
 // never stalls the flight. Returns the decision, for the flight log.
-pyro_reason_t bean_pyro_on_apogee(bool recovery_set);
+pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms);
 
 // The current decision-layer state, for the flight log and the web UI.
 pyro_state_t bean_pyro_state(void);

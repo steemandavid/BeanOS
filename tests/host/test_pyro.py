@@ -145,5 +145,63 @@ class Session(unittest.TestCase):
         self.assertEqual(fresh.event(recovery=True, confirmed=True, apogee=True), NOT_ARMED)
 
 
+class Saaf06AutoArmHold(unittest.TestCase):
+    """SAF-06 (FSD 480): the pyro auto-arms only after 30 s still and upright, and
+    movement or tilt restarts the 30 s. "Bewegen herstart de 30 s"."""
+
+    SEC = 1_000_000  # one sample = 1 s, a fast stand-in for the 10 ms flight-task runs
+
+    def test_still_and_upright_for_30_s_arms(self):
+        h = Hold()
+        self.assertFalse(h.complete)
+        for _ in range(HOLD_MS // 1000 - 1):  # 29 s: close, but not there yet
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertTrue(h.sample(True, self.SEC))  # the 30th second completes the hold
+        self.assertTrue(h.complete)
+
+    def test_movement_restarts_the_hold(self):
+        # One move resets to zero even after 29 s, and the full 30 s must be climbed again.
+        h = Hold()
+        for _ in range(HOLD_MS // 1000 - 1):
+            h.sample(True, self.SEC)
+        self.assertFalse(h.complete)
+        self.assertFalse(h.sample(False, self.SEC))  # a move: the hold restarts
+        self.assertFalse(h.complete)
+        for _ in range(HOLD_MS // 1000 - 1):
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertTrue(h.sample(True, self.SEC))
+
+    def test_tilt_restarts_the_hold(self):
+        # Tilting past 20 deg is a "not still and upright" sample, exactly like movement.
+        h = Hold()
+        for _ in range(HOLD_MS // 1000 - 1):
+            h.sample(True, self.SEC)
+        self.assertFalse(h.sample(False, self.SEC))  # tilted over 20 deg
+        self.assertFalse(h.complete)
+        for _ in range(HOLD_MS // 1000 - 1):
+            h.sample(True, self.SEC)
+        self.assertTrue(h.sample(True, self.SEC))
+        self.assertTrue(h.complete)
+
+    def test_stays_complete_and_does_not_overflow(self):
+        h = Hold()
+        for _ in range(HOLD_MS // 1000):
+            h.sample(True, self.SEC)
+        self.assertTrue(h.complete)
+        for _ in range(HOLD_MS // 1000):  # extra stillness: still complete, cap holds
+            self.assertTrue(h.sample(True, self.SEC))
+        self.assertTrue(h.complete)
+        self.assertEqual(h.p.still_us, HOLD_MS * 1000)
+
+    def test_progress_accumulates_not_saturation(self):
+        # 15 s is real progress; a 15 s sample after it completes at exactly 30 s.
+        h = Hold()
+        for _ in range(15):
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertFalse(h.complete)
+        self.assertTrue(h.sample(True, 15 * self.SEC))
+        self.assertTrue(h.complete)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

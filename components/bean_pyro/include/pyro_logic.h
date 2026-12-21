@@ -57,6 +57,22 @@ typedef struct
     int pulse_ms; // the armed pulse duration in ms; set by pyro_logic_arm
 } pyro_logic_t;
 
+// SAF-06: on the auto-armed path the pyro may only arm once the craft has been still and
+// upright for a fixed hold. "Bewegen herstart de 30 s" (FSD 480): any movement or tilt restarts it.
+#define PYRO_AUTO_ARM_HOLD_MS 30000
+
+// The still-and-upright hold of SAF-06. Single-task only (the flight task feeds it every run).
+typedef struct
+{
+    uint32_t still_us; // accumulated still-and-upright time; saturates at the hold, so it cannot overflow
+} pyro_auto_arm_t;
+
+void pyro_auto_arm_reset(pyro_auto_arm_t *s);
+
+// Feed one still-and-upright sample. still_upright false restarts the hold (FSD 480).
+// dt_us is the logical time this sample covers. Returns true once the full hold has been reached.
+bool pyro_auto_arm_sample(pyro_auto_arm_t *s, bool still_upright, uint32_t dt_us);
+
 void pyro_logic_init(pyro_logic_t *py);
 
 // Arm the pyro for this session with channel (0..3) and pulse_ms (SAF-04).

@@ -1,10 +1,16 @@
 {
-    "config_version": 2,
+    "config_version": 3,
     "flight": {
         "auto_arm_on_boot": false,
         "launch_accel_g": 2,
         "imu_fast_hz": 400,
         "imu_slow_hz": 25,
+        "recovery": "logger",
+        "apogee_channel": 0,
+        "pulse_ms": 1000,
+        "auto_arm_pyros": false,
+        "apogee_lock_s": 0,
+        "apogee_delay_s": 0,
         "wifi_off_in_flight": true
     },
     "bean_webui": {

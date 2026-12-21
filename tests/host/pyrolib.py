@@ -14,6 +14,7 @@ FIRED, NOT_ARMED, BAD_CONFIG, NO_RECOVERY, NOT_CONFIRMED, NOT_APOGEE, ALREADY_FI
 
 PULSE_MIN, PULSE_MAX, PULSE_DEFAULT = 100, 2000, 1000
 CHANNELS = 4
+HOLD_MS = 30000  # SAF-06: still-and-upright hold before the pyro auto-arms (FSD 480)
 
 _lib = None
 
@@ -33,6 +34,12 @@ class Logic(ctypes.Structure):
         ("fired", ctypes.c_bool),
         ("channel", ctypes.c_int),
         ("pulse_ms", ctypes.c_int),
+    ]
+
+
+class AutoArm(ctypes.Structure):
+    _fields_ = [
+        ("still_us", ctypes.c_uint32),
     ]
 
 
@@ -71,6 +78,9 @@ def build():
     L.pyro_state_name.restype = ctypes.c_char_p
     L.pyro_reason_name.argtypes = [ctypes.c_int]
     L.pyro_reason_name.restype = ctypes.c_char_p
+    L.pyro_auto_arm_reset.argtypes = [ctypes.POINTER(AutoArm)]
+    L.pyro_auto_arm_sample.argtypes = [ctypes.POINTER(AutoArm), ctypes.c_bool, ctypes.c_uint32]
+    L.pyro_auto_arm_sample.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -107,3 +117,20 @@ class Pyro:
 
     def reason_name(s, r):
         return s.L.pyro_reason_name(r).decode()
+
+
+class Hold:
+    """The SAF-06 still-and-upright auto-arm hold. One instance per arm session (B20)."""
+
+    def __init__(s):
+        s.L = build()
+        s.p = AutoArm()
+        s.L.pyro_auto_arm_reset(s.p)
+
+    def sample(s, still_upright, dt_us):
+        """Feed one sample (dt_us of still-and-upright, or False for movement/tilt)."""
+        return bool(s.L.pyro_auto_arm_sample(s.p, bool(still_upright), dt_us))
+
+    @property
+    def complete(s):
+        return s.p.still_us >= HOLD_MS * 1000

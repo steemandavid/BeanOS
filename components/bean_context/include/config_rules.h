@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "cJSON.h"
 
-#define CONFIG_VERSION  2
+#define CONFIG_VERSION  3
 #define CONFIG_MAX_TEXT 16384 // bytes of a file or upload
 
 typedef struct
