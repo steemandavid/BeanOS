@@ -112,13 +112,22 @@ static void signals_task(void *arg)
             l2 = battery_color(); // normal
         bean_led_set_color(LED_L2, l2);
 
-        // BAT-04: when armed or in flight only the BAT-02 critical signal is given
-        bool can_low = s.state == FLIGHT_STATE_PRELAUNCH || s.state == FLIGHT_STATE_LANDED;
+        // O18: while armed or in flight (ARMED, LAUNCH, ASCENT, DESCENT) the battery buzzer stays silent;
+        // LED L2 still signals above. Only PRELAUNCH and LANDED may beep the battery.
+        bool in_flight = s.state != FLIGHT_STATE_PRELAUNCH && s.state != FLIGHT_STATE_LANDED;
+        bool can_low   = !in_flight; // BAT-01 low beeps only before launch and after landing
 
         // BAT-08 priority: battery critical > fault > battery low > phase signals
         if (critical)
         {
-            bean_beep_tone(NOTE_C7, true); // BAT-02 continuous sharp tone
+            if (!in_flight)
+            {
+                bean_beep_tone(NOTE_C7, true); // BAT-02 continuous sharp tone
+            }
+            else
+            {
+                bean_beep_tone(NOTE_C7, false); // O18: silent while armed or in flight
+            }
         }
         else
         {
