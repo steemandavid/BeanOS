@@ -48,6 +48,7 @@ static const rule_t rules[] = {
     { "bean_webui.wifi.sta.password", RULE_PASSWORD, .restart = true, .min = 8, .max = 63 },
     { "bean_battery.low_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
     { "bean_battery.critical_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
+    { "bean_battery.shutdown_delay_s", RULE_NUMBER, .whole = true, .min = 5, .max = 60 },
 };
 #define RULES (sizeof(rules) / sizeof(rules[0]))
 

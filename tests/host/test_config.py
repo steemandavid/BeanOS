@@ -62,7 +62,7 @@ class OlderFiles(unittest.TestCase):                                     # CFG-1
     def test_first_version(s):
         old = json.loads(read("tests", "host", "data", "conf_v1.json")); old["bean_battery"] = {"low_voltage": 3.65, "critical_voltage": 3.45}; old["bean_webui"]["wifi"]["sta"] = {"ssid": "Home", "password": "home-secret-2"}
         for fix in (True, False):
-            u = update(old, fix=fix); c = u["config"]; s.assertTrue(u["ok"]); s.assertEqual(c["bean_battery"], {"low_voltage_v": 3.65, "critical_voltage_v": 3.45}); s.assertEqual(c["bean_webui"]["wifi"]["sta"]["password"], "home-secret-2")
+            u = update(old, fix=fix); c = u["config"]; s.assertTrue(u["ok"]); s.assertEqual(c["bean_battery"], {"low_voltage_v": 3.65, "critical_voltage_v": 3.45, "shutdown_delay_s": 20}); s.assertEqual(c["bean_webui"]["wifi"]["sta"]["password"], "home-secret-2")
             s.assertEqual((c["config_version"], len(u["notes"]), u["errors"]), (2, 2, []))
     def test_original_beanos(s):
         old = json.loads(read("tests", "host", "data", "conf_upstream.json")); old["bean_webui"]["wifi"]["sta"]["ssid"] = "Home"

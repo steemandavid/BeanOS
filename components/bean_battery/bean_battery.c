@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "bean_bits.h"
+#include "battery_logic.h"
 #include "bean_context.h"
 #include "esp_log.h"
 #include "esp_check.h"
@@ -30,8 +31,22 @@ static bool vbat_adc_cali_enabled;
 #define VBAT_SMOOTHING   8 // readings. WiFi peaks make single readings vary by up to 0.2 V
 
 static int last_voltage_mv = -1;
+static battery_logic_t logic;
 
 TaskHandle_t battery_monitor_task_handle;
+
+#ifdef BEAN_BATTERY_SIM
+static int sim_mv   = -1; // -1: real reading
+static int sim_usb  = -1; // -1: real pin level
+void bean_battery_sim_set_mv(int mv)
+{
+    sim_mv = mv;
+}
+void bean_battery_sim_set_usb(int usb)
+{
+    sim_usb = usb;
+}
+#endif
 
 esp_err_t bean_battery_init(bean_context_t *ctx)
 {
@@ -74,6 +89,8 @@ esp_err_t bean_battery_init(bean_context_t *ctx)
     {
         ESP_RETURN_ON_ERROR(cali_ret, TAG, "Failed to create VBAT ADC calibration handle");
     }
+
+    battery_logic_init(&logic);
 
     xTaskCreate(
       &vtask_battery_monitor, "battery_monitor", 2560, (void *)ctx, tskIDLE_PRIORITY, &battery_monitor_task_handle);
@@ -127,7 +144,14 @@ void vtask_battery_monitor(void *pvParameter)
             ESP_LOGE(TAG, "Failed to read battery voltage!");
         }
 
-        if (bean_battery_is_usb_powered())
+#ifdef BEAN_BATTERY_SIM
+        if (sim_mv >= 0)
+        {
+            last_voltage_mv = sim_mv;
+        }
+#endif
+        bool usb_powered = bean_battery_is_usb_powered();
+        if (usb_powered)
         {
             xEventGroupSetBits(ctx->system_event_group, BEAN_SYSTEM_USB_POWERED);
         }
@@ -135,6 +159,30 @@ void vtask_battery_monitor(void *pvParameter)
         {
             xEventGroupClearBits(ctx->system_event_group, BEAN_SYSTEM_USB_POWERED);
         }
+
+        // BAT-01..BAT-06: decide on the smoothed average
+        config_live_t live  = config_store_live();
+        bool in_flight      = (xEventGroupGetBits(ctx->system_event_group) & BEAN_SYSTEM_ARMED) != 0;
+        battery_limits_t limits = {
+            .low_mv      = live.low_mv,
+            .critical_mv = live.critical_mv,
+            .shutdown_ms = live.shutdown_ms,
+        };
+        battery_logic_step(&logic, last_voltage_mv, usb_powered, in_flight, VBAT_INTERVAL_MS, &limits);
+        if (logic.state == BATTERY_CRITICAL)
+        {
+            xEventGroupSetBits(ctx->system_event_group, BEAN_SYSTEM_BATTERY_LOW | BEAN_SYSTEM_BATTERY_CRITICAL);
+        }
+        else if (logic.state == BATTERY_LOW)
+        {
+            xEventGroupSetBits(ctx->system_event_group, BEAN_SYSTEM_BATTERY_LOW);
+            xEventGroupClearBits(ctx->system_event_group, BEAN_SYSTEM_BATTERY_CRITICAL);
+        }
+        else
+        {
+            xEventGroupClearBits(ctx->system_event_group, BEAN_SYSTEM_BATTERY_LOW | BEAN_SYSTEM_BATTERY_CRITICAL);
+        }
+
         // there needs to be more logic for the charging. Because the skybean can start-up without battery and then the CHRG_STAT is LOW.
         //int chrg_stat = gpio_get_level(PIN_CHRG_STAT);
         //ESP_LOGI(TAG, "Charge status: %d", chrg_stat);
@@ -151,6 +199,25 @@ int bean_battery_get_voltage_mv(void)
 
 bool bean_battery_is_usb_powered(void)
 {
+#ifdef BEAN_BATTERY_SIM
+    if (sim_usb >= 0) // test hook wins so the shutdown gate, monitor and MSC block all agree
+        return sim_usb == 1;
+#endif
     // Read the USB detection pin
     return gpio_get_level(PIN_USB_DET) == 1;
+}
+
+battery_state_t bean_battery_get_state(void)
+{
+    return logic.state;
+}
+
+int64_t bean_battery_shutdown_remaining_ms(void)
+{
+    return logic.remaining_ms;
+}
+
+bool bean_battery_shutdown_due(void)
+{
+    return logic.remaining_ms == 0;
 }

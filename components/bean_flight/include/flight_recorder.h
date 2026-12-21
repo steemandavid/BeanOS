@@ -22,3 +22,4 @@ typedef struct
 } recorder_stats_t;
 void recorder_get_stats(recorder_stats_t *stats);
 bool recorder_file_active(const char *name);
+bool recorder_busy(void); // recording, or a close still running (BAT-07: wait before power-off)

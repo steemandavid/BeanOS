@@ -28,6 +28,12 @@ After an unexpected reset in flight, the state comes back from RTC memory and th
 
 The pyro outputs are locked low at the start of `app_main`. There is no code that can fire them.
 
+## Battery
+
+`components/bean_battery/battery_logic.c` is the decision core. It is pure C with no hardware, config or RTOS dependency, so it runs in the PC tests (`tests/host/test_battery.py`). It moves between `NORMAL`, `LOW` and `CRITICAL` from the configured low and critical voltage limits, using a 0.05 V hysteresis and a 5 s low hold. Its shutdown countdown uses the configured `shutdown_delay_s` (default 20 s), pauses but does not reset while armed or in flight, restarts after the voltage recovers, and is fully suppressed with USB connected.
+
+`bean_battery.c` is a low-priority monitor task: it reads the averaged voltage, the USB-detect pin and the `ARMED` bit, steps `battery_logic.c` on a fixed interval, and raises the `BEAN_SYSTEM_BATTERY_LOW` and `BEAN_SYSTEM_BATTERY_CRITICAL` event bits. The `signals` task plays the beeps (FSD 6.2) and the main loop shuts the device down when the countdown reaches zero (BAT-03, BAT-07).
+
 ## Settings
 
 `components/bean_context/config_rules.c` holds the type and limits of every setting, converts older files and removes passwords from what leaves the device. `config_file.c` saves: first `conf.tmp`, then `conf.json` becomes `conf.bak`, then `conf.tmp` becomes `conf.json`. Both also run in the PC tests.

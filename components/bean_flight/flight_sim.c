@@ -16,6 +16,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/usb_serial_jtag_ll.h"
+#ifdef BEAN_BATTERY_SIM
+#include "bean_battery.h"
+#endif
 
 #define G          9.80665f
 #define SIM_FLYING 0x51F11E5Au
@@ -146,6 +149,17 @@ static unsigned stack_left(const char *task)
     return handle != NULL ? (unsigned)uxTaskGetStackHighWaterMark(handle) : 0;
 }
 
+#ifdef BEAN_BATTERY_SIM
+static void bat_report(void)
+{
+    printf("\n@B mv=%d usb=%d state=%s rem_ms=%lld\n",
+           bean_battery_get_voltage_mv(),
+           (int)bean_battery_is_usb_powered(),
+           battery_state_name(bean_battery_get_state()),
+           (long long)bean_battery_shutdown_remaining_ms());
+}
+#endif
+
 static void run(char *c)
 {
     bean_flight_status_t s;
@@ -230,6 +244,24 @@ static void run(char *c)
     case 'p':
         abort();
         break;
+#ifdef BEAN_BATTERY_SIM
+    case 'b': // "b <mv>": force the battery voltage, "b -1" back to the real reading
+    {
+        int mv = atoi(c + 1);
+        bean_battery_sim_set_mv(mv);
+        bat_report();
+        break;
+    }
+    case 'u': // "u <0|1>": force USB power (1 in / 0 battery), "u -1" back to the real pin
+    {
+        bean_battery_sim_set_usb(atoi(c + 1));
+        bat_report();
+        break;
+    }
+    case 'q': // battery state
+        bat_report();
+        break;
+#endif
     case '?':
         bean_flight_get_status(&s);
         recorder_get_stats(&r);

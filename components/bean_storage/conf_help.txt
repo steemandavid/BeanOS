@@ -29,3 +29,5 @@ bean_battery
   low_voltage_v       LED 2 turns yellow at this voltage. 3.0 to 4.2. Default 3.5
   critical_voltage_v  LED 2 turns red at this voltage. 3.0 to 4.2. Default 3.3.
                       Not higher than low_voltage_v
+  shutdown_delay_s    Seconds before switching off when the battery is critical and the
+                      flight has not started. 5 to 60. Default 20

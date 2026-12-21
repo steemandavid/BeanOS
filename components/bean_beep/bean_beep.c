@@ -50,7 +50,7 @@ esp_err_t bean_beep_init()
     return ESP_OK;
 }
 
-esp_err_t bean_beep_sound(uint32_t frequency, uint32_t duration)
+esp_err_t bean_beep_tone(uint32_t frequency, bool on)
 {
     if (!beep_initialized)
     {
@@ -59,24 +59,23 @@ esp_err_t bean_beep_sound(uint32_t frequency, uint32_t duration)
             return init_err;
     }
 
-    if (frequency > 0)
-    {
+    if (on && frequency > 0)
         ledc_set_freq(BEEP_LEDC_MODE, BEEP_LEDC_TIMER, frequency);
-    }
 
-    uint32_t duty_50 = (1U << BEEP_DUTY_RES_BITS) / 2U;
-    ledc_set_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_P, duty_50);
-    ledc_set_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_N, duty_50);
-    ledc_update_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_P);
-    ledc_update_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_N);
-
-    // Wait for duration
-    vTaskDelay(duration / portTICK_PERIOD_MS);
-
-    // Set duty to 0 to silence
-    ledc_set_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_P, 0);
-    ledc_set_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_N, 0);
+    uint32_t duty = on ? (1U << BEEP_DUTY_RES_BITS) / 2U : 0;
+    ledc_set_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_P, duty);
+    ledc_set_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_N, duty);
     ledc_update_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_P);
     ledc_update_duty(BEEP_LEDC_MODE, BEEP_LEDC_CHANNEL_N);
     return ESP_OK;
+}
+
+esp_err_t bean_beep_sound(uint32_t frequency, uint32_t duration)
+{
+    esp_err_t err = bean_beep_tone(frequency, true);
+    if (err != ESP_OK)
+        return err;
+
+    vTaskDelay(duration / portTICK_PERIOD_MS);
+    return bean_beep_tone(frequency, false);
 }

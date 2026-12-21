@@ -372,6 +372,7 @@ const ADVANCED = [
   ['Battery light'],
   ['bean_battery.low_voltage_v', 'Yellow from', 'V', 'Arming is always refused below 3.5 V.'],
   ['bean_battery.critical_voltage_v', 'Red from', 'V', ''],
+  ['bean_battery.shutdown_delay_s', 'Off after', 's', 'When the battery is critical and the flight has not started.'],
 ];
 const LABELS = new Map([...BASIC, ...ADVANCED].filter((r) => r.length > 1).map((r) => [r[0], r]));
 const PASSWORD_KEEP = Symbol('keep');

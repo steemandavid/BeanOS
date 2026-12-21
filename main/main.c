@@ -23,11 +23,14 @@
 #include "pins.h"
 #include "driver/gpio.h"
 #include "bean_webui.h"
+#include "flight_recorder.h"
+#include "esp_sleep.h"
 #include "hal/usb_serial_jtag_ll.h"
 
 static char TAG[] = "MAIN";
 
 static bool imu_ok, baro_ok;
+static bool webui_started = false, webui_radio = false; // file-scope so the battery shutdown can stop the radio (BAT-03/07)
 static bean_context_t *bean_context = NULL; // The main bean context that is shared between components
 
 // Survives soft resets (not power cycles): set when USB MSC failed so the next
@@ -55,6 +58,36 @@ static esp_err_t bean_init(void)
         imu_ok  = imu_ok || bean_imu_init() == ESP_OK;
     }
     return ESP_OK;
+}
+
+// BAT-03/07: critical battery countdown expired. Save and close the recorder,
+// drop the radio, kill the LEDs and buzzer, then deep-sleep until USB is
+// re-plugged. BAT-04: never do it while armed or in flight.
+static void battery_shutdown(void)
+{
+    bean_flight_status_t status;
+    bean_flight_get_status(&status);
+    bool on_pad = status.state == FLIGHT_STATE_PRELAUNCH || status.state == FLIGHT_STATE_LANDED;
+    if (!on_pad)
+    {
+        // BAT-04: in flight or armed, only the BAT-02 signal plays; no power-off
+        return;
+    }
+
+    ESP_LOGW(TAG, "Battery critical, shutting down (BAT-03)");
+    recorder_note("battery critical: shutting down");
+    recorder_finish();
+    for (int i = 0; i < 200 && recorder_busy(); i++) // up to ~2 s for the close
+        vTaskDelay(pdMS_TO_TICKS(10));
+
+    if (webui_started)
+        bean_webui_set_radio(false);
+    bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 0, 0, 0 });
+    bean_beep_tone(0, false);
+    vTaskDelay(pdMS_TO_TICKS(200)); // let the close really finish before power-off
+
+    esp_sleep_enable_ext0_wakeup(PIN_USB_DET, 1); // USB re-plug wakes (battery re-connect is a power-on reset)
+    esp_deep_sleep(-1);
 }
 
 void app_main()
@@ -122,21 +155,27 @@ void app_main()
     }
 
     // WiFi follows the flight from here on (ARM-05). A failing web UI must never stop logging, so it only warns
-    bool started = false, radio = false;
     while (1)
     {
+        // BAT-03: the countdown is only allowed to fire off USB and on the pad (BAT-04)
+        if (bean_battery_shutdown_due() && !bean_battery_is_usb_powered())
+        {
+            battery_shutdown();
+            continue; // returns only if we were not on the pad; re-check next tick
+        }
+
         bean_flight_status_t status;
         bean_flight_get_status(&status);
         bool want = !bean_flight_in_flight(status.state) || (!interrupted && !config_store_live().wifi_off_in_flight);
-        if (want && !started)
+        if (want && !webui_started)
         {
-            started = radio = true;
+            webui_started = webui_radio = true;
             if (bean_webui_init(bean_context) != ESP_OK)
                 ESP_LOGW(TAG, "Web UI failed to start; continuing without it");
         }
-        else if (want != radio && started)
+        else if (want != webui_radio && webui_started)
         {
-            radio = want;
+            webui_radio = want;
             bean_webui_set_radio(want);
         }
         vTaskDelay(pdMS_TO_TICKS(100));

@@ -120,6 +120,14 @@ bool recorder_file_active(const char *name)
     return active;
 }
 
+bool recorder_busy(void)
+{
+    taskENTER_CRITICAL(&lock);
+    bool busy = recording || finishing;
+    taskEXIT_CRITICAL(&lock);
+    return busy;
+}
+
 static void set_active(const char *name)
 {
     taskENTER_CRITICAL(&lock);

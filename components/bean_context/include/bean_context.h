@@ -7,6 +7,7 @@
 
 #include "pins.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include "cJSON.h"
 #include "config_rules.h"
 
@@ -20,6 +21,7 @@ typedef struct
 {
     bool wifi_off_in_flight;
     int low_mv, critical_mv;
+    int64_t shutdown_ms;
     int live_hz;
 } config_live_t;
 

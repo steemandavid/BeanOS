@@ -64,7 +64,7 @@ static led_color_rgb_t battery_color(void)
 static void signals_task(void *arg)
 {
     flight_state_t previous = FLIGHT_STATE_PRELAUNCH;
-    uint32_t beep_at = 0, error_at = 0, height_at = 0;
+    uint32_t beep_at = 0, error_at = 0, low_at = 0, height_at = 0;
     while (1)
     {
         bean_flight_status_t s;
@@ -72,41 +72,29 @@ static void signals_task(void *arg)
         uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (s.state != previous)
         {
-            beep_at = error_at = height_at = ms;
-            previous                       = s.state;
+            beep_at = error_at = low_at = height_at = ms;
+            previous                            = s.state;
         }
-        bool error = s.refused || s.slow_only || (s.problems & (BEAN_FAULT_IMU | BEAN_FAULT_BARO | BEAN_FAULT_STORAGE));
-        bool slow_blink    = ms % 2000 < 1000;
+        bool error      = s.refused || s.slow_only || (s.problems & (BEAN_FAULT_IMU | BEAN_FAULT_BARO | BEAN_FAULT_STORAGE));
+        bool slow_blink = ms % 2000 < 1000;
+        battery_state_t bat    = bean_battery_get_state();
+        bool critical          = bat == BATTERY_CRITICAL;
+        bool low               = bat == BATTERY_LOW;
+
         led_color_rgb_t l1 = OFF;
-        bool quiet         = false;
+        bool quiet = false, phase = false;
         switch (s.state)
         {
         case FLIGHT_STATE_PRELAUNCH:
             l1 = error ? RED : BLUE;
             break;
         case FLIGHT_STATE_ARMED:
-            l1 = slow_blink ? YELLOW : (error ? RED : OFF);
-            if ((int32_t)(ms - beep_at) >= 0)
-            {
-                beep_at = ms + 2000;
-                bean_beep_sound(NOTE_E7, 80);
-            }
+            l1    = slow_blink ? YELLOW : (error ? RED : OFF);
+            phase = (int32_t)(ms - beep_at) >= 0;
             break;
         case FLIGHT_STATE_LANDED:
-            l1 = ms % 1000 < 100 ? WHITE : OFF;
-            bean_led_set_color(LED_L1, l1);
-            if ((int32_t)(ms - height_at) >= 0)
-            {
-                beep_height(s.max_height);
-                height_at = (uint32_t)(esp_timer_get_time() / 1000) + 30000;
-            }
-            else if ((int32_t)(ms - beep_at) >= 0)
-            { // search signal
-                beep_at = ms + 3000;
-                bean_beep_sound(NOTE_C7, 150);
-                bean_beep_sound(NOTE_G7, 150);
-                bean_beep_sound(NOTE_D8, 150);
-            }
+            l1    = ms % 1000 < 100 ? WHITE : OFF;
+            phase = true; // height beeps, then search signal
             break;
         default:
             l1    = ORANGE;
@@ -114,11 +102,62 @@ static void signals_task(void *arg)
             break;
         }
         bean_led_set_color(LED_L1, l1);
-        bean_led_set_color(LED_L2, battery_color());
-        if (error && !quiet && s.state != FLIGHT_STATE_LANDED && (int32_t)(ms - error_at) >= 0)
+
+        led_color_rgb_t l2;
+        if (critical)
+            l2 = (ms % 200) < 100 ? RED : OFF; // BAT-02: 0.1 s on / 0.1 s off
+        else if (low)
+            l2 = slow_blink ? YELLOW : OFF; // BAT-01: yellow, slow
+        else
+            l2 = battery_color(); // normal
+        bean_led_set_color(LED_L2, l2);
+
+        // BAT-04: when armed or in flight only the BAT-02 critical signal is given
+        bool can_low = s.state == FLIGHT_STATE_PRELAUNCH || s.state == FLIGHT_STATE_LANDED;
+
+        // BAT-08 priority: battery critical > fault > battery low > phase signals
+        if (critical)
         {
-            error_at = ms + 5000;
-            bean_beep_sound(NOTE_A4, 400);
+            bean_beep_tone(NOTE_C7, true); // BAT-02 continuous sharp tone
+        }
+        else
+        {
+            bean_beep_tone(NOTE_C7, false);
+            if (error && !quiet && s.state != FLIGHT_STATE_LANDED && (int32_t)(ms - error_at) >= 0)
+            {
+                error_at = ms + 5000;
+                bean_beep_sound(NOTE_A4, 400);
+            }
+            else if (low && can_low && (int32_t)(ms - low_at) >= 0)
+            {
+                low_at = ms + 5000; // BAT-01: two short low beeps every 5 s
+                bean_beep_sound(NOTE_A4, 120);
+                pause_ms(150);
+                bean_beep_sound(NOTE_A4, 120);
+            }
+            else if (phase)
+            {
+                if (s.state == FLIGHT_STATE_ARMED)
+                {
+                    beep_at = ms + 2000;
+                    bean_beep_sound(NOTE_E7, 80);
+                }
+                else if (s.state == FLIGHT_STATE_LANDED)
+                {
+                    if ((int32_t)(ms - height_at) >= 0)
+                    {
+                        beep_height(s.max_height);
+                        height_at = (uint32_t)(esp_timer_get_time() / 1000) + 30000;
+                    }
+                    else if ((int32_t)(ms - beep_at) >= 0)
+                    {
+                        beep_at = ms + 3000; // search signal
+                        bean_beep_sound(NOTE_C7, 150);
+                        bean_beep_sound(NOTE_G7, 150);
+                        bean_beep_sound(NOTE_D8, 150);
+                    }
+                }
+            }
         }
         pause_ms(STEP_MS);
     }

@@ -4,6 +4,10 @@
 esp_err_t bean_beep_init();
 esp_err_t bean_beep_sound(uint32_t frequency, uint32_t duration_ms);
 
+// Non-blocking: set the tone on (50 % duty) or off, no delay. For the
+// continuous critical-battery signal; a 50 ms caller loop holds it.
+esp_err_t bean_beep_tone(uint32_t frequency, bool on);
+
 enum notes
 {
     NOTE_C4 = 261,

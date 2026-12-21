@@ -48,6 +48,7 @@ static void update_live(void)
         .wifi_off_in_flight = cJSON_IsTrue(config_find(config, "flight.wifi_off_in_flight")),
         .low_mv             = (int)lround(number("bean_battery.low_voltage_v") * 1000),
         .critical_mv        = (int)lround(number("bean_battery.critical_voltage_v") * 1000),
+        .shutdown_ms        = (int64_t)number("bean_battery.shutdown_delay_s") * 1000,
         .live_hz            = (int)number("bean_webui.sensor_update_hz"),
     };
     taskENTER_CRITICAL(&lock);
