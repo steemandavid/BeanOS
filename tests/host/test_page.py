@@ -1,11 +1,15 @@
 """The settings page in a real browser (CFG-04 to CFG-10, CFG-14, WEB-03). Needs: pip install playwright, playwright install chromium"""
 import json, os, tempfile, unittest
 from fake_device import serve, cfg
-try: from playwright.sync_api import sync_playwright, expect
-except ImportError: raise unittest.SkipTest("playwright is not installed")
+try:
+    from playwright.sync_api import sync_playwright, expect
+    _PLAYWRIGHT = True
+except ImportError:
+    _PLAYWRIGHT = False
 FLIGHT = dict(max_height_m=312.4, apogee_s=7.9, max_accel_ms2=98.1, accel_limited=False, landed=True, duration_s=68., landing_speed_ms=5.2)
 I = lambda path: "#c-" + path.replace(".", "-")
 
+@unittest.skipUnless(_PLAYWRIGHT, "playwright is not installed")
 class Page(unittest.TestCase):
     @classmethod
     def setUpClass(c): c.pw = sync_playwright().start(); c.browser = c.pw.chromium.launch()

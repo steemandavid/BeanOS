@@ -20,6 +20,7 @@
 #include "bean_battery.h"
 #include "bean_context.h"
 #include "bean_flight.h"
+#include "bean_pyro.h"
 #include "pins.h"
 #include "driver/gpio.h"
 #include "bean_webui.h"
@@ -50,6 +51,8 @@ static esp_err_t bean_init(void)
         ESP_LOGE(TAG, "Beep Init failed");
     if (bean_battery_init(bean_context) != ESP_OK)
         ESP_LOGE(TAG, "Battery Init failed");
+    if (bean_pyro_init() != ESP_OK)
+        ESP_LOGE(TAG, "Pyro Init failed");
     for (int tries = 0; tries < 3 && !(baro_ok && imu_ok); tries++)
     {
         if (tries > 0)

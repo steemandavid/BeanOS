@@ -5,6 +5,7 @@
 #include "bean_altimeter.h"
 #include "bean_battery.h"
 #include "bean_bits.h"
+#include "bean_pyro.h"
 #include "bean_imu.h"
 #include "bean_signals.h"
 #include "bean_storage.h"
@@ -291,10 +292,18 @@ static void handle_event(uint64_t now)
     if (state_change && e->to == FLIGHT_STATE_ARMED)
     {
         recorder_prepare();
+        // V3: a parachute flight arms its recovery pyro with the flight. P0 (SAF-01),
+        // 1000 ms pulse. RAM-only (B20): a reboot leaves it unarmed until re-armed, and
+        // a resumed flight never re-emits ARMED, so it cannot re-arm on its own.
+        // Phase 3: the channel and pulse come from the config (SAF-06/B7 gate).
+        if (!bean_pyro_arm(0, PYRO_PULSE_DEFAULT_MS))
+            recorder_note("pyro not armed at arm (refused)");
     }
     else if (state_change && e->to == FLIGHT_STATE_PRELAUNCH)
     {
         recorder_discard();
+        // SAF-05: disarm immediately when the flight disarms.
+        bean_pyro_disarm();
     }
     recorder_put(record, flog_event(record, ticks(now), e));
     if (!state_change)
@@ -312,6 +321,15 @@ static void handle_event(uint64_t now)
     else if (e->to == FLIGHT_STATE_DESCENT)
     {
         descent_us = now;
+        // SAF-03/04: the flight has passed apogee and is descending -- this is the
+        // recovery moment. The pure decision (pyro_logic_event) re-checks armed,
+        // config, recovery, confirmation, apogee, USB power and not-already-fired
+        // before it returns FIRED, and the fire runs on the dedicated fire task so
+        // the pulse always completes even if this flight task hangs (SAF-04).
+        // SAF-02: pyro_logic_event refuses while USB-powered (defense in depth).
+        // Phase 3: recovery_set comes from the config (SAF-06/B7).
+        pyro_reason_t pyro = bean_pyro_on_apogee(true);
+        recorder_note("pyro at apogee: %s", pyro_reason_name(pyro));
     }
     else if (e->to == FLIGHT_STATE_LANDED)
     {
