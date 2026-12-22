@@ -3,8 +3,8 @@ SkyBean settings (conf.json)
 The web page is the easiest way to change them. You can also edit conf.json with any text editor and restart the
 device. Keep the quotes, commas and braces as they are.
 A value outside its range is replaced by the default. A file that cannot be read is kept as conf.bad.
-After that, or after a wrong recovery or channel value, the parachutes cannot be armed until you save the settings on
-the web page. The file conf.chk remembers this.
+After that, or after a wrong channel function or other parachute value, the parachutes cannot be armed until you save
+the settings on the web page. The file conf.chk remembers this.
 conf.bak holds the settings from before the last change. Remove conf.json to get all defaults.
 This text is written by the device.
 
@@ -16,26 +16,30 @@ flight
   launch_accel_g      Net acceleration that counts as a launch, in g. 1.5 to 5. Default 2
   imu_fast_hz         Samples per second from launch to 3 s after apogee. 100, 200 or 400. Default 400
   imu_slow_hz         Samples per second during the descent. 10, 25, 50 or 100. Default 25
-  recovery            What happens after the highest point: "logger" no parachute, "single"
-                      one parachute on the chosen channel, "dual" two parachutes in sequence.
-                      Default "logger"
-  apogee_channel      Channel for the first parachute, P0 to P3, the number printed on the board.
-                      Default P0
-  main_altitude_m     With "dual": the second parachute opens below this altitude, in m.
-                      50 to 500. Default 150
-  main_channel        With "dual": channel for the second parachute, P0 to P3, a different
-                      number than apogee_channel. Default P1
-  fl17                With "dual": true or false. Fallback for a second parachute that does
-                      not open: fire it when falling faster than 50 m/s, 3 s after the first.
-                      Default false
+  main_altitude_m     The main parachute opens below this altitude, in m. 50 to 500. Default 150
+  fl17                With a main parachute function: true or false. Fallback for a main
+                      parachute that does not open: fire it when falling faster than 50 m/s,
+                      3 s after the drogue. Default false
   pulse_ms            How long the channel stays high, in ms. 100 to 2000. Default 1000
   auto_arm_pyros      true or false. Arm the parachutes by itself after 30 s still and upright.
-                      Only with recovery "single" or "dual". Default false
+                      Only with at least one drogue or main function. Default false
   apogee_lock_s       No firing earlier than this many seconds after the launch. 0 to 30.
                       Default 0
   apogee_delay_s      Wait this many seconds after the highest point before firing. 0 to 5.
                       Default 0
   wifi_off_in_flight  true or false. WiFi goes off when the flight is confirmed and on after landing. Default true
+
+act                One function per output channel: P0 to P3 for pyro channels, S0 and S1 for the servos.
+  <channel>.function  "off" nothing, "drogue" the drogue parachute, "main" the main parachute,
+                      "backup" a back-up of one of them, "free" a free action. S0 and S1 only
+                      take "off" or "free". Default "off"
+  <channel>.trigger   When a free action starts: "start" at launch, "burnout" after the motor burns
+                      out, "apogee" at the highest point, "altitude_up" at a height while climbing,
+                      "altitude_down" at a height while falling, "landing" after landing.
+                      Default "apogee", and "landing" on S0 and S1
+  <channel>.delay_s   Seconds to wait after that moment before firing. 0 to 60. Default 0
+  <channel>.min_altitude_m  A free action does not start below this height, in m. 0 to 1000. Default 0
+                      A free action fires only in a confirmed flight, at most once (ACT-03)
 
 bean_webui
   enabled             true or false. Web page and WiFi. After false, only this file can switch them on again

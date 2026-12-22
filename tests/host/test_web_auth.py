@@ -11,9 +11,9 @@ class Commands(unittest.TestCase):
         if s.token: headers["X-Bean-Session"] = s.token
         c.request(method, path, json.dumps(body) if body is not None else None, headers); r = c.getresponse(); b = r.read(); return r.status, json.loads(b) if b[:1] in (b"{", b"[") else b
     def login(s, password=None): code, b = s.call("POST", "/api/login", {"password": s.dev.password() if password is None else password}); s.token = b.get("session"); return code
-    def pyros(s): s.assertEqual(s.dev.update({"config_version": 3, "flight": {"recovery": "single"}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}, False)[0], 200)
+    def pyros(s): s.assertEqual(s.dev.update({"config_version": 4, "act": {"p0": {"function": "drogue"}}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}, False)[0], 200)
     def test_refused_commands_have_no_effect(s):                         # C1
-        before = s.dev.config; new = {"config_version": 3, "flight": {"launch_accel_g": 3}}
+        before = s.dev.config; new = {"config_version": 4, "flight": {"launch_accel_g": 3}}
         def all_refused(code, **h):
             for m, p, b in (("POST", "/api/arm", None), ("GET", "/api/armcode", None), ("POST", "/api/config", new), ("POST", "/api/config/reset", None), ("POST", "/api/config/restore", None), ("POST", "/api/reboot", None), ("DELETE", "/api/logs?name=flight_001.bin", None)): s.assertEqual(s.call(m, p, b, **h)[0], code, p)
             s.assertEqual((s.dev.state, s.dev.config, s.dev.reboots, list(s.dev.files), s.dev.code), ("PRELAUNCH", before, 0, ["flight_001.bin"], None))
@@ -21,7 +21,7 @@ class Commands(unittest.TestCase):
         s.assertEqual(s.call("POST", "/api/config", new)[0], 200); s.assertEqual(s.call("POST", "/api/arm")[0], 200); s.token = None; s.assertEqual(s.call("POST", "/api/disarm")[0], 200)
     def test_login_limit_and_empty_password(s):                          # N10
         for _ in range(5): s.assertEqual(s.login("wrong"), 401)
-        s.assertEqual(s.login(), 429); s.dev.closed = 0; s.assertEqual(s.login(), 200); s.dev.update({"config_version": 3, "bean_webui": {"wifi": {"ap": {"password": ""}}}}, False); s.assertEqual(s.login(""), 401)
+        s.assertEqual(s.login(), 429); s.dev.closed = 0; s.assertEqual(s.login(), 200); s.dev.update({"config_version": 4, "bean_webui": {"wifi": {"ap": {"password": ""}}}}, False); s.assertEqual(s.login(""), 401)
     def test_pyro_arm(s):                                                # N1, SAF-09, SAF-12
         s.pyros(); s.login(); arm = lambda **b: s.call("POST", "/api/arm", b)[1].get("error"); s.assertIn("restart", arm()); s.dev.running = "pad-password"; s.assertEqual(arm(), "arm code required")
         code = s.call("GET", "/api/armcode")[1]["code"]; s.assertIn("switch", arm(code=code)); s.assertEqual(arm(code=1, switch_confirmed=True), "arm code wrong or expired"); s.assertIsNone(arm(code=code, switch_confirmed=True)); s.assertEqual(s.dev.state, "ARMED")

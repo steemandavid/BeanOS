@@ -512,7 +512,8 @@ static esp_err_t update_config(httpd_req_t *req, const cJSON *base, const cJSON 
         cJSON_AddItemToObject(root, "errors", update.errors);
         cJSON_AddItemToObject(root, "changes", update.changes);
         cJSON_AddItemToObject(root, "notes", update.notes);
-        update.errors = update.changes = update.notes = NULL;
+        cJSON_AddItemToObject(root, "warnings", update.warnings);
+        update.errors = update.changes = update.notes = update.warnings = NULL;
     }
     config_update_free(&update);
     if (!ok)

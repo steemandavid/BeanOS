@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "cJSON.h"
 
-#define CONFIG_VERSION  3
+#define CONFIG_VERSION  4
 #define CONFIG_MAX_TEXT 16384 // bytes of a file or upload
 
 typedef struct
@@ -14,6 +14,7 @@ typedef struct
     cJSON *errors; // [{path, text}]
     cJSON *changes; // [{path, from, to}], only {path} for a password
     cJSON *notes; // [text], about older files
+    cJSON *warnings; // [text], conflicting but allowed combinations (ACT-08)
     bool restart; // a change works after a restart
     bool review; // CFG-03: a recovery or channel value was wrong, so the user must check it before a pyro is armed
 } config_update_t;

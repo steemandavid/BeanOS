@@ -2,7 +2,7 @@
 import copy, json, os, tempfile, unittest
 from pathlib import Path
 from configlib import *
-V = {"config_version": 3}; RULES = {r["path"]: r for r in describe()}
+V = {"config_version": 4}; RULES = {r["path"]: r for r in describe()}
 WIFI = "bean_webui.wifi."; MINE = update({**V, "bean_webui": {"wifi": {"ap": {"password": "ap-secret-1"}, "sta": {"ssid": "Home", "password": "home-secret-2"}}}})["config"]
 paths = lambda r, k="errors": [e["path"] for e in r[k]]
 read = lambda *p: Path(ROOT, *p).read_text(encoding="utf-8")
@@ -21,9 +21,9 @@ class Rules(unittest.TestCase):
                 u = update({**V, **at(p, v)}); s.assertFalse(u["ok"], (p, v)); s.assertIn(p, paths(u))
                 f = update(at(p, v), fix=True); s.assertTrue(f["ok"]); s.assertEqual(leaves(f["config"]), leaves(DEFAULTS)); s.assertIn(p, paths(f))
     def test_other_types(s):
-        good = {"flight.auto_arm_on_boot": [True, False], "flight.recovery": ["logger", "single", "dual"], "bean_webui.mdns_hostname": ["a", "my-rocket2", "x"*31], WIFI+"mode": ["ap", "apsta", "sta"], WIFI+"ap.ssid": ["", "x"*32, "Café"],
+        good = {"flight.auto_arm_on_boot": [True, False], "act.p0.function": ["off", "drogue", "main", "backup", "free"], "act.s0.function": ["off", "free"], "bean_webui.mdns_hostname": ["a", "my-rocket2", "x"*31], WIFI+"mode": ["ap", "apsta", "sta"], WIFI+"ap.ssid": ["", "x"*32, "Café"],
                 WIFI+"sta.ssid": ["", "é"*16], WIFI+"sta.password": ["", "12345678", "x"*63]}
-        bad = {"flight.auto_arm_on_boot": [0, 1, "true", None], "flight.recovery": ["", "SINGLE", "singles", 1], "bean_webui.mdns_hostname": ["", "-a", "a-", "a b", "a.b", "é", "x"*32, 5], WIFI+"mode": ["", "AP", 1], WIFI+"ap.ssid": ["x"*33, "a\nb", 1],
+        bad = {"flight.auto_arm_on_boot": [0, 1, "true", None], "act.p0.function": ["", "SINGLE", "drogues", 1], "act.s0.function": ["drogue", "main", "backup"], "bean_webui.mdns_hostname": ["", "-a", "a-", "a b", "a.b", "é", "x"*32, 5], WIFI+"mode": ["", "AP", 1], WIFI+"ap.ssid": ["x"*33, "a\nb", 1],
                WIFI+"sta.ssid": ["é"*17], WIFI+"sta.password": ["1234567", "x"*64, "passéword", "tab\t12345", 12345678]}
         for p, L in good.items():
             for v in L: u = update({**V, **at(p, v)}); s.assertTrue(u["ok"], (p, v, u["errors"])); s.assertEqual(leaves(u["config"])[p], v)
@@ -33,32 +33,34 @@ class Rules(unittest.TestCase):
         s.assertFalse(update({**V, "bean_battery": {"low_voltage_v": 3.4, "critical_voltage_v": 3.6}})["ok"]); s.assertEqual(paths(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.6}})), ["bean_battery.critical_voltage_v"]); s.assertTrue(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.59}})["ok"])   # FSD 7.2: lower
         s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.1}}, fix=True)["config"], DEFAULTS)
     def test_arm_pyros_needs_a_parachute(s):                              # SAF-06
-        s.assertFalse(update({**V, "flight": {"auto_arm_pyros": True}})["ok"]); s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True, "recovery": "single"}})["ok"])
-        s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True, "recovery": "dual"}})["ok"])
-        s.assertEqual(update({"flight": {"auto_arm_pyros": True, "recovery": "logger"}}, fix=True)["config"], DEFAULTS)
+        s.assertFalse(update({**V, "flight": {"auto_arm_pyros": True}})["ok"]); s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True}, "act": {"p0": {"function": "drogue"}}})["ok"])
+        s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True}, "act": {"p1": {"function": "main"}}})["ok"])
+        s.assertEqual(update({**V, "flight": {"auto_arm_pyros": True}}, fix=True)["config"], DEFAULTS)
+    def test_conflicting_but_allowed_combinations_warn(s):               # ACT-08
+        two = lambda a, b: update({**V, "act": {"p0": {"function": a}, "p1": {"function": b}}})
+        u = two("drogue", "drogue"); s.assertTrue(u["ok"]); s.assertEqual(u["errors"], []); s.assertEqual(u["warnings"], ["more than one drogue without a back-up function"])
+        s.assertEqual(two("main", "main")["warnings"], ["more than one main parachute without a back-up function"])
+        u = update({**V, "act": {"p0": {"function": "backup"}}}); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], ["a back-up function without a drogue or main parachute to back up"])
+        u = update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "drogue"}, "p2": {"function": "backup"}}}); s.assertEqual(u["warnings"], [])
+        s.assertEqual(two("drogue", "main")["warnings"], []); s.assertEqual(two("drogue", "free")["warnings"], [])
     def test_main_parachute_settings(s):                                  # FSD 256-265, CFG-05
         s.assertTrue(update({**V, "flight": {"main_altitude_m": 50}})["ok"]); s.assertTrue(update({**V, "flight": {"main_altitude_m": 500}})["ok"])
         s.assertEqual(paths(update({**V, "flight": {"main_altitude_m": 49}})), ["flight.main_altitude_m"])
-        s.assertTrue(update({**V, "flight": {"main_channel": 0}})["ok"])   # unused while no dual deploy is selected
-        s.assertTrue(update({**V, "flight": {"recovery": "dual", "main_channel": 1}})["ok"])
-        s.assertTrue(update({**V, "flight": {"recovery": "dual", "apogee_channel": 2, "main_channel": 3}})["ok"])
-        s.assertEqual(paths(update({**V, "flight": {"recovery": "dual", "main_channel": 0}})), ["flight.main_channel"])
-        s.assertEqual(paths(update({**V, "flight": {"recovery": "dual", "apogee_channel": 2, "main_channel": 2}})), ["flight.main_channel"])
-        u = update({"flight": {"recovery": "dual", "apogee_channel": 1, "main_channel": 1}}, fix=True)
-        s.assertTrue(u["ok"]); s.assertEqual(u["config"]["flight"], {**DEFAULTS["flight"], "recovery": "dual"})
+        s.assertTrue(update({**V, "flight": {"main_altitude_m": 150}, "act": {"p1": {"function": "main"}}})["ok"])
     def test_fl17_fallback(s):                                           # FSD 265, CFG-05
         s.assertFalse(DEFAULTS["flight"]["fl17"])                        # default off
         s.assertTrue(update({**V, "flight": {"fl17": True}})["ok"])
-        s.assertTrue(update({**V, "flight": {"recovery": "dual", "fl17": True}})["ok"])
+        s.assertTrue(update({**V, "flight": {"fl17": True}, "act": {"p0": {"function": "drogue"}, "p1": {"function": "main"}}})["ok"])
         for bad in (0, 1, "true", None, "false"):
             s.assertEqual(paths(update({**V, "flight": {"fl17": bad}})), ["flight.fl17"], bad)
         s.assertFalse(update({**V, "flight": {"fl17": True}})["restart"])    # no restart needed
     def test_bad_pyro_values_need_a_review(s):                           # CFG-03
+        for a in ({"p0": {"function": "Single"}}, {"p0": {"function": None}}, {"p1": {"function": 1}}, {"p2": {"function": "drogues"}}, 5):
+            u = update({**V, "act": a}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"], a)
+        u = update({**V, "flight": {"main_altitude_m": "150"}}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"])
+        s.assertTrue(update({"bean_webui": 1, **{p.split(".")[0]: 1 for p in RULES}, "flight": {"launch_accel_g": 99}}, fix=True)["review"])
         many = {"k%d" % i: {} for i in range(40)}
-        for f in ({"recovery": "Single"}, {"recovery": None}, {"apogee_channel": 4}, {"main_channel": -1}, {"main_channel": "1"}, {"recovery": "dual", "main_channel": 0}, 5):
-            u = update({**V, "flight": f}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"], f)
-        s.assertTrue(update({"bean_webui": 1, **{p.split(".")[0]: 1 for p in RULES}, "flight": {**{"launch_accel_g": 99}, "recovery": 1}}, fix=True)["review"])
-        for f in ({}, {"recovery": "dual"}, {"launch_accel_g": 99}, {"pulse_ms": 1}, many): s.assertFalse(update({**V, "flight": f}, fix=True)["review"], f)
+        for a in ({}, {"p0": {"function": "off"}}, {"p0": {"function": "backup"}}, {"p1": {"function": "free"}}, {"p0": {"trigger": "landing"}}, many): s.assertFalse(update({**V, "act": a}, fix=True)["review"], a)
     def test_bad_text(s):                                                # CFG-03
         for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
         s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})
@@ -90,19 +92,28 @@ class OlderFiles(unittest.TestCase):                                     # CFG-1
         old = json.loads(read("tests", "host", "data", "conf_v1.json")); old["bean_battery"] = {"low_voltage": 3.65, "critical_voltage": 3.45}; old["bean_webui"]["wifi"]["sta"] = {"ssid": "Home", "password": "home-secret-2"}
         for fix in (True, False):
             u = update(old, fix=fix); c = u["config"]; s.assertTrue(u["ok"]); s.assertEqual(c["bean_battery"], {"low_voltage_v": 3.65, "critical_voltage_v": 3.45, "shutdown_delay_s": 20}); s.assertEqual(c["bean_webui"]["wifi"]["sta"]["password"], "home-secret-2")
-            s.assertEqual((c["config_version"], len(u["notes"]), u["errors"]), (3, 3 if fix else 2, [])); s.assertFalse(u["review"])
+            s.assertEqual((c["config_version"], len(u["notes"]), u["errors"]), (4, 3 if fix else 2, [])); s.assertFalse(u["review"])
     def test_second_version(s):
-        old = json.loads(read("tests", "host", "data", "conf_v2.json")); new = sorted(set(leaves(DEFAULTS))-set(leaves(old))); s.assertIn("flight.recovery", new)
+        old = json.loads(read("tests", "host", "data", "conf_v2.json")); new = sorted(set(leaves(DEFAULTS))-set(leaves(old))); s.assertIn("act.p0.function", new)
         for fix in (True, False):
-            u = update(old, fix=fix); c = leaves(u["config"]); s.assertTrue(u["ok"]); s.assertEqual((c["config_version"], c["flight.launch_accel_g"], c["bean_battery.low_voltage_v"]), (3, 2.5, 3.6)); s.assertFalse(u["review"])
-            s.assertEqual(len(u["notes"]), 1); s.assertTrue(u["notes"][0].startswith("new settings: ")); s.assertEqual(sorted(u["notes"][0][14:].split(", ")), new); s.assertTrue(all(c[k] == leaves(DEFAULTS)[k] for k in new))
+            u = update(old, fix=fix); c = leaves(u["config"]); s.assertTrue(u["ok"]); s.assertEqual((c["config_version"], c["flight.launch_accel_g"], c["bean_battery.low_voltage_v"]), (4, 2.5, 3.6)); s.assertFalse(u["review"])
+            s.assertEqual(len(u["notes"]), 1); s.assertTrue(u["notes"][0].startswith("new settings: ")); s.assertIn("act.", u["notes"][0]); s.assertTrue(all(c[k] == leaves(DEFAULTS)[k] for k in new))
         s.assertEqual(update(u["config"], fix=True)["notes"], [])
+    def test_third_version_becomes_functions(s):                          # v3 to v4, ACT-01
+        for mode, want in (("single", {"act.p0.function": "drogue"}), ("dual", {"act.p0.function": "drogue", "act.p1.function": "main"}), ("logger", {})):
+            u = update({"config_version": 3, "flight": {"recovery": mode}}); c = leaves(u["config"])
+            s.assertTrue(u["ok"], u["errors"]); s.assertEqual(c["config_version"], 4); s.assertNotIn("flight.recovery", c); s.assertNotIn("flight.apogee_channel", c); s.assertNotIn("flight.main_channel", c)
+            for p, v in want.items(): s.assertEqual(c[p], v)
+            s.assertTrue(any("is now a function per channel in the act group" in n for n in u["notes"]), u["notes"])
+        s.assertEqual(leaves(update({"config_version": 3, "flight": {"recovery": "single", "apogee_channel": 2}})["config"])["act.p2.function"], "drogue")
+        c = leaves(update({"config_version": 3, "flight": {"recovery": "dual", "apogee_channel": 3, "main_channel": 1}})["config"]); s.assertEqual((c["act.p3.function"], c["act.p1.function"]), ("drogue", "main"))
+        s.assertEqual(leaves(update({"config_version": 3, "flight": {"recovery": "dual", "apogee_channel": 9}})["config"])["act.p0.function"], "drogue")   # bad number, default channel
     def test_original_beanos(s):
         old = json.loads(read("tests", "host", "data", "conf_upstream.json")); old["bean_webui"]["wifi"]["sta"]["ssid"] = "Home"
         for fix in (True, False): u = update(old, fix=fix); s.assertTrue(u["ok"], u["errors"]); s.assertEqual(u["config"]["bean_webui"]["wifi"]["sta"]["ssid"], "Home"); s.assertTrue(any("bean_core" in n for n in u["notes"])); s.assertEqual(set(leaves(u["config"])), set(leaves(DEFAULTS)))
     def test_new_name_wins(s): s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.8, "low_voltage": 3.6}})["config"]["bean_battery"]["low_voltage_v"], 3.8)
     def test_newer_or_strange_version(s):
-        for v in (4, 0, 1.5, "2", None): s.assertFalse(update({"config_version": v})["ok"], v); u = update({"config_version": v, "flight": {"launch_accel_g": 3, "new": 1}}, fix=True); s.assertEqual((u["config"]["flight"]["launch_accel_g"], u["config"]["config_version"]), (3, 3))
+        for v in (5, 0, 1.5, "2", None): s.assertFalse(update({"config_version": v})["ok"], v); u = update({"config_version": v, "flight": {"launch_accel_g": 3, "new": 1}}, fix=True); s.assertEqual((u["config"]["flight"]["launch_accel_g"], u["config"]["config_version"]), (3, 4))
 
 class Saving(unittest.TestCase):                                         # CFG-12
     def setUp(s): t = tempfile.TemporaryDirectory(); s.addCleanup(t.cleanup); s.d = t.name; s.f = lambda n: os.path.join(s.d, n)

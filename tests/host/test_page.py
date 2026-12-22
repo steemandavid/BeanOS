@@ -35,7 +35,10 @@ class Page(unittest.TestCase):
         s.addCleanup(os.unlink, f.name); s.p.set_input_files("#cfg-file", f.name); s.p.wait_for_selector("#dlg[open]")
     def put(s, c): s.assertEqual(s.dev.update(c, False)[0], 200); s.dev.posts.clear(); s.open()
     def test_every_setting(s):                                           # CFG-04, CFG-07
-        new = {"flight.auto_arm_on_boot": True, "flight.launch_accel_g": 2.5, "flight.imu_fast_hz": 200, "flight.imu_slow_hz": 50, "flight.wifi_off_in_flight": False, "flight.recovery": "dual", "flight.apogee_channel": 2, "flight.main_altitude_m": 200, "flight.main_channel": 3, "flight.fl17": True, "flight.pulse_ms": 500, "flight.auto_arm_pyros": True, "flight.apogee_lock_s": 4, "flight.apogee_delay_s": 1,
+        new = {"flight.auto_arm_on_boot": True, "flight.launch_accel_g": 2.5, "flight.imu_fast_hz": 200, "flight.imu_slow_hz": 50, "flight.wifi_off_in_flight": False, "flight.main_altitude_m": 200, "flight.fl17": True, "flight.pulse_ms": 500, "flight.auto_arm_pyros": True, "flight.apogee_lock_s": 4, "flight.apogee_delay_s": 1,
+               "act.p0.function": "drogue", "act.p0.trigger": "apogee", "act.p0.delay_s": 0, "act.p0.min_altitude_m": 0, "act.p1.function": "main", "act.p1.trigger": "altitude_down", "act.p1.delay_s": 0, "act.p1.min_altitude_m": 200,
+               "act.p2.function": "backup", "act.p2.trigger": "apogee", "act.p2.delay_s": 3, "act.p2.min_altitude_m": 0, "act.p3.function": "free", "act.p3.trigger": "altitude_down", "act.p3.delay_s": 5, "act.p3.min_altitude_m": 10,
+               "act.s0.function": "free", "act.s0.trigger": "landing", "act.s0.delay_s": 2, "act.s0.min_altitude_m": 0, "act.s1.function": "off", "act.s1.trigger": "landing", "act.s1.delay_s": 0, "act.s1.min_altitude_m": 0,
                "bean_webui.enabled": False, "bean_webui.mdns_hostname": "falcon", "bean_webui.sensor_update_hz": 8,
                "bean_webui.wifi.mode": "sta", "bean_webui.wifi.ap.ssid": "Pad", "bean_webui.wifi.ap.password": "pad-password", "bean_webui.wifi.ap.channel": 11, "bean_webui.wifi.ap.max_connections": 3, "bean_webui.wifi.sta.ssid": "Home é", "bean_webui.wifi.sta.password": "home-password",
                "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6, "bean_battery.shutdown_delay_s": 20}
@@ -48,9 +51,9 @@ class Page(unittest.TestCase):
         s.p.click("#cfg-save"); s.p.click("#dlg-yes"); expect(s.p.locator("#restart-note")).to_be_visible(); got = cfg.leaves(s.dev.config); got.pop("config_version"); s.assertEqual(got, new)
         s.open(); s.more(); s.assertEqual(s.p.locator(I("bean_webui.wifi.sta.password")).input_value(), ""); s.assertEqual(s.p.locator(I("flight.launch_accel_g")).input_value(), "2.5")
     def test_only_changes_are_sent(s):
-        expect(s.p.locator("#cfg-save")).to_be_disabled(); s.p.check(I("flight.auto_arm_on_boot")); s.save(); s.assertEqual([(a, json.loads(b)) for a, b in s.dev.posts], [("/api/config", {"config_version": 3, "flight": {"auto_arm_on_boot": True}})]); expect(s.p.locator("#restart-note")).to_be_hidden()
+        expect(s.p.locator("#cfg-save")).to_be_disabled(); s.p.check(I("flight.auto_arm_on_boot")); s.save(); s.assertEqual([(a, json.loads(b)) for a, b in s.dev.posts], [("/api/config", {"config_version": 4, "flight": {"auto_arm_on_boot": True}})]); expect(s.p.locator("#restart-note")).to_be_hidden()
     def test_password_stays_or_is_removed(s):
-        w = {"bean_webui": {"wifi": {"sta": {"ssid": "Home", "password": "home-secret"}}}}; s.put({"config_version": 3, **w}); s.p.fill(I("bean_webui.wifi.sta.ssid"), "Other"); s.save(); g = lambda: s.dev.config["bean_webui"]["wifi"]["sta"]
+        w = {"bean_webui": {"wifi": {"sta": {"ssid": "Home", "password": "home-secret"}}}}; s.put({"config_version": 4, **w}); s.p.fill(I("bean_webui.wifi.sta.ssid"), "Other"); s.save(); g = lambda: s.dev.config["bean_webui"]["wifi"]["sta"]
         s.assertEqual(g(), {"ssid": "Other", "password": "home-secret"}); s.assertNotIn("home-secret", s.p.content()); s.p.check(I("bean_webui.wifi.sta.password")+"-none"); s.save(); s.assertEqual(g()["password"], "")
     def test_bad_value_shows_at_the_field(s):
         s.more(); s.p.fill(I("flight.launch_accel_g"), "9"); s.p.click("#cfg-more > summary"); s.p.click("#cfg-save"); e = s.p.locator(".setting", has=s.p.locator(I("flight.launch_accel_g"))).locator("p.bad"); expect(e).to_be_visible(); expect(e).to_contain_text("1.5 to 5")
@@ -61,18 +64,18 @@ class Page(unittest.TestCase):
         for st in ("ARMED", "ASCENT", "LANDED"): s.dev.state = st; expect(s.p.locator("#state-badge")).to_have_text(st); expect(s.p.locator("#cfg-save")).to_be_disabled(); expect(s.p.locator("#cfg-state")).to_be_visible()
         s.dev.state = "PRELAUNCH"; expect(s.p.locator("#cfg-save")).to_be_enabled(); s.save()
     def test_export_reset_import(s):                                     # CFG-08, CFG-10, CFG-14
-        s.put({"config_version": 3, "flight": {"launch_accel_g": 3.5, "imu_slow_hz": 50}, "bean_webui": {"wifi": {"sta": {"ssid": "Home", "password": "home-secret"}}}}); mine = s.dev.config; s.more()
+        s.put({"config_version": 4, "flight": {"launch_accel_g": 3.5, "imu_slow_hz": 50}, "bean_webui": {"wifi": {"sta": {"ssid": "Home", "password": "home-secret"}}}}); mine = s.dev.config; s.more()
         with s.p.expect_download() as d: s.p.click("#cfg-export")
         s.assertEqual(d.value.suggested_filename, "skybean-settings.json")
         with open(d.value.path()) as f: text = f.read()
         s.assertNotIn("secret", text); s.p.click("#cfg-reset"); s.p.click("#dlg-no"); s.assertEqual(s.dev.config, mine); s.p.click("#cfg-reset"); s.p.click("#dlg-yes"); expect(s.p.locator(I("bean_webui.wifi.sta.ssid"))).to_have_value(""); s.assertEqual(s.dev.config, cfg.DEFAULTS)
         s.upload(text); expect(s.p.locator("#dlg-list li")).to_have_count(3); expect(s.p.locator("#dlg-list")).to_contain_text("Launch threshold: 2 g → 3.5 g"); s.p.click("#dlg-no"); s.assertEqual(s.dev.config, cfg.DEFAULTS)
         s.upload(text); s.p.click("#dlg-yes"); expect(s.p.locator(I("bean_webui.wifi.sta.ssid"))).to_have_value("Home"); s.assertEqual(cfg.public(s.dev.config), cfg.public(mine))
-    def test_previous(s): s.put({"config_version": 3, "flight": {"launch_accel_g": 3}}); s.put({"config_version": 3, "flight": {"launch_accel_g": 4}}); s.more(); s.p.click("#cfg-restore"); expect(s.p.locator("#dlg-list")).to_contain_text("4 g → 3 g"); s.p.click("#dlg-yes"); expect(s.p.locator(I("flight.launch_accel_g"))).to_have_value("3")
+    def test_previous(s): s.put({"config_version": 4, "flight": {"launch_accel_g": 3}}); s.put({"config_version": 4, "flight": {"launch_accel_g": 4}}); s.more(); s.p.click("#cfg-restore"); expect(s.p.locator("#dlg-list")).to_contain_text("4 g → 3 g"); s.p.click("#dlg-yes"); expect(s.p.locator(I("flight.launch_accel_g"))).to_have_value("3")
     def test_bad_import(s):
-        s.more(); s.upload({"config_version": 3, "flight": {"launch_accel_g": 99, "lunch": 1}}); expect(s.p.locator("#dlg-list li")).to_have_count(2); expect(s.p.locator("#dlg-yes")).to_be_hidden(); s.p.click("#dlg-no")
+        s.more(); s.upload({"config_version": 4, "flight": {"launch_accel_g": 99, "lunch": 1}}); expect(s.p.locator("#dlg-list li")).to_have_count(2); expect(s.p.locator("#dlg-yes")).to_be_hidden(); s.p.click("#dlg-no")
         s.upload("{ broken"); expect(s.p.locator("#dlg-title")).to_contain_text("cannot be read"); s.p.click("#dlg-no"); s.assertEqual(s.dev.config, cfg.DEFAULTS); s.upload("﻿" + json.dumps({"bean_battery": {"low_voltage": 3.8}})); expect(s.p.locator("#dlg-list")).to_contain_text("new name"); s.p.click("#dlg-yes"); expect(s.p.locator(I("bean_battery.low_voltage_v"))).to_have_value("3.8")
-    def test_names_cannot_inject_html(s): s.upload({"config_version": 3, "bean_webui": {"wifi": {"sta": {"ssid": "<img src=x onerror=alert(1)>"}}}}); s.assertEqual(s.p.locator("#dlg-list img").count(), 0); s.p.click("#dlg-yes"); expect(s.p.locator(I("bean_webui.wifi.sta.ssid"))).to_have_value("<img src=x onerror=alert(1)>")
+    def test_names_cannot_inject_html(s): s.upload({"config_version": 4, "bean_webui": {"wifi": {"sta": {"ssid": "<img src=x onerror=alert(1)>"}}}}); s.assertEqual(s.p.locator("#dlg-list img").count(), 0); s.p.click("#dlg-yes"); expect(s.p.locator(I("bean_webui.wifi.sta.ssid"))).to_have_value("<img src=x onerror=alert(1)>")
     def test_flight_result(s):                                           # WEB-03
         expect(s.p.locator("#f-height")).to_have_text("312 m"); expect(s.p.locator("#f-accel")).to_have_text("10.0 g"); expect(s.p.locator("#f-note")).to_be_hidden(); s.dev.state = "ASCENT"; expect(s.p.locator("#state-badge")).to_have_text("ASCENT")
         s.dev.files["flight_002.bin"] = {**FLIGHT, "landing_speed_ms": 13.1, "accel_limited": True}; s.dev.state = "LANDED"; expect(s.p.locator("#flight-name")).to_have_text("flight_002.bin"); expect(s.p.locator("#f-note")).to_contain_text("11 m/s"); expect(s.p.locator("#f-accel")).to_contain_text("more than")
@@ -82,7 +85,7 @@ class Page(unittest.TestCase):
     def test_disarm_works_after_a_failed_status(s):
         s.dev.state = "ARMED"; expect(s.p.locator("#state-badge")).to_have_text("ARMED"); s.p.route("**/api/status", lambda r: r.abort()); s.p.evaluate("refreshStatus()"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.p.click("#arm-btn"); expect(s.p.locator("#state-badge")).to_have_text("PRELAUNCH")
     def test_arm_pyros_with_a_fresh_code_after_a_wrong_one(s):           # SAF-07, SAF-12
-        s.put({"config_version": 3, "flight": {"recovery": "single"}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}); s.p.click("#arm-btn"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.assertIn("restart the device first", s.shown[-1]); s.assertEqual(s.dev.state, "PRELAUNCH")
+        s.put({"config_version": 4, "act": {"p0": {"function": "drogue"}}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}); s.p.click("#arm-btn"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.assertIn("restart the device first", s.shown[-1]); s.assertEqual(s.dev.state, "PRELAUNCH")
         s.dev.running = "pad-password"; s.typed = ["99"]; s.p.click("#arm-btn"); expect(s.p.locator("#state-badge")).to_have_text("ARMED"); s.assertEqual(len({m for m in s.shown if "arm code shown" in m}), 2)
     def test_repaired_settings_block_arming(s): s.dev.review = True; s.open(); expect(s.p.locator("#arm-btn")).to_be_disabled(); expect(s.p.locator("#problems")).to_contain_text("check and save them first"); s.save_review()
     def save_review(s): s.p.click("#cfg-save"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.assertFalse(s.dev.review); s.assertEqual(s.dev.config, cfg.DEFAULTS)

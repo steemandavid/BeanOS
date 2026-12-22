@@ -100,6 +100,11 @@ bool config_store_load(const cJSON *stored)
         {
             config_store_add_warning(item->valuestring);
         }
+        cJSON_ArrayForEach(item, update.warnings)
+        {
+            snprintf(line, sizeof(line), "check the settings: %s", item->valuestring);
+            config_store_add_warning(line);
+        }
         if (update.review)
         {
             needs_review = true;

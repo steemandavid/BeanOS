@@ -1,20 +1,25 @@
 {
-    "config_version": 3,
+    "config_version": 4,
     "flight": {
         "auto_arm_on_boot": false,
         "launch_accel_g": 2,
         "imu_fast_hz": 400,
         "imu_slow_hz": 25,
-        "recovery": "logger",
-        "apogee_channel": 0,
         "main_altitude_m": 150,
-        "main_channel": 1,
         "fl17": false,
         "pulse_ms": 1000,
         "auto_arm_pyros": false,
         "apogee_lock_s": 0,
         "apogee_delay_s": 0,
         "wifi_off_in_flight": true
+    },
+    "act": {
+        "p0": { "function": "off", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
+        "p1": { "function": "off", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
+        "p2": { "function": "off", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
+        "p3": { "function": "off", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
+        "s0": { "function": "off", "trigger": "landing", "delay_s": 0, "min_altitude_m": 0 },
+        "s1": { "function": "off", "trigger": "landing", "delay_s": 0, "min_altitude_m": 0 }
     },
     "bean_webui": {
         "enabled": true,

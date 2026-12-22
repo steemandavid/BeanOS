@@ -79,6 +79,7 @@ char *cfg_update(const char *current, const char *defaults, const char *incoming
     cJSON_AddItemToObject(o, "errors", cJSON_Duplicate(u.errors, 1));
     cJSON_AddItemToObject(o, "changes", cJSON_Duplicate(u.changes, 1));
     cJSON_AddItemToObject(o, "notes", cJSON_Duplicate(u.notes, 1));
+    cJSON_AddItemToObject(o, "warnings", cJSON_Duplicate(u.warnings, 1));
     config_update_free(&u);
     cJSON_Delete(c);
     cJSON_Delete(d);

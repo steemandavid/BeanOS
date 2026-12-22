@@ -182,6 +182,7 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 
   <p id="cfg-state" class="note">Not loaded yet.</p>
   <form id="cfg-form" autocomplete="off" hidden>
     <div id="cfg-basic"></div>
+    <p id="parachutes" class="note" hidden></p>
     <details id="cfg-more">
       <summary>Advanced</summary>
       <p class="note">The defaults suit every rocket. Change these only with a reason.</p>
@@ -485,12 +486,21 @@ function connectWs() {
 
 /* The device sends type, limits and defaults (GET /api/config/rules). Here only the words.
    [path, label, unit, explanation, extra] */
+const PARACHUTE_FUNCTIONS = { off: 'Off', drogue: 'Drogue', main: 'Main parachute', backup: 'Back-up', free: 'Free action' };
+const SERVOS = { off: 'Off', free: 'Free action' };
+const FREE_TRIGGERS = { start: 'At start', burnout: 'After burnout', apogee: 'At the highest point',
+  altitude_up: 'At a height while climbing', altitude_down: 'At a height while falling', landing: 'After landing' };
 const BASIC = [
   ['flight.auto_arm_on_boot', 'Arm automatically', '',
    'Arms by itself after switching on, when the rocket stands still. No phone needed at the pad.'],
-  ['flight.recovery', 'Recovery', '', 'What happens after the highest point.',
-   { logger: 'Logger only', single: 'One parachute', dual: 'Two parachutes' }],
-  ['flight.main_altitude_m', 'Main parachute height', 'm', 'With two parachutes: the second one opens when the flight is below this height.'],
+  ['Parachutes'],
+  ['act.p0.function', 'P0 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
+  ['act.p1.function', 'P1 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
+  ['act.p2.function', 'P2 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
+  ['act.p3.function', 'P3 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
+  ['act.s0.function', 'S0 function', '', 'The servo: off, or a free action.', SERVOS],
+  ['act.s1.function', 'S1 function', '', 'The servo: off, or a free action.', SERVOS],
+  ['flight.main_altitude_m', 'Main parachute height', 'm', 'The main parachute opens below this height.'],
   ['bean_webui.wifi.mode', 'WiFi', '', 'The own network always works at the field. Joining a network is handy at home.',
    { ap: 'Own network', apsta: 'Own network + join', sta: 'Join, own as backup' }],
   ['bean_webui.wifi.sta.ssid', 'Network to join', '', 'Name of your network. Empty: join nothing.'],
@@ -501,14 +511,31 @@ const ADVANCED = [
   ['flight.launch_accel_g', 'Launch threshold', 'g', 'Net acceleration that counts as a launch.'],
   ['flight.imu_fast_hz', 'Fast logging', 'Hz', 'Samples per second from launch to 3 s after the highest point.'],
   ['flight.imu_slow_hz', 'Slow logging', 'Hz', 'Samples per second during the descent.'],
-  ['flight.apogee_channel', 'Parachute channel (first)', '', 'P0 to P3, the number printed on the board.'],
-  ['flight.main_channel', 'Main parachute channel', '', 'P0 to P3, a different number than the first parachute.'],
-  ['flight.fl17', 'Fallback if the second does not open', '', 'With two parachutes: fire the second when falling faster than 50 m/s, 3 s after the first. Off by default.'],
+  ['flight.fl17', 'Fallback if the main does not open', '', 'With a main parachute function: fire it when falling faster than 50 m/s, 3 s after the drogue. Off by default.'],
   ['flight.pulse_ms', 'Pulse length', 'ms', 'How long the channel stays high.'],
-  ['flight.auto_arm_pyros', 'Arm the parachutes', '', 'By itself, after 30 s still and upright. Needs one or two parachutes.'],
+  ['flight.auto_arm_pyros', 'Arm the parachutes', '', 'By itself, after 30 s still and upright. Needs at least one drogue or main function.'],
   ['flight.apogee_lock_s', 'Earliest fire after', 's', 'No firing earlier than this many seconds after the launch.'],
   ['flight.apogee_delay_s', 'Delay after the highest point', 's', 'Wait this long before firing.'],
   ['flight.wifi_off_in_flight', 'WiFi off in flight', '', 'Goes off when the flight is confirmed, and on after landing.'],
+  ['Free actions'],
+  ['act.p0.trigger', 'P0 free action at', '', 'The moment the P0 free action may start.', FREE_TRIGGERS],
+  ['act.p0.delay_s', 'P0 delay', 's', 'Start this long after that moment.'],
+  ['act.p0.min_altitude_m', 'P0 not below', 'm', 'The P0 free action does not start below this height.'],
+  ['act.p1.trigger', 'P1 free action at', '', 'The moment the P1 free action may start.', FREE_TRIGGERS],
+  ['act.p1.delay_s', 'P1 delay', 's', 'Start this long after that moment.'],
+  ['act.p1.min_altitude_m', 'P1 not below', 'm', 'The P1 free action does not start below this height.'],
+  ['act.p2.trigger', 'P2 free action at', '', 'The moment the P2 free action may start.', FREE_TRIGGERS],
+  ['act.p2.delay_s', 'P2 delay', 's', 'Start this long after that moment.'],
+  ['act.p2.min_altitude_m', 'P2 not below', 'm', 'The P2 free action does not start below this height.'],
+  ['act.p3.trigger', 'P3 free action at', '', 'The moment the P3 free action may start.', FREE_TRIGGERS],
+  ['act.p3.delay_s', 'P3 delay', 's', 'Start this long after that moment.'],
+  ['act.p3.min_altitude_m', 'P3 not below', 'm', 'The P3 free action does not start below this height.'],
+  ['act.s0.trigger', 'S0 free action at', '', 'The moment the S0 free action may start.', FREE_TRIGGERS],
+  ['act.s0.delay_s', 'S0 delay', 's', 'Start this long after that moment.'],
+  ['act.s0.min_altitude_m', 'S0 not below', 'm', 'The S0 free action does not start below this height.'],
+  ['act.s1.trigger', 'S1 free action at', '', 'The moment the S1 free action may start.', FREE_TRIGGERS],
+  ['act.s1.delay_s', 'S1 delay', 's', 'Start this long after that moment.'],
+  ['act.s1.min_altitude_m', 'S1 not below', 'm', 'The S1 free action does not start below this height.'],
   ['Own WiFi network'],
   ['bean_webui.wifi.ap.ssid', 'Name', '', 'Empty: Skybean-XXXX.'],
   ['bean_webui.wifi.ap.password', 'Password', '', 'Also the login for arming and settings. Without a password anybody nearby can disarm, and the web page can no longer arm or change settings.'],
@@ -598,8 +625,36 @@ function formChanges() {
   return n ? body : null;
 }
 
+/* ACT-08: the parachute setup in one line per channel, so it reads at a glance */
+function parachuteOverview() {
+  const box = $('parachutes');
+  if (!cfg || !fields.size) { box.hidden = true; box.textContent = ''; return; }
+  const v = (path) => { const f = fields.get(path); return f ? f.read() : getPath(cfg, path); };
+  const when = { start: 'at start', burnout: 'after burnout', apogee: 'at the highest point',
+    altitude_up: 'at a height while climbing', altitude_down: 'at a height while falling', landing: 'after landing' };
+  const lines = [];
+  for (const ch of ['p0', 'p1', 'p2', 'p3', 's0', 's1']) {
+    const fn = v('act.' + ch + '.function'), n = ch.toUpperCase();
+    if (fn === 'drogue') lines.push(n + ': drogue, after the highest point');
+    else if (fn === 'main') lines.push(n + ': main parachute, below ' + (v('flight.main_altitude_m') || '?') + ' m');
+    else if (fn === 'backup') lines.push(n + ': back-up parachute');
+    else if (fn === 'free') {
+      const t = v('act.' + ch + '.trigger');
+      let line = n + ': free action ' + (when[t] ?? 'at ' + t);
+      const d = Number(v('act.' + ch + '.delay_s'));
+      if (d > 0) line += ', ' + d + ' s later';
+      const m = Number(v('act.' + ch + '.min_altitude_m'));
+      if (m > 0) line += ', not below ' + m + ' m';
+      lines.push(line);
+    }
+  }
+  box.textContent = lines.length ? lines.join('  ·  ') : 'No parachute or free action: the Skybean flies as a logger only.';
+  box.hidden = false;
+}
+
 function changed() {
   for (const f of fields.values()) f.error.hidden = true;
+  parachuteOverview();
   updateLock();
 }
 
@@ -610,7 +665,7 @@ function updateLock() {
   const dirty = formChanges() !== null;
   $('cfg-save').disabled = !free || !(dirty || needsReview);
   for (const id of ['cfg-import', 'cfg-restore', 'cfg-reset']) $(id).disabled = !free;
-  $('cfg-state').textContent = free ? (dirty ? 'Changes are not saved yet.' : needsReview ? 'The device repaired these settings. Check them, above all the recovery and the parachute channels, and press Save settings.' : '')
+  $('cfg-state').textContent = free ? (dirty ? 'Changes are not saved yet.' : needsReview ? 'The device repaired these settings. Check them, above all the channel functions, and press Save settings.' : '')
     : state === 'LANDED' ? 'Press "Ready for next flight" to change settings.' : 'Disarm to change settings.';
   $('cfg-state').hidden = free && !dirty && !needsReview;
 }
@@ -635,7 +690,10 @@ async function loadSettings() {
   fields = new Map();
   $('cfg-basic').textContent = $('cfg-advanced').textContent = '';
   const byPath = new Map(rules.map((r) => [r.path, r]));
-  for (const row of BASIC) if (byPath.has(row[0])) addField($('cfg-basic'), byPath.get(row[0]), row);
+  for (const row of BASIC) {
+    if (row.length === 1) $('cfg-basic').append(el('h3', { textContent: row[0] }));
+    else if (byPath.has(row[0])) addField($('cfg-basic'), byPath.get(row[0]), row);
+  }
   for (const row of ADVANCED) {
     if (row.length === 1) $('cfg-advanced').append(el('h3', { textContent: row[0] }));
     else if (byPath.has(row[0])) addField($('cfg-advanced'), byPath.get(row[0]), row);
@@ -643,6 +701,7 @@ async function loadSettings() {
   // A setting this page has no words for yet
   for (const r of rules) if (!fields.has(r.path)) addField($('cfg-advanced'), r, [r.path, r.path, '', '']);
   $('cfg-form').hidden = false;
+  parachuteOverview();
   updateLock();
 }
 
@@ -693,6 +752,7 @@ function saved(answer) {
   if (answer.restart) $('restart-note').hidden = false;
   loadSettings();
   refreshStatus();
+  if ((answer.warnings || []).length) ask('Saved', 'Saved, but check these warnings:', answer.warnings.map((w) => 'Warning: ' + w));
 }
 
 const errorLines = (answer) => answer.errors.map((e) => (e.path ? fullName(e.path) + ': ' : '') + e.text + (nameOf(e.path) === e.path ? '' : ` (${e.path})`));
@@ -732,8 +792,9 @@ $('cfg-export').addEventListener('click', () => { location.href = api('/api/conf
 async function proposal(title, path, body) {
   const check = await postConfig(path + '?check=1', body);
   if (!check) return;
-  if (!check.ok) { ask('This file has errors', 'Nothing was changed. Correct these lines and try again.', errorLines(check)); return; }
-  const lines = [...changeLines(check), ...check.notes.map((n) => 'Note: ' + n)];
+  const warnLines = (a) => (a.warnings || []).map((w) => 'Warning: ' + w);
+  if (!check.ok) { ask('This file has errors', 'Nothing was changed. Correct these lines and try again.', [...errorLines(check), ...warnLines(check)]); return; }
+  const lines = [...changeLines(check), ...warnLines(check), ...check.notes.map((n) => 'Note: ' + n)];
   if (!check.changes.length) { ask(title, 'These settings are the same as on the device.', lines); return; }
   if (!await ask(title, check.restart ? 'These settings change. Some need a restart.' : 'These settings change.', lines, 'Save')) return;
   const answer = await postConfig(path, body);

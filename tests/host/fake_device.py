@@ -11,7 +11,7 @@ class Device:
         s.dir = tempfile.mkdtemp(); s.config = cfg.DEFAULTS; cfg.save(s.dir, s.config); s.state = "PRELAUNCH"; s.restart = False; s.warnings = ""; s.posts = []; s.boot = time.time(); s.files = {}; s.reboots = 0
         s.session = None; s.expiry = 0; s.wrong = 0; s.closed = 0; s.running = s.password(); s.code = None; s.code_until = 0; s.attempts = 0; s.review = False
     def password(s): return s.config["bean_webui"]["wifi"]["ap"]["password"]
-    def recovery(s): return s.config["flight"]["recovery"] != "logger"
+    def recovery(s): return any(v.get("function") in ("drogue", "main") for v in s.config.get("act", {}).values())
     def ground(s): return s.state in ("PRELAUNCH", "LANDED")
     def login(s, body):                                                  # SAF-11, N10
         if time.time() < s.closed: return 429, {"error": "too many wrong passwords, try again in 30 seconds"}
@@ -48,7 +48,7 @@ class Device:
     def update(s, incoming, check):
         u = cfg.update(incoming, s.config); ok = u["ok"]
         if ok and not check: cfg.save(s.dir, u["config"]); s.config = u["config"]; s.restart |= u["restart"]; s.warnings = ""; s.review = False
-        return 200 if ok else 400, dict(ok=ok, saved=ok and not check, restart=u["restart"], errors=u["errors"], changes=u["changes"], notes=u["notes"])
+        return 200 if ok else 400, dict(ok=ok, saved=ok and not check, restart=u["restart"], errors=u["errors"], changes=u["changes"], notes=u["notes"], warnings=u["warnings"])
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"; dev = None

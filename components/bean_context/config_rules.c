@@ -26,7 +26,7 @@ typedef struct
     bool whole;
     double min, max;
     double list[4];
-    const char *options[3];
+    const char *options[7]; // 6 real options at most, plus the NULL that ends the lists
 } rule_t;
 
 // CFG-02. The defaults are in default.json. Also describe a new setting in conf_help.txt and in web/index.html
@@ -35,16 +35,50 @@ static const rule_t rules[] = {
     { "flight.launch_accel_g", RULE_NUMBER, .min = 1.5, .max = 5 },
     { "flight.imu_fast_hz", RULE_NUMBER, .whole = true, .min = 100, .max = 400, .list = { 100, 200, 400 } },
     { "flight.imu_slow_hz", RULE_NUMBER, .whole = true, .min = 10, .max = 100, .list = { 10, 25, 50, 100 } },
-    { "flight.recovery", RULE_OPTION, .options = { "logger", "single", "dual" } },
-    { "flight.apogee_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
     { "flight.main_altitude_m", RULE_NUMBER, .whole = true, .min = 50, .max = 500 }, // FL-08, FSD 256-265
-    { "flight.main_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
     { "flight.fl17", RULE_BOOL, .restart = false }, // FL-17 (FSD 265): fire the main on fast descent; default off
     { "flight.pulse_ms", RULE_NUMBER, .whole = true, .min = 100, .max = 2000 },
     { "flight.auto_arm_pyros", RULE_BOOL, .restart = false },
     { "flight.apogee_lock_s", RULE_NUMBER, .whole = true, .min = 0, .max = 30 },
     { "flight.apogee_delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 5 },
     { "flight.wifi_off_in_flight", RULE_BOOL, .restart = false },
+    // ACT-01: a function per channel; ACT-02: a free action starts at one event, with a delay and a minimum altitude
+    { "act.p0.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
+    { "act.p1.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
+    { "act.p2.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
+    { "act.p3.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
+    { "act.s0.function", RULE_OPTION, .options = { "off", "free" } },
+    { "act.s1.function", RULE_OPTION, .options = { "off", "free" } },
+    { "act.p0.trigger",
+      RULE_OPTION,
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+    { "act.p1.trigger",
+      RULE_OPTION,
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+    { "act.p2.trigger",
+      RULE_OPTION,
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+    { "act.p3.trigger",
+      RULE_OPTION,
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+    { "act.s0.trigger",
+      RULE_OPTION,
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+    { "act.s1.trigger",
+      RULE_OPTION,
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+    { "act.p0.delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 60 },
+    { "act.p1.delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 60 },
+    { "act.p2.delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 60 },
+    { "act.p3.delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 60 },
+    { "act.s0.delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 60 },
+    { "act.s1.delay_s", RULE_NUMBER, .whole = true, .min = 0, .max = 60 },
+    { "act.p0.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
+    { "act.p1.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
+    { "act.p2.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
+    { "act.p3.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
+    { "act.s0.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
+    { "act.s1.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
     { "bean_webui.enabled", RULE_BOOL, .restart = true },
     { "bean_webui.mdns_hostname", RULE_HOSTNAME, .restart = true, .min = 1, .max = 31 },
     { "bean_webui.sensor_update_hz", RULE_NUMBER, .whole = true, .min = 1, .max = 10 },
@@ -160,11 +194,13 @@ static const rule_t *find_rule(const char *path)
     return NULL;
 }
 
-// CFG-03. "flight" is the whole group: its values are lost when it is not a group
+// CFG-03. "act" is the whole group: its values are lost when it is not a group
 static bool decides_pyros(const char *path)
 {
-    return strcmp(path, "flight") == 0 || strcmp(path, "flight.recovery") == 0 ||
-           strcmp(path, "flight.apogee_channel") == 0 || strcmp(path, "flight.main_channel") == 0;
+    return strcmp(path, "act") == 0 || strcmp(path, "act.p0.function") == 0 || strcmp(path, "act.p1.function") == 0 ||
+           strcmp(path, "act.p2.function") == 0 || strcmp(path, "act.p3.function") == 0 ||
+           strcmp(path, "act.s0.function") == 0 || strcmp(path, "act.s1.function") == 0 ||
+           strcmp(path, "flight.main_altitude_m") == 0;
 }
 
 static void add_error(work_t *w, const char *path, const char *text)
@@ -201,6 +237,21 @@ static void add_note(work_t *w, const char *path, const char *text)
     if (note == NULL || !cJSON_AddItemToArray(w->out->notes, note))
     {
         cJSON_Delete(note);
+        w->no_memory = true;
+    }
+}
+
+// ACT-08: allowed, but the user should think it over; never blocks saving
+static void add_warning(work_t *w, const char *text)
+{
+    if (cJSON_GetArraySize(w->out->warnings) >= MAX_ERRORS)
+    {
+        return;
+    }
+    cJSON *warning = cJSON_CreateString(text);
+    if (warning == NULL || !cJSON_AddItemToArray(w->out->warnings, warning))
+    {
+        cJSON_Delete(warning);
         w->no_memory = true;
     }
 }
@@ -277,15 +328,21 @@ static void check_value(const rule_t *r, const cJSON *item, char *text, size_t s
     switch (r->type)
     {
     case RULE_OPTION:
-        for (int i = 0; i < 3 && r->options[i] != NULL; i++)
+    {
+        for (int i = 0; r->options[i] != NULL; i++)
         {
             if (strcmp(s, r->options[i]) == 0)
             {
                 return;
             }
         }
-        snprintf(text, size, "must be one of %s, %s, %s", r->options[0], r->options[1], r->options[2]);
+        size_t n = (size_t)snprintf(text, size, "must be one of");
+        for (int i = 0; r->options[i] != NULL; i++)
+        {
+            n += (size_t)snprintf(text + n, size - n, "%s %s", i > 0 ? "," : "", r->options[i]);
+        }
         break;
+    }
     case RULE_HOSTNAME:
         if (length > r->max || !hostname_ok(s))
         {
@@ -330,7 +387,7 @@ static void set_value(work_t *w, cJSON *target, const cJSON *value)
 
 static void apply_leaf(work_t *w, const rule_t *r, cJSON *target, const cJSON *value)
 {
-    char text[80];
+    char text[128]; // the longest message lists all six triggers
     check_value(r, value, text, sizeof(text));
     if (text[0] == '\0')
     {
@@ -451,38 +508,55 @@ static void check_together(work_t *w)
         }
     }
 
-    // Arming the parachutes by itself only makes sense when one of them flies (SAF-06)
-    static const char arm_pyros[] = "flight.auto_arm_pyros", recovery[] = "flight.recovery";
-    cJSON *p = (cJSON *)config_find(w->out->config, arm_pyros), *r = (cJSON *)config_find(w->out->config, recovery);
-    bool pyro =
-      r != NULL && cJSON_IsString(r) && (strcmp(r->valuestring, "single") == 0 || strcmp(r->valuestring, "dual") == 0);
-    if (p != NULL && cJSON_IsTrue(p) && !pyro)
+    // Arming the parachutes by itself only makes sense when one of them flies (SAF-06),
+    // and a back-up has something to back up. Count the functions of the six channels
+    static const char arm_pyros[] = "flight.auto_arm_pyros";
+    static const char *channels[] = { "p0", "p1", "p2", "p3", "s0", "s1" };
+    cJSON *p                      = (cJSON *)config_find(w->out->config, arm_pyros);
+    int drogue = 0, main_par = 0, backup = 0;
+    for (size_t i = 0; i < 6; i++)
     {
-        add_error(w, arm_pyros, "needs recovery single or dual");
+        char path[96];
+        snprintf(path, sizeof(path), "act.%s.function", channels[i]);
+        const cJSON *fn = config_find(w->out->config, path);
+        if (fn == NULL || !cJSON_IsString(fn))
+        {
+            continue;
+        }
+        if (strcmp(fn->valuestring, "drogue") == 0)
+        {
+            drogue++;
+        }
+        else if (strcmp(fn->valuestring, "main") == 0)
+        {
+            main_par++;
+        }
+        else if (strcmp(fn->valuestring, "backup") == 0)
+        {
+            backup++;
+        }
+    }
+    if (p != NULL && cJSON_IsTrue(p) && drogue == 0 && main_par == 0)
+    {
+        add_error(w, arm_pyros, "needs at least one drogue or main function");
         if (w->fix)
         {
             set_value(w, p, config_find(w->defaults, arm_pyros));
-            if (r != NULL)
-                set_value(w, r, config_find(w->defaults, recovery));
         }
     }
 
-    // A dual deploy opens the two parachutes one after the other, so they need different channels
-    if (pyro && strcmp(r->valuestring, "dual") == 0)
+    // ACT-08: allowed combinations that warn in plain language, never errors
+    if (drogue >= 2 && backup == 0)
     {
-        static const char apogee_ch[] = "flight.apogee_channel", main_ch[] = "flight.main_channel";
-        cJSON *ch1 = (cJSON *)config_find(w->out->config, apogee_ch),
-              *ch2 = (cJSON *)config_find(w->out->config, main_ch);
-        if (ch1 != NULL && ch2 != NULL && ch1->valuedouble == ch2->valuedouble)
-        {
-            add_error(w, main_ch, "must be a different channel than apogee_channel");
-            if (w->fix)
-            {
-                set_value(w, ch2, config_find(w->defaults, main_ch));
-                if (ch1->valuedouble == ch2->valuedouble) // both sat on the default of the second one: move the first
-                    set_value(w, ch1, config_find(w->defaults, apogee_ch));
-            }
-        }
+        add_warning(w, "more than one drogue without a back-up function");
+    }
+    if (main_par >= 2 && backup == 0)
+    {
+        add_warning(w, "more than one main parachute without a back-up function");
+    }
+    if (backup > 0 && drogue == 0 && main_par == 0)
+    {
+        add_warning(w, "a back-up function without a drogue or main parachute to back up");
     }
 }
 
@@ -547,18 +621,103 @@ static void list_changes(work_t *w, const cJSON *current)
     }
 }
 
+// Version 3 chose the parachutes by mode and channel numbers; version 4 has a function per channel (ACT-01)
+static void set_channel_function(cJSON *incoming, const char *channel, const char *function)
+{
+    cJSON *act = cJSON_GetObjectItemCaseSensitive(incoming, "act");
+    if (act == NULL || !cJSON_IsObject(act))
+    {
+        act = cJSON_CreateObject();
+        if (act == NULL || !cJSON_AddItemToObject(incoming, "act", act))
+        {
+            return;
+        }
+    }
+    cJSON *ch = cJSON_GetObjectItemCaseSensitive(act, channel);
+    if (ch == NULL || !cJSON_IsObject(ch))
+    {
+        ch = cJSON_CreateObject();
+        if (ch == NULL || !cJSON_AddItemToObject(act, channel, ch))
+        {
+            return;
+        }
+    }
+    cJSON *fn = cJSON_CreateString(function);
+    if (fn == NULL)
+    {
+        return;
+    }
+    /* replace does not add a missing key, it only swaps an existing one */
+    if (cJSON_GetObjectItemCaseSensitive(ch, "function") == NULL)
+    {
+        if (!cJSON_AddItemToObjectCS(ch, "function", fn))
+        {
+            cJSON_Delete(fn);
+        }
+    }
+    else if (!cJSON_ReplaceItemInObjectCaseSensitive(ch, "function", fn))
+    {
+        cJSON_Delete(fn);
+    }
+}
+
+static int channel_number(const cJSON *flight, const char *name, int default_channel)
+{
+    const cJSON *ch = cJSON_GetObjectItemCaseSensitive(flight, name);
+    if (ch == NULL || !cJSON_IsNumber(ch) || ch->valuedouble != floor(ch->valuedouble) || ch->valueint < 0 ||
+        ch->valueint > 3)
+    {
+        return default_channel;
+    }
+    return ch->valueint;
+}
+
+// Moves a version 3 flight group to the version 4 act group, in the incoming file itself
+static void convert_old(work_t *w, cJSON *incoming)
+{
+    cJSON *flight = cJSON_GetObjectItemCaseSensitive(incoming, "flight");
+    if (flight == NULL || !cJSON_IsObject(flight) || cJSON_GetObjectItemCaseSensitive(flight, "recovery") == NULL)
+    {
+        return;
+    }
+    char channel[8];
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(flight, "recovery");
+    if (cJSON_IsString(mode) && strcmp(mode->valuestring, "single") == 0)
+    {
+        snprintf(channel, sizeof(channel), "p%d", channel_number(flight, "apogee_channel", 0));
+        set_channel_function(incoming, channel, "drogue");
+    }
+    else if (cJSON_IsString(mode) && strcmp(mode->valuestring, "dual") == 0)
+    {
+        snprintf(channel, sizeof(channel), "p%d", channel_number(flight, "apogee_channel", 0));
+        set_channel_function(incoming, channel, "drogue");
+        snprintf(channel, sizeof(channel), "p%d", channel_number(flight, "main_channel", 1));
+        set_channel_function(incoming, channel, "main");
+    }
+    add_note(w, "flight.recovery", "is now a function per channel in the act group");
+    cJSON_DeleteItemFromObjectCaseSensitive(flight, "recovery");
+    cJSON_DeleteItemFromObjectCaseSensitive(flight, "apogee_channel");
+    cJSON_DeleteItemFromObjectCaseSensitive(flight, "main_channel");
+}
+
 bool config_update(const cJSON *current, const cJSON *defaults, const cJSON *incoming, bool fix, config_update_t *out)
 {
-    *out     = (config_update_t){ .config  = cJSON_Duplicate(current, true),
-                                  .errors  = cJSON_CreateArray(),
-                                  .changes = cJSON_CreateArray(),
-                                  .notes   = cJSON_CreateArray() };
+    *out     = (config_update_t){ .config   = cJSON_Duplicate(current, true),
+                                  .errors   = cJSON_CreateArray(),
+                                  .changes  = cJSON_CreateArray(),
+                                  .notes    = cJSON_CreateArray(),
+                                  .warnings = cJSON_CreateArray() };
     work_t w = { .out = out, .defaults = defaults, .fix = fix };
-    if (out->config == NULL || out->errors == NULL || out->changes == NULL || out->notes == NULL)
+    if (out->config == NULL || out->errors == NULL || out->changes == NULL || out->notes == NULL ||
+        out->warnings == NULL)
     {
         return false;
     }
     check_version(&w, incoming);
+    if (w.version < CONFIG_VERSION)
+    {
+        convert_old(&w, (cJSON *)incoming); // moves old settings into the file, in place
+    }
     apply_object(&w, incoming, incoming);
     check_together(&w);
     list_new(&w, incoming);
@@ -572,6 +731,7 @@ void config_update_free(config_update_t *u)
     cJSON_Delete(u->errors);
     cJSON_Delete(u->changes);
     cJSON_Delete(u->notes);
+    cJSON_Delete(u->warnings);
     *u = (config_update_t){ 0 };
 }
 
@@ -615,7 +775,7 @@ static bool describe(cJSON *o, const rule_t *r, const cJSON *config, const cJSON
     {
         cJSON *options = cJSON_AddArrayToObject(o, "options");
         ok             = ok && options != NULL;
-        for (int i = 0; i < 3 && r->options[i] != NULL; i++)
+        for (int i = 0; r->options[i] != NULL; i++)
         {
             ok = ok && cJSON_AddItemToArray(options, cJSON_CreateString(r->options[i]));
         }

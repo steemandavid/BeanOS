@@ -76,10 +76,10 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "free_heap": 78000
   }
   ```
-  * `flight_state`: `PRELAUNCH`, `ARMED`, `LAUNCH` (not confirmed yet), `ASCENT`, `DESCENT` or `LANDED`; with dual recovery the sequence is `ASCENT`, `DROGUE` (under the first parachute), `MAIN` (under the second) and then `LANDED` (FSD 256-265, §2.6). **Clients must tolerate unknown values.**
+  * `flight_state`: `PRELAUNCH`, `ARMED`, `LAUNCH` (not confirmed yet), `ASCENT`, `DESCENT` or `LANDED`; with drogue and main functions the sequence is `ASCENT`, `DROGUE` (under the first parachute), `MAIN` (under the second) and then `LANDED` (FSD 256-265, §2.6). **Clients must tolerate unknown values.**
   * `ready`: arming is possible. `problems`: text with every fault and warning, empty when there are none.
   * `config_warnings`: what the device changed in `conf.json` at the start. Empty again after saving.
-  * `config_needs_review`: the settings were repaired or could not be read. Arming is refused until they are checked and saved (`POST /api/config`, also with only `{"config_version":3}`). `problems` then gives the reason.
+  * `config_needs_review`: the settings were repaired or could not be read. Arming is refused until they are checked and saved (`POST /api/config`, also with only `{"config_version":4}`). `problems` then gives the reason.
   * `restart_needed`: saved settings wait for a restart.
   * `slow_only`: armed automatically with less than 150 kB free, so only slow logging.
   * `longest_gap_us`, `missed_samples`, `dropped_records`: since arming.
@@ -91,7 +91,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 * **Success Response (200 OK):** the full status object (§2.1) reflecting the new state.
 * **Errors:** `409` `{"error":"reason"}` when arming is refused or not possible in this state.
 * `disarm` also works after a launch that is not confirmed yet. After a landing it makes the device ready for the next flight. In a confirmed flight, including under the parachutes (`DROGUE`, `MAIN`), it is refused.
-* **Dual recovery:** one `POST /api/arm` arms both channels (the drogue and the main); the SAF-07, SAF-09 and SAF-12 gates above apply once, for the arm as a whole.
+* **Recovery flights:** one `POST /api/arm` arms all the pyro channels (the drogue, the main and any back-ups); the SAF-07, SAF-09 and SAF-12 gates above apply once, for the arm as a whole.
 
 **SAF-11 (FSD 485) is checked first:** every `POST /api/arm` needs a login (§2.0) and must come from the device's own page, so a `401`/`403` refusal precedes the SAF-07, SAF-12 and SAF-09 checks below. Disarm stays open.
 
@@ -155,13 +155,15 @@ The three `POST` requests need a login (§2.0) and must come from the device's o
 {"ok":false,"saved":false,"restart":false,
  "errors":[{"path":"flight.launch_accel_g","text":"must be a number from 1.5 to 5"}],
  "changes":[{"path":"flight.imu_fast_hz","from":400,"to":200},{"path":"bean_webui.wifi.sta.password"}],
- "notes":["bean_battery.low_voltage has a new name"]}
+ "notes":["bean_battery.low_voltage has a new name"],
+ "warnings":["more than one drogue without a back-up function"]}
 ```
 * `restart`: a change works after a restart (WiFi, host name, web page on or off). The rest works immediately, or from the next arming.
 * `changes` never contains a password, only its path.
+* `warnings`: conflicting but allowed combinations (ACT-08), for example two drogues without a back-up function. They never block saving.
 * Other failures give plain text: `400` no readable JSON, `500` not saved.
 
-`config_version` is the layout of the file, now 3. Version 3 adds `flight.recovery` = `"dual"` with `flight.main_altitude_m` and `flight.main_channel`. A file without it counts as version 1: old names are converted, and settings that no longer exist give a note. In a file of the present version an unknown name is an error, because it is probably a typing mistake.
+`config_version` is the layout of the file, now 4. Version 4 moves the parachutes to the `act` group: every channel (P0 to P3, S0, S1) gets a `function`, and the old `flight.recovery`, `flight.apogee_channel` and `flight.main_channel` are gone. A version 3 file is converted: `"single"` becomes a drogue, `"dual"` a drogue and a main, and `"logger"` leaves everything off. A file without a version counts as version 1: old names are converted, and settings that no longer exist give a note. In a file of the present version an unknown name is an error, because it is probably a typing mistake.
 
 #### WiFi mode (`bean_webui.wifi.mode`)
 | Value | Behavior |
@@ -172,17 +174,20 @@ The three `POST` requests need a login (§2.0) and must come from the device's o
 
 A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warning.
 
-#### Recovery mode (`flight.recovery`)
-| Value | Behavior |
+#### Channel functions (`act.<channel>.function`)
+| Function | Behavior |
 |---|---|
-| `"logger"` | No pyros. `ASCENT`, then `DESCENT` (default). |
-| `"single"` | One parachute at the highest point, on `flight.apogee_channel` (P0 to P3, default P0), then `DESCENT`. |
-| `"dual"` | Two parachutes in sequence (FSD 256-265). The first fires at the highest point on `flight.apogee_channel` and the flight enters `DROGUE`. The second fires on `flight.main_channel` when the estimated altitude is below `flight.main_altitude_m` for 300 ms and at least 2 s after the first, and the flight enters `MAIN`. Both channels fire in sequence, never at the same time (SAF-04). |
+| `"off"` | The channel does nothing (default on all channels). |
+| `"drogue"` | The drogue parachute: fires at the highest point and the flight enters `DROGUE` (P0 to P3). |
+| `"main"` | The main parachute: fires when the estimated altitude is below `flight.main_altitude_m` for 300 ms and at least 2 s after the drogue, and the flight enters `MAIN` (P0 to P3). |
+| `"backup"` | A back-up of the drogue or the main. It fires on its own trigger, delay and minimum altitude (P0 to P3). |
+| `"free"` | A free action: it starts at its trigger moment, after its delay, only in a confirmed flight and at most once (ACT-02, ACT-03). S0 and S1 take `"off"` or `"free"` only. |
 
-* `flight.main_altitude_m`: the second parachute's height, 50 to 500 m, default 150 (FL-08, FSD 256).
-* `flight.main_channel`: P0 to P3, default P1; in `"dual"` it must be a different channel than `flight.apogee_channel`.
-* The main follows the drogue at least 2 s later, even if the highest point is below the set altitude (FL-09, FSD 257).
-* Logging is fast until 3 s after the highest point, slow under the first parachute, and fast again from 1 s before to 3 s after the second (FSD 295-303).
+* `flight.main_altitude_m`: the height below which the main opens, 50 to 500 m, default 150 (FL-08, FSD 256).
+* The main follows the drogue at least 2 s later, even if the highest point is below the set altitude (FL-09, FSD 257). Parachutes fire in sequence, never at the same time (SAF-04).
+* `act.<channel>.trigger`: `start`, `burnout`, `apogee`, `altitude_up`, `altitude_down`, `landing` (default `apogee`, `landing` on S0 and S1). `act.<channel>.delay_s`: 0 to 60 s after that moment. `act.<channel>.min_altitude_m`: 0 to 1000 m, the action does not start below it.
+* Conflicting but allowed combinations give a warning, not an error (ACT-08): two or more drogues without a back-up function, two or more mains without a back-up function, or a back-up without a drogue or a main.
+* Logging is fast until 3 s after the highest point, slow under the drogue, and fast again from 1 s before to 3 s after the main (FSD 295-303).
 
 ### 2.7 Restart
 * **Endpoint:** `POST /api/reboot`
