@@ -62,6 +62,40 @@ bool pyro_auto_arm_sample(pyro_auto_arm_t *s, bool still_upright, uint32_t dt_us
     return s->still_us >= hold_us;
 }
 
+void pyro_disarm_hold_reset(pyro_disarm_hold_t *s)
+{
+    s->tilted_us = 0;
+}
+
+bool pyro_disarm_hold_sample(pyro_disarm_hold_t *s, bool tilted_still, uint32_t dt_us)
+{
+    uint32_t hold_us = PYRO_DISARM_HOLD_MS * 1000U;
+    if (!tilted_still)
+    {
+        // FSD 484, SAF-10: upright or moving restarts the hold; only a laid-down, still craft disarms.
+        s->tilted_us = 0;
+        return false;
+    }
+    if (s->tilted_us >= hold_us)
+    {
+        return true; // already complete: stay complete, do not overflow
+    }
+    uint32_t add = dt_us;
+    if (add > hold_us - s->tilted_us)
+    {
+        add = hold_us - s->tilted_us; // saturate at the hold
+    }
+    s->tilted_us += add;
+    return s->tilted_us >= hold_us;
+}
+
+bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg)
+{
+    // FL-16 (FSD 264): a parachute flight (pyros) may only be armed while the craft is upright.
+    // "De logger waarschuwt alleen": a logger flight is never refused for tilt.
+    return recovery_single && tilt_deg > PYRO_ARM_MAX_TILT_DEG;
+}
+
 pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
 {
     if (ctx == NULL)

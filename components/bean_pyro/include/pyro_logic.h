@@ -73,6 +73,29 @@ void pyro_auto_arm_reset(pyro_auto_arm_t *s);
 // dt_us is the logical time this sample covers. Returns true once the full hold has been reached.
 bool pyro_auto_arm_sample(pyro_auto_arm_t *s, bool still_upright, uint32_t dt_us);
 
+// SAF-10 (FSD 484): a pyro-armed craft laid down (more than 45 deg from vertical, still, in ARMED)
+// disarms itself after a fixed hold. "Kantelen ontwapent. Geen enkele opgenomen start ontwapent".
+#define PYRO_DISARM_HOLD_MS 5000
+#define PYRO_DISARM_TILT_DEG 45.0f
+
+// The laid-down, still-and-tilted hold of SAF-10. Single-task only (the flight task feeds it every run).
+typedef struct
+{
+    uint32_t tilted_us; // accumulated still-and-tilted time; saturates at the hold, so it cannot overflow
+} pyro_disarm_hold_t;
+
+void pyro_disarm_hold_reset(pyro_disarm_hold_t *s);
+
+// Feed one still-and-tilted sample. tilted_still false (upright or moving) restarts the hold (FSD 484).
+// dt_us is the logical time this sample covers. Returns true once the full hold has been reached.
+bool pyro_disarm_hold_sample(pyro_disarm_hold_t *s, bool tilted_still, uint32_t dt_us);
+
+// FL-16 (FSD 264): a parachute flight may only be armed while the craft is within 20 deg of vertical.
+// "De logger waarschuwt alleen": a logger flight is not refused for tilt, it only warns.
+// Returns true when arming must be refused because the craft is too tilted.
+#define PYRO_ARM_MAX_TILT_DEG 20.0f
+bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg);
+
 void pyro_logic_init(pyro_logic_t *py);
 
 // Arm the pyro for this session with channel (0..3) and pulse_ms (SAF-04).

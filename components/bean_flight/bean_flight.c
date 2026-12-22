@@ -44,7 +44,7 @@
 #define FREE_REFUSE_KB 150
 #define FREE_WARN_KB   1200
 #define BATTERY_MIN_MV 3500
-#define TILT_WARN_DEG  20.0f
+#define TILT_WARN_DEG  PYRO_ARM_MAX_TILT_DEG // FL-16: the 20 deg of FSD 264, single-sourced in pyro_logic.h
 #define STABLE_SECONDS 3
 #define STABLE_PA      12.0f // 1 m
 #define DEG            0.0174532925f
@@ -103,6 +103,7 @@ static saved_t resume_copy;
 // (web/serial). Written by arm() before it requests the state change; read by the flight task.
 static bool pyro_arm_auto;
 static pyro_auto_arm_t pyro_hold; // the 30 s still-and-upright hold; only the flight task touches it
+static pyro_disarm_hold_t pyro_disarm; // SAF-10: the 5 s laid-down still hold; only the flight task touches it
 static uint32_t save_count;
 static uint64_t descent_us;
 
@@ -353,6 +354,8 @@ static void handle_event(uint64_t now)
         bean_pyro_disarm();
         // SAF-06: a stale still-and-upright hold must not carry over into a later session.
         pyro_auto_arm_reset(&pyro_hold);
+        // SAF-10: a stale laid-down hold must not carry over into a later session either.
+        pyro_disarm_hold_reset(&pyro_disarm);
     }
     recorder_put(record, flog_event(record, ticks(now), e));
     if (!state_change)
@@ -619,6 +622,26 @@ static void flight_task(void *arg)
                 }
             }
 
+            // SAF-10 (FSD 484): a pyro-armed craft laid down (more than 45 deg, still, in ARMED)
+            // disarms itself after 5 s. Only the pyro-ARMED state is watched: while the SAF-06
+            // auto path is still SAFE, a laid-down craft is handled by SAF-06's own reset instead.
+            // "Opnieuw wapenen gebeurt nooit vanzelf": service_task auto-arms at most once per boot
+            // (ARM-02), so a self-disarmed craft stays disarmed until the operator arms it again.
+            if (fl.state == FLIGHT_STATE_ARMED && active.recovery_single &&
+                bean_pyro_state() == PYRO_STATE_ARMED && s.accel_valid)
+            {
+                const bool tilted_still = fl.pending_still && pad_tilt_deg(s.accel) > PYRO_DISARM_TILT_DEG;
+                if (pyro_disarm_hold_sample(&pyro_disarm, tilted_still, PYRO_HOLD_STEP_US))
+                {
+                    pyro_disarm_hold_reset(&pyro_disarm);
+                    recorder_note("self-disarm: laid down still for 5 s (SAF-10)");
+                    bean_pyro_disarm(); // SAF-05: disarm the pyro now; the PRELAUNCH event below re-confirms
+                    taskENTER_CRITICAL(&lock);
+                    request = REQUEST_DISARM; // processed by handle_request on the next run
+                    taskEXIT_CRITICAL(&lock);
+                }
+            }
+
             if (recordable && run % ESTIMATE_RUNS == 0)
             {
                 recorder_put(record, flog_estimate(record, ticks(now), &fl));
@@ -721,8 +744,15 @@ static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
         return ESP_ERR_INVALID_STATE;
     }
     uint32_t faults = s.problems & BEAN_FAULT_MASK & ~accepted;
-    esp_err_t err   = ESP_FAIL;
-    if (faults == 0)
+    // FL-16 (FSD 264): a pyro flight may only be armed within 20 deg of vertical. A logger flight
+    // is not refused for tilt, it only warns (BEAN_WARN_TILT stays in status and shows in the text).
+    bool recovery_single;
+    taskENTER_CRITICAL(&lock);
+    recovery_single = settings.recovery_single;
+    taskEXIT_CRITICAL(&lock);
+    bool tilt_refused = pyro_arm_tilt_refused(recovery_single, s.tilt_deg);
+    esp_err_t err     = ESP_FAIL;
+    if (faults == 0 && !tilt_refused)
     {
         // Record which path armed us before the flight task acts on ARMED (SAF-06): the
         // manual path arms the pyro at once; the auto path waits for the still-and-upright hold.
@@ -833,6 +863,7 @@ esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok)
     active          = settings;
     pyro_arm_auto   = false; // start on the manual path: no stale auto-arm hold in RAM (B20)
     pyro_auto_arm_reset(&pyro_hold);
+    pyro_disarm_hold_reset(&pyro_disarm); // SAF-10: no stale laid-down hold in RAM either
     status.problems = BEAN_FAULT_GROUND;
     if (recorder_init(interrupted) != ESP_OK)
     {

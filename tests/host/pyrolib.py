@@ -15,6 +15,9 @@ FIRED, NOT_ARMED, BAD_CONFIG, NO_RECOVERY, NOT_CONFIRMED, NOT_APOGEE, ALREADY_FI
 PULSE_MIN, PULSE_MAX, PULSE_DEFAULT = 100, 2000, 1000
 CHANNELS = 4
 HOLD_MS = 30000  # SAF-06: still-and-upright hold before the pyro auto-arms (FSD 480)
+DISARM_HOLD_MS = 5000  # SAF-10: laid-down still hold before a pyro-armed craft self-disarms (FSD 484)
+MAX_ARM_TILT_DEG = 20.0  # FL-16: a pyro flight may only arm within this of vertical (FSD 264)
+DISARM_TILT_DEG = 45.0  # SAF-10: laid down means more than this from vertical (FSD 484)
 
 _lib = None
 
@@ -40,6 +43,12 @@ class Logic(ctypes.Structure):
 class AutoArm(ctypes.Structure):
     _fields_ = [
         ("still_us", ctypes.c_uint32),
+    ]
+
+
+class DisarmHoldT(ctypes.Structure):
+    _fields_ = [
+        ("tilted_us", ctypes.c_uint32),
     ]
 
 
@@ -81,6 +90,11 @@ def build():
     L.pyro_auto_arm_reset.argtypes = [ctypes.POINTER(AutoArm)]
     L.pyro_auto_arm_sample.argtypes = [ctypes.POINTER(AutoArm), ctypes.c_bool, ctypes.c_uint32]
     L.pyro_auto_arm_sample.restype = ctypes.c_bool
+    L.pyro_disarm_hold_reset.argtypes = [ctypes.POINTER(DisarmHoldT)]
+    L.pyro_disarm_hold_sample.argtypes = [ctypes.POINTER(DisarmHoldT), ctypes.c_bool, ctypes.c_uint32]
+    L.pyro_disarm_hold_sample.restype = ctypes.c_bool
+    L.pyro_arm_tilt_refused.argtypes = [ctypes.c_bool, ctypes.c_float]
+    L.pyro_arm_tilt_refused.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -134,3 +148,26 @@ class Hold:
     @property
     def complete(s):
         return s.p.still_us >= HOLD_MS * 1000
+
+
+class DisarmHold:
+    """The SAF-10 laid-down self-disarm hold. One instance per arm session (B20)."""
+
+    def __init__(s):
+        s.L = build()
+        s.p = DisarmHoldT()
+        s.L.pyro_disarm_hold_reset(s.p)
+
+    def sample(s, tilted_still, dt_us):
+        """Feed one sample (dt_us of laid-down-still, or False for upright/moving)."""
+        return bool(s.L.pyro_disarm_hold_sample(s.p, bool(tilted_still), dt_us))
+
+    @property
+    def complete(s):
+        return s.p.tilted_us >= DISARM_HOLD_MS * 1000
+
+
+def arm_tilt_refused(recovery_single, tilt_deg):
+    """FL-16 (FSD 264): is arming refused for tilt? Pyro flights yes beyond 20 deg; loggers never."""
+    L = build()
+    return bool(L.pyro_arm_tilt_refused(bool(recovery_single), tilt_deg))

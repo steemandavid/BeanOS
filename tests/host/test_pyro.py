@@ -203,5 +203,90 @@ class Saaf06AutoArmHold(unittest.TestCase):
         self.assertTrue(h.complete)
 
 
+class Saaf10SelfDisarmHold(unittest.TestCase):
+    """SAF-10 (FSD 484): a pyro-armed craft laid down (>45 deg, still, in ARMED) disarms
+    itself after 5 s; upright or movement restarts the 5 s. "Kantelen ontwapent"."""
+
+    SEC = 1_000_000  # one sample = 1 s, a fast stand-in for the 10 ms flight-task runs
+
+    def test_laid_down_still_for_5_s_disarms(self):
+        h = DisarmHold()
+        self.assertFalse(h.complete)
+        for _ in range(DISARM_HOLD_MS // 1000 - 1):  # 4 s: close, but not there yet
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertTrue(h.sample(True, self.SEC))  # the 5th second completes the hold
+        self.assertTrue(h.complete)
+
+    def test_upright_restarts_the_hold(self):
+        h = DisarmHold()
+        for _ in range(DISARM_HOLD_MS // 1000 - 1):
+            h.sample(True, self.SEC)
+        self.assertFalse(h.complete)
+        self.assertFalse(h.sample(False, self.SEC))  # stood back upright: the hold restarts
+        self.assertFalse(h.complete)
+        for _ in range(DISARM_HOLD_MS // 1000 - 1):
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertTrue(h.sample(True, self.SEC))
+        self.assertTrue(h.complete)
+
+    def test_movement_restarts_the_hold(self):
+        # Picked up and moving is not "still", so it restarts the hold like upright does.
+        h = DisarmHold()
+        for _ in range(DISARM_HOLD_MS // 1000 - 1):
+            h.sample(True, self.SEC)
+        self.assertFalse(h.sample(False, self.SEC))  # picked up: not still
+        self.assertFalse(h.complete)
+        for _ in range(DISARM_HOLD_MS // 1000 - 1):
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertTrue(h.sample(True, self.SEC))
+        self.assertTrue(h.complete)
+
+    def test_stays_complete_and_does_not_overflow(self):
+        h = DisarmHold()
+        for _ in range(DISARM_HOLD_MS // 1000):
+            h.sample(True, self.SEC)
+        self.assertTrue(h.complete)
+        for _ in range(DISARM_HOLD_MS // 1000):  # extra laid-down time: still complete, cap holds
+            self.assertTrue(h.sample(True, self.SEC))
+        self.assertTrue(h.complete)
+        self.assertEqual(h.p.tilted_us, DISARM_HOLD_MS * 1000)
+
+    def test_progress_accumulates_not_saturation(self):
+        # 3 s is real progress; a 2 s sample after it completes at exactly 5 s.
+        h = DisarmHold()
+        for _ in range(3):
+            self.assertFalse(h.sample(True, self.SEC))
+        self.assertFalse(h.complete)
+        self.assertTrue(h.sample(True, 2 * self.SEC))
+        self.assertTrue(h.complete)
+
+
+class Fl16ArmTiltRefused(unittest.TestCase):
+    """FL-16 (FSD 264): a pyro flight may only arm within 20 deg of vertical; a logger
+    flight is not refused for tilt, it only warns. "De logger waarschuwt alleen"."""
+
+    def test_pyro_flight_upright_arms(self):
+        # 10 deg from vertical: within the limit, so arming is not refused.
+        self.assertFalse(arm_tilt_refused(True, 10.0))
+
+    def test_pyro_flight_tilted_is_refused(self):
+        # 30 deg from vertical: beyond the 20 deg limit, so arming is refused.
+        self.assertTrue(arm_tilt_refused(True, 30.0))
+
+    def test_pyro_flight_laid_down_is_refused(self):
+        # Liggend (90 deg): far beyond the limit, so arming is refused.
+        self.assertTrue(arm_tilt_refused(True, 90.0))
+
+    def test_logger_flight_never_refused_for_tilt(self):
+        # A logger flight (recovery "logger") is only warned, never refused for tilt.
+        self.assertFalse(arm_tilt_refused(False, 30.0))
+        self.assertFalse(arm_tilt_refused(False, 90.0))
+
+    def test_boundary_arms_at_20_deg(self):
+        # "minder dan 20 deg" is the allowed side: exactly 20 still arms, just past is refused.
+        self.assertFalse(arm_tilt_refused(True, MAX_ARM_TILT_DEG))
+        self.assertTrue(arm_tilt_refused(True, MAX_ARM_TILT_DEG + 0.1))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
