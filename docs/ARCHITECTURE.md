@@ -34,6 +34,12 @@ The pyro outputs are locked low at the start of `app_main`. There is no code tha
 
 `bean_battery.c` is a low-priority monitor task: it reads the averaged voltage, the USB-detect pin and the `ARMED` bit, steps `battery_logic.c` on a fixed interval, and raises the `BEAN_SYSTEM_BATTERY_LOW` and `BEAN_SYSTEM_BATTERY_CRITICAL` event bits. The `signals` task plays the beeps (FSD 6.2) and the main loop shuts the device down when the countdown reaches zero (BAT-03, BAT-07).
 
+## Servo
+
+`components/bean_servo/servo_logic.c` is the decision core for the two servos (S0, S1). It is pure C with no hardware or RTOS dependency, so it runs in the PC tests (`tests/host/test_servo.py`). A servo holds a position (unlike a pyro, which pulses high then returns low), so the logic is about *when* a servo may move and *where* it ends up. It clamps the pulse endpoints to 500–2500 µs and the motion time to 50 ms–10 s (ACT-05). Before start the servo sits at its rest position; in flight it moves at most once and, after a mid-flight restart, a servo that already moved never commands a return (ACT-06). A test movement is only allowed in `PRELAUNCH` (ACT-07).
+
+`bean_servo.c` is the device executor. It is gated OFF by default and records a would-drive decision without driving the pins, because on this hardware S0 and S1 ran hot and the drive path stays empty until O2/O15 are resolved (FSD 13.1).
+
 ## Settings
 
 `components/bean_context/config_rules.c` holds the type and limits of every setting, converts older files and removes passwords from what leaves the device. `config_file.c` saves: first `conf.tmp`, then `conf.json` becomes `conf.bak`, then `conf.tmp` becomes `conf.json`. Both also run in the PC tests.
