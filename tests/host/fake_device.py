@@ -1,6 +1,6 @@
 """The web page without a device: the real page and the real settings code, with calculated flights.
 Usage: python3 fake_device.py [port]      then open http://localhost:8000"""
-import base64, hashlib, http.server, json, math, os, struct, sys, tempfile, threading, time
+import base64, hashlib, http.server, json, math, os, secrets, struct, sys, tempfile, threading, time
 from urllib.parse import parse_qs, urlparse
 import configlib as cfg
 PAGE = os.path.join(cfg.ROOT, "components", "bean_webui", "web", "index.html")
@@ -9,12 +9,45 @@ class Device:
     """State of the device. Tests change it directly"""
     def __init__(s):
         s.dir = tempfile.mkdtemp(); s.config = cfg.DEFAULTS; cfg.save(s.dir, s.config); s.state = "PRELAUNCH"; s.restart = False; s.warnings = ""; s.posts = []; s.boot = time.time(); s.files = {}; s.reboots = 0
+        s.session = None; s.expiry = 0; s.wrong = 0; s.closed = 0; s.running = s.password(); s.code = None; s.code_until = 0; s.attempts = 0; s.review = False
+    def password(s): return s.config["bean_webui"]["wifi"]["ap"]["password"]
+    def recovery(s): return s.config["flight"]["recovery"] != "logger"
+    def ground(s): return s.state in ("PRELAUNCH", "LANDED")
+    def login(s, body):                                                  # SAF-11, N10
+        if time.time() < s.closed: return 429, {"error": "too many wrong passwords, try again in 30 seconds"}
+        try: pw = json.loads(body)["password"]
+        except (ValueError, KeyError, TypeError): pw = None
+        if not s.password() or pw != s.password():
+            s.wrong += 1
+            if s.wrong >= 5: s.wrong = 0; s.closed = time.time() + 30
+            return 401, {"error": "wrong password"}
+        s.wrong = 0; s.session = secrets.token_hex(16); s.expiry = time.time() + 300; return 200, {"session": s.session, "valid_ms": 300000}
+    def new_code(s): s.code = 1000 + secrets.randbelow(9000); s.code_until = time.time() + 60; s.attempts = 0; return {"code": s.code, "valid_ms": 60000}
+    def code_ok(s, code):                                                # SAF-12: once, 60 s, 5 attempts
+        if s.code is None or time.time() >= s.code_until: return False
+        ok = code == s.code; s.attempts += 1
+        if ok or s.attempts >= 5: s.code = None
+        return ok
+    def arm(s, body):                                                    # the order of h_arm
+        no = lambda text: (409, {"error": text})
+        try: b = json.loads(body or "{}")
+        except ValueError: b = {}
+        code = b.get("code")
+        if s.recovery():
+            if s.password() in ("", "skybean123"): return no("change the public WiFi password before arming the pyros")
+            if s.running in ("", "skybean123"): return no("restart the device first, the WiFi still uses the old password")
+            if code is None: return no("arm code required")
+            if b.get("switch_confirmed") is not True: return no("confirm the mechanical safety switch is in place before arming the pyros")
+            if not s.code_ok(code): return no("arm code wrong or expired")
+        if s.state != "PRELAUNCH": return no("not possible in this flight state")
+        if s.review: return no("settings were damaged or repaired, check and save them first")
+        s.state = "ARMED"; return 200, s.status()
     def status(s):
-        return dict(armed=s.state == "ARMED", flight_state=s.state, ready=True, problems="", config_warnings=s.warnings, restart_needed=s.restart, slow_only=False, free_kb=1936, max_height_m=0, longest_gap_us=3000,
+        return dict(armed=s.state == "ARMED", flight_state=s.state, ready=not s.review, problems="settings were damaged or repaired, check and save them first" if s.review else "", config_warnings=s.warnings, config_needs_review=s.review, restart_needed=s.restart, slow_only=False, free_kb=1936, max_height_m=0, longest_gap_us=3000,
                     missed_samples=0, dropped_records=0, battery_mv=3950, usb_powered=False, charging=False, uptime_ms=int((time.time()-s.boot)*1000), fw_version="fake", idf_version="-", free_heap=90000)
     def update(s, incoming, check):
         u = cfg.update(incoming, s.config); ok = u["ok"]
-        if ok and not check: cfg.save(s.dir, u["config"]); s.config = u["config"]; s.restart |= u["restart"]; s.warnings = ""
+        if ok and not check: cfg.save(s.dir, u["config"]); s.config = u["config"]; s.restart |= u["restart"]; s.warnings = ""; s.review = False
         return 200 if ok else 400, dict(ok=ok, saved=ok and not check, restart=u["restart"], errors=u["errors"], changes=u["changes"], notes=u["notes"])
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -25,28 +58,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for k, v in {"Content-Type": typ, "Content-Length": len(b), **extra}.items(): s.send_header(k, str(v))
         s.end_headers(); s.wfile.write(b)
     def error(s, code, text): s.send(code, text, "text/html")
+    def allowed(s):                                                      # require_privilege. Sends the refusal itself
+        d = s.dev; origin = s.headers.get("Origin")
+        if origin is not None and (len(origin) >= 127 or origin.lower() not in ("http://" + s.headers["Host"].lower(), "https://" + s.headers["Host"].lower())): s.send(403, {"error": "commands from another page are refused"}); return False
+        if not d.session or s.headers.get("X-Bean-Session") != d.session or time.time() >= d.expiry: s.send(401, {"error": "login required"}); return False
+        return True
     def do_GET(s):
         d = s.dev; u = urlparse(s.path); q = parse_qs(u.query); name = q.get("name", [""])[0]
         if u.path == "/":
             with open(PAGE, encoding="utf-8") as f: s.send(200, f.read(), "text/html")
         elif u.path == "/ws": s.live()
         elif u.path == "/api/status": s.send(200, d.status())
+        elif u.path == "/api/armcode":
+            if s.allowed(): s.send(200, d.new_code())
+        elif u.path in ("/api/logs/summary", "/api/logs/download") and not d.ground(): s.send(409, {"error": "logs can be read before arming or after landing"})
+        elif u.path == "/api/logs/download": s.send(200, "log", "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'}) if name in d.files else s.error(404, "no such log")
         elif u.path == "/api/logs": s.send(200, {"files": [dict(name=n, size=200000, active=False) for n in d.files]})
         elif u.path == "/api/logs/summary": r = d.files.get(name); s.send(200, r) if r else s.error(500, "no flight in this file")
         elif u.path == "/api/config": s.send(200, json.dumps(cfg.public(d.config), indent=1), extra={"Content-Disposition": 'attachment; filename="skybean-settings.json"'} if "download" in q else {})
         elif u.path == "/api/config/rules": s.send(200, cfg.describe(d.config))
         else: s.error(404, "not found")
     def do_POST(s):
-        d = s.dev; u = urlparse(s.path); body = s.rfile.read(int(s.headers.get("Content-Length") or 0)); check = "check=1" in u.query; d.posts.append((s.path, body.decode()))
-        if u.path == "/api/arm": d.state = "ARMED"; s.send(200, d.status())
-        elif u.path == "/api/disarm": d.state = "PRELAUNCH"; s.send(200, d.status())
-        elif u.path == "/api/reboot": d.restart = False; d.reboots += 1; s.send(200, {"rebooting": True})
+        d = s.dev; u = urlparse(s.path); body = s.rfile.read(int(s.headers.get("Content-Length") or 0)); check = "check=1" in u.query
+        if u.path == "/api/disarm": d.state = "PRELAUNCH"; s.send(200, d.status()); return
+        if u.path == "/api/login": s.send(*d.login(body)); return
+        if not s.allowed(): return
+        d.posts.append((s.path, body.decode()))                          # only the commands that passed the login
+        if u.path == "/api/arm": s.send(*d.arm(body))
+        elif u.path == "/api/reboot": d.restart = False; d.session = None; d.running = d.password(); d.reboots += 1; s.send(200, {"rebooting": True})
         elif not u.path.startswith("/api/config"): s.error(404, "not found")
         elif d.state != "PRELAUNCH": s.send(409, {"error": "settings can only change before arming"})
         elif u.path == "/api/config": j = cfg.parse(body); s.error(400, "this is not a readable JSON file") if j is None else s.send(*d.update(body, check))
         elif u.path == "/api/config/reset": s.send(*d.update(cfg.DEFAULTS, False))
         elif u.path == "/api/config/restore": p = cfg.previous(d.dir); s.error(404, "there are no previous settings") if p is None else s.send(*d.update(p, check))
-    def do_DELETE(s): s.dev.files.pop(parse_qs(urlparse(s.path).query)["name"][0], None); s.send(200, {"deleted": True})
+    def do_DELETE(s):
+        if not s.allowed(): return
+        s.dev.files.pop(parse_qs(urlparse(s.path).query)["name"][0], None); s.send(200, {"deleted": True})
     def live(s):
         key = base64.b64encode(hashlib.sha1((s.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         s.send_response(101); s.send_header("Upgrade", "websocket"); s.send_header("Connection", "Upgrade"); s.send_header("Sec-WebSocket-Accept", key); s.end_headers(); s.close_connection = True

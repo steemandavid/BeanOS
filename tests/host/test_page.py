@@ -18,7 +18,12 @@ class Page(unittest.TestCase):
     def setUp(s):
         s.dev, s.srv = serve(); s.addCleanup(s.srv.server_close); s.addCleanup(s.srv.shutdown); s.dev.files = {"flight_001.bin": FLIGHT}
         ctx = s.browser.new_context(viewport={"width": 360, "height": 740}, has_touch=True, accept_downloads=True); s.addCleanup(ctx.close); s.p = ctx.new_page(); s.p.set_default_timeout(5000); s.errors = []
-        s.p.on("pageerror", lambda e: s.errors.append(str(e))); s.open()
+        s.p.on("pageerror", lambda e: s.errors.append(str(e))); s.typed = []; s.shown = []; s.p.on("dialog", s.dialog); s.open()
+    def dialog(s, d):                                                    # login, arm code, confirm and alert
+        s.shown.append(d.message)
+        if d.type != "prompt": d.accept()
+        elif s.typed: d.accept(s.typed.pop(0))
+        else: d.accept(s.dev.password() if "WiFi password" in d.message else d.message.split("\n")[-1])
     def tearDown(s): s.assertEqual(s.errors, [])
     def open(s): s.p.goto(f"http://127.0.0.1:{s.srv.server_port}/"); s.p.wait_for_selector("#cfg-form:not([hidden])"); expect(s.p.locator("#state-badge")).to_have_text(s.dev.state)
     def more(s): s.p.click("#cfg-more > summary")
@@ -30,9 +35,10 @@ class Page(unittest.TestCase):
         s.addCleanup(os.unlink, f.name); s.p.set_input_files("#cfg-file", f.name); s.p.wait_for_selector("#dlg[open]")
     def put(s, c): s.assertEqual(s.dev.update(c, False)[0], 200); s.dev.posts.clear(); s.open()
     def test_every_setting(s):                                           # CFG-04, CFG-07
-        new = {"flight.auto_arm_on_boot": True, "flight.launch_accel_g": 2.5, "flight.imu_fast_hz": 200, "flight.imu_slow_hz": 50, "flight.wifi_off_in_flight": False, "bean_webui.enabled": False, "bean_webui.mdns_hostname": "falcon", "bean_webui.sensor_update_hz": 8,
+        new = {"flight.auto_arm_on_boot": True, "flight.launch_accel_g": 2.5, "flight.imu_fast_hz": 200, "flight.imu_slow_hz": 50, "flight.wifi_off_in_flight": False, "flight.recovery": "dual", "flight.apogee_channel": 2, "flight.main_altitude_m": 200, "flight.main_channel": 3, "flight.fl17": True, "flight.pulse_ms": 500, "flight.auto_arm_pyros": True, "flight.apogee_lock_s": 4, "flight.apogee_delay_s": 1,
+               "bean_webui.enabled": False, "bean_webui.mdns_hostname": "falcon", "bean_webui.sensor_update_hz": 8,
                "bean_webui.wifi.mode": "sta", "bean_webui.wifi.ap.ssid": "Pad", "bean_webui.wifi.ap.password": "pad-password", "bean_webui.wifi.ap.channel": 11, "bean_webui.wifi.ap.max_connections": 3, "bean_webui.wifi.sta.ssid": "Home é", "bean_webui.wifi.sta.password": "home-password",
-               "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6}
+               "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6, "bean_battery.shutdown_delay_s": 20}
         s.assertEqual(set(new), {r["path"] for r in cfg.describe()}); s.more()
         for p, v in new.items():
             q = s.p.locator(I(p)); tag = q.evaluate("e => e.tagName")
@@ -71,6 +77,15 @@ class Page(unittest.TestCase):
         expect(s.p.locator("#f-height")).to_have_text("312 m"); expect(s.p.locator("#f-accel")).to_have_text("10.0 g"); expect(s.p.locator("#f-note")).to_be_hidden(); s.dev.state = "ASCENT"; expect(s.p.locator("#state-badge")).to_have_text("ASCENT")
         s.dev.files["flight_002.bin"] = {**FLIGHT, "landing_speed_ms": 13.1, "accel_limited": True}; s.dev.state = "LANDED"; expect(s.p.locator("#flight-name")).to_have_text("flight_002.bin"); expect(s.p.locator("#f-note")).to_contain_text("11 m/s"); expect(s.p.locator("#f-accel")).to_contain_text("more than")
         s.p.click("text=flight_001.bin"); expect(s.p.locator("#f-speed")).to_have_text("5.2 m/s")
+    def test_arm_logger_and_disarm(s):
+        s.p.click("#arm-btn"); expect(s.p.locator("#state-badge")).to_have_text("ARMED"); expect(s.p.locator("#log-table a[href]")).to_have_count(0); s.p.click("#arm-btn"); expect(s.p.locator("#state-badge")).to_have_text("PRELAUNCH"); expect(s.p.locator("#log-table a[href]")).to_have_count(2)
+    def test_disarm_works_after_a_failed_status(s):
+        s.dev.state = "ARMED"; expect(s.p.locator("#state-badge")).to_have_text("ARMED"); s.p.route("**/api/status", lambda r: r.abort()); s.p.evaluate("refreshStatus()"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.p.click("#arm-btn"); expect(s.p.locator("#state-badge")).to_have_text("PRELAUNCH")
+    def test_arm_pyros_with_a_fresh_code_after_a_wrong_one(s):           # SAF-07, SAF-12
+        s.put({"config_version": 3, "flight": {"recovery": "single"}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}); s.p.click("#arm-btn"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.assertIn("restart the device first", s.shown[-1]); s.assertEqual(s.dev.state, "PRELAUNCH")
+        s.dev.running = "pad-password"; s.typed = ["99"]; s.p.click("#arm-btn"); expect(s.p.locator("#state-badge")).to_have_text("ARMED"); s.assertEqual(len({m for m in s.shown if "arm code shown" in m}), 2)
+    def test_repaired_settings_block_arming(s): s.dev.review = True; s.open(); expect(s.p.locator("#arm-btn")).to_be_disabled(); expect(s.p.locator("#problems")).to_contain_text("check and save them first"); s.save_review()
+    def save_review(s): s.p.click("#cfg-save"); expect(s.p.locator("#arm-btn")).to_be_enabled(); s.assertFalse(s.dev.review); s.assertEqual(s.dev.config, cfg.DEFAULTS)
     def test_fits_a_phone(s): s.more(); s.assertLessEqual(s.p.evaluate("document.documentElement.scrollWidth"), 360)
 
 if __name__ == "__main__": unittest.main()

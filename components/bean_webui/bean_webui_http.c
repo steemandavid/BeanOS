@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <string.h>
 #include "bean_webui_http.h"
+#include "bean_webui_wifi.h"
 #include "bean_webui_ws.h"
 #include "bean_battery.h"
 #include "bean_bits.h"
@@ -25,6 +26,10 @@
 #define WEBUI_SESSION_HEADER   "X-Bean-Session"
 #define WEBUI_SESSION_MAX_LEN  32
 
+// N10: after this many wrong passwords in a row the login is closed for a while. It answers at once (429)
+#define WEBUI_LOGIN_ATTEMPTS 5
+#define WEBUI_LOGIN_LOCK_MS  30000
+
 static const char *TAG = "BEAN_WEBUI_HTTP";
 
 static httpd_handle_t server = NULL;
@@ -39,7 +44,9 @@ extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
 extern const uint8_t index_html_gz_end[] asm("_binary_index_html_gz_end");
 
 // The UI can also run from file:// during development and call this API
-// cross-origin, so every /api response must carry the CORS header (see api.md)
+// cross-origin, so the open /api responses carry the CORS header (see api.md). The answers of the
+// login, the arm code and a refused command do not. Only the functions that send an answer call this,
+// so the header is never sent twice (n6)
 static void set_cors(httpd_req_t *req)
 {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -62,10 +69,22 @@ static esp_err_t h_options(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
-// Takes over root. NULL or a full memory gives an error
-static esp_err_t send_json(httpd_req_t *req, cJSON *root, bool readable)
+static esp_err_t send_error(httpd_req_t *req, httpd_err_code_t code, const char *text)
 {
     set_cors(req);
+    return httpd_resp_send_err(req, code, text);
+}
+
+static esp_err_t send_json_text(httpd_req_t *req, const char *json)
+{
+    set_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+// No CORS header: a page from elsewhere cannot read this answer. Takes over root
+static esp_err_t send_json_private(httpd_req_t *req, cJSON *root, bool readable)
+{
     char *json = root == NULL ? NULL : (readable ? cJSON_Print(root) : cJSON_PrintUnformatted(root));
     cJSON_Delete(root);
     if (json == NULL)
@@ -74,6 +93,13 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *root, bool readable)
     esp_err_t ret = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
     free(json);
     return ret;
+}
+
+// Takes over root. NULL or a full memory gives an error
+static esp_err_t send_json(httpd_req_t *req, cJSON *root, bool readable)
+{
+    set_cors(req);
+    return send_json_private(req, root, readable);
 }
 
 static bool query_is(httpd_req_t *req, const char *key, const char *value)
@@ -88,17 +114,18 @@ static esp_err_t send_status_json(httpd_req_t *req)
     EventBits_t bits = xEventGroupGetBits(bean_ctx->system_event_group);
     bean_flight_status_t s;
     bean_flight_get_status(&s);
-    char problems[320];
+    char problems[512];
     bean_flight_problem_text(s.problems, problems, sizeof(problems));
 
     cJSON *root = cJSON_CreateObject();
     if (root == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     cJSON_AddBoolToObject(root, "armed", s.state == FLIGHT_STATE_ARMED);
     cJSON_AddStringToObject(root, "flight_state", flight_logic_state_name(s.state));
     cJSON_AddBoolToObject(root, "ready", (s.problems & BEAN_FAULT_MASK) == 0);
     cJSON_AddStringToObject(root, "problems", problems);
     cJSON_AddStringToObject(root, "config_warnings", config_store_warnings());
+    cJSON_AddBoolToObject(root, "config_needs_review", config_store_needs_review());
     cJSON_AddBoolToObject(root, "restart_needed", config_store_restart_needed());
     cJSON_AddBoolToObject(root, "slow_only", s.slow_only);
     cJSON_AddNumberToObject(root, "free_kb", s.free_kb);
@@ -123,26 +150,15 @@ static esp_err_t h_status(httpd_req_t *req)
 
 static esp_err_t send_conflict(httpd_req_t *req, const char *text)
 {
-    set_cors(req);
-    char json[400];
+    char json[560];
     snprintf(json, sizeof(json), "{\"error\":\"%s\"}", text);
     httpd_resp_set_status(req, "409 Conflict");
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    return send_json_text(req, json);
 }
 
-// SAF-11 (FSD 485): a refusal a page may read only when the page is on this host. A foreign
-// page gets no Access-Control-Allow-Origin header, so its script cannot read the answer.
+// SAF-11 (FSD 485): a refusal. Without a CORS header, so only a page on this host can read it
 static esp_err_t send_privilege_error(httpd_req_t *req, int status, const char *text)
 {
-    char origin[128];
-    char host[128];
-    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK &&
-        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK &&
-        bean_flight_web_origin_allowed(origin, host))
-    {
-        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", origin);
-    }
     char json[160];
     snprintf(json, sizeof(json), "{\"error\":\"%s\"}", text);
     const char *st = "400 Bad Request";
@@ -150,32 +166,49 @@ static esp_err_t send_privilege_error(httpd_req_t *req, int status, const char *
         st = "401 Unauthorized";
     else if (status == 403)
         st = "403 Forbidden";
+    else if (status == 429)
+        st = "429 Too Many Requests";
     httpd_resp_set_status(req, st);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
-// SAF-11 (FSD 485): gate for the commands that change the craft (arm, configure, reboot, delete).
-// Two checks: the Origin header, when present, must be this host (a foreign page is refused, 403),
-// and a valid login session must be presented (401 without one). Disarm stays open (SAF-05, the
-// safe direction) and the read endpoints stay open for the ground station and the file:// UI.
-static esp_err_t require_privilege(httpd_req_t *req)
+// The Origin header, when present, must be this host. One that does not fit the buffer is refused (N11)
+static bool origin_allowed(httpd_req_t *req)
 {
     char origin[128];
     char host[128];
-    const char *o = NULL;
-    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK)
-        o = origin;
-    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !bean_flight_web_origin_allowed(o, host))
-        return send_privilege_error(req, 403, "commands from another page are refused");
+    esp_err_t err = httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
+    // The server cuts a value of exactly the buffer size without an error, so a full buffer is too long too
+    if (err != ESP_ERR_NOT_FOUND && (err != ESP_OK || strlen(origin) >= sizeof(origin) - 1))
+        return false;
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || strlen(host) >= sizeof(host) - 1)
+        return false;
+    return bean_flight_web_origin_allowed(err == ESP_OK ? origin : NULL, host);
+}
 
+// SAF-11 (FSD 485): gate for the commands that change the craft (arm, configure, reboot, delete) and
+// for the arm code. Two checks: the Origin header, when present, must be this host (a foreign page is
+// refused, 403), and a valid login session must be presented (401 without one). Disarm stays open
+// (SAF-05, the safe direction) and the read endpoints stay open for the ground station and the file:// UI.
+// true: allowed. false: refused, and the answer is already sent, so the caller must stop at once.
+static bool require_privilege(httpd_req_t *req)
+{
+    if (!origin_allowed(req))
+    {
+        send_privilege_error(req, 403, "commands from another page are refused");
+        return false;
+    }
     char token[WEBUI_SESSION_MAX_LEN + 1];
     const char *t = NULL;
     if (httpd_req_get_hdr_value_str(req, WEBUI_SESSION_HEADER, token, sizeof(token)) == ESP_OK)
         t = token;
     if (!bean_flight_web_session_valid(g_session, t, esp_timer_get_time() / 1000, g_session_expiry_ms))
-        return send_privilege_error(req, 401, "login required");
-    return ESP_OK;
+    {
+        send_privilege_error(req, 401, "login required");
+        return false;
+    }
+    return true;
 }
 
 // SAF-11 (FSD 485): login with the public access-point password. That is the same password
@@ -184,13 +217,15 @@ static esp_err_t require_privilege(httpd_req_t *req)
 static esp_err_t h_login(httpd_req_t *req)
 {
     // No session is required for a login (that would be circular); only the origin check applies.
-    char origin[128];
-    char host[128];
-    const char *o = NULL;
-    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK)
-        o = origin;
-    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !bean_flight_web_origin_allowed(o, host))
+    if (!origin_allowed(req))
         return send_privilege_error(req, 403, "login from another page is refused");
+
+    // N10: only the httpd task comes here, so no lock is needed
+    static int wrong_passwords;
+    static int64_t closed_until_ms;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (now_ms < closed_until_ms)
+        return send_privilege_error(req, 429, "too many wrong passwords, try again in 30 seconds");
 
     if (req->content_len == 0 || req->content_len > 255)
         return send_privilege_error(req, 400, "empty, or larger than 255 bytes");
@@ -210,11 +245,22 @@ static esp_err_t h_login(httpd_req_t *req)
     bool ok       = false;
     const cJSON *ap = config_find(config_store_get(), "bean_webui.wifi.ap.password");
     cJSON *pw      = cJSON_GetObjectItemCaseSensitive(root, "password");
-    if (cJSON_IsString(pw) && pw->valuestring != NULL && ap != NULL && cJSON_IsString(ap) && ap->valuestring != NULL)
+    // An empty password (an open access point) never gives a login
+    if (cJSON_IsString(pw) && pw->valuestring != NULL && ap != NULL && cJSON_IsString(ap) && ap->valuestring != NULL &&
+        ap->valuestring[0] != '\0')
         ok = strcmp(pw->valuestring, ap->valuestring) == 0;
     cJSON_Delete(root);
     if (!ok)
+    {
+        if (++wrong_passwords >= WEBUI_LOGIN_ATTEMPTS)
+        {
+            wrong_passwords = 0;
+            closed_until_ms = now_ms + WEBUI_LOGIN_LOCK_MS;
+            ESP_LOGW(TAG, "Web login closed for %d s after %d wrong passwords", WEBUI_LOGIN_LOCK_MS / 1000, WEBUI_LOGIN_ATTEMPTS);
+        }
         return send_privilege_error(req, 401, "wrong password");
+    }
+    wrong_passwords = 0;
 
     uint8_t raw[16];
     esp_fill_random(raw, sizeof(raw));
@@ -229,7 +275,7 @@ static esp_err_t h_login(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     cJSON_AddStringToObject(out, "session", g_session);
     cJSON_AddNumberToObject(out, "valid_ms", WEBUI_SESSION_TTL_MS);
-    return send_json(req, out, false);
+    return send_json_private(req, out, false);
 }
 
 // SAF-12 / SAF-09: read the optional {"code": N, "switch_confirmed": true} body once. The body
@@ -264,7 +310,8 @@ static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, boo
     cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
     if (cJSON_IsNumber(c))
     {
-        *code      = (uint16_t)(c->valueint & 0xFFFF);
+        // 0 is never a valid code, so a number that does not fit cannot match by accident
+        *code      = c->valueint > 0 && c->valueint <= UINT16_MAX ? (uint16_t)c->valueint : 0;
         *have_code = true;
     }
     cJSON *s = cJSON_GetObjectItemCaseSensitive(root, "switch_confirmed");
@@ -278,46 +325,37 @@ static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, boo
 static esp_err_t h_arm(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): a login and the same-origin check come first; the SAF gates follow.
-    if (require_privilege(req) != ESP_OK)
+    if (!require_privilege(req))
         return ESP_OK;
     // SAF-07 (FSD 481): a web arm of the pyros is refused while the public AP password is still
-    // the factory default ("Weigering met skybean123"). A logger flight has no pyros, so
-    // bean_flight_web_arm_allowed passes and the arm stays one-click.
-    const char *ap_password = NULL;
+    // the factory default ("Weigering met skybean123"). Both the saved password and the one the access
+    // point is using now count: a saved change only works after a restart (N1). A logger flight has no
+    // pyros, so bean_flight_web_arm_allowed passes and the arm stays one-click.
     const cJSON *ap         = config_find(config_store_get(), "bean_webui.wifi.ap.password");
-    if (ap != NULL && cJSON_IsString(ap) && ap->valuestring != NULL)
-    {
-        ap_password = ap->valuestring;
-    }
+    const char *ap_password = cJSON_IsString(ap) ? ap->valuestring : NULL;
     if (!bean_flight_web_arm_allowed(ap_password))
-    {
         return send_conflict(req, "change the public WiFi password before arming the pyros");
-    }
+    if (!bean_flight_web_arm_allowed(bean_webui_wifi_ap_password()))
+        return send_conflict(req, "restart the device first, the WiFi still uses the old password");
 
     // SAF-12 (FSD 486): a pyro arm needs the displayed, unexpired code. A logger flight has no
     // pyros, so bean_flight_arm_code_ok passes with no code and this stays one-click.
-    // SAF-09 (FSD 483): the same body also carries the operator's switch confirmation.
-    uint16_t code           = 0;
-    bool have_code          = false;
-    bool switch_confirmed   = false;
+    // SAF-09 (FSD 483): the same body also carries the operator's switch confirmation. It is checked
+    // before a given code, because a code works only once.
+    uint16_t code         = 0;
+    bool have_code        = false;
+    bool switch_confirmed = false;
     read_arm_body(req, &code, &have_code, &switch_confirmed);
-    if (!bean_flight_arm_code_ok(code))
-    {
-        return send_conflict(req, have_code ? "arm code wrong or expired" : "arm code required");
-    }
-    // SAF-09 (FSD 483): a web arm of the pyros needs the operator to confirm the mechanical safety
-    // switch is in place ("Wapenen zonder bevestiging wordt geweigerd"). A logger flight has no
-    // pyros, so bean_flight_web_arm_allowed_switch passes and the arm stays one-click.
-    if (!bean_flight_web_arm_allowed_switch(switch_confirmed))
-    {
+    if (have_code && !bean_flight_web_arm_allowed_switch(switch_confirmed))
         return send_conflict(req, "confirm the mechanical safety switch is in place before arming the pyros");
-    }
+    if (!bean_flight_arm_code_ok(code))
+        return send_conflict(req, have_code ? "arm code wrong or expired" : "arm code required");
     esp_err_t err = bean_flight_arm("web");
     if (err == ESP_OK)
         return send_status_json(req);
     bean_flight_status_t s;
     bean_flight_get_status(&s);
-    char text[320] = "not possible in this flight state";
+    char text[512] = "not possible in this flight state";
     if (err == ESP_FAIL)
         bean_flight_problem_text(s.problems & BEAN_FAULT_MASK, text, sizeof(text));
     return send_conflict(req, text);
@@ -332,8 +370,11 @@ static esp_err_t h_disarm(httpd_req_t *req)
 
 // SAF-12 (FSD 486): display a fresh 4-digit arm code. The UI prompts the operator to type it
 // back, then posts it with /api/arm. valid_ms is the 60 s window before it expires.
+// It is a step of arming, so it needs the login too and other pages cannot read it (M6).
 static esp_err_t h_armcode(httpd_req_t *req)
 {
+    if (!require_privilege(req))
+        return ESP_OK;
     uint16_t code     = 0;
     int64_t valid_ms  = 0;
     bean_flight_arm_code_request(&code, &valid_ms);
@@ -342,7 +383,8 @@ static esp_err_t h_armcode(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     cJSON_AddNumberToObject(root, "code", code);
     cJSON_AddNumberToObject(root, "valid_ms", valid_ms);
-    return send_json(req, root, false);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return send_json_private(req, root, false);
 }
 
 static bool on_ground(void)
@@ -351,6 +393,9 @@ static bool on_ground(void)
     bean_flight_get_status(&s);
     return s.state == FLIGHT_STATE_PRELAUNCH || s.state == FLIGHT_STATE_LANDED;
 }
+
+// F10: reading a log keeps the only web server task busy, and a disarm would have to wait for it
+#define LOG_LOCKED_TEXT "logs can be read before arming or after landing"
 
 static bool has_extension(const char *name, const char *extension)
 {
@@ -382,19 +427,18 @@ static void logs_list_cb(const char *name, size_t size, void *arg)
 
 static esp_err_t h_logs_list(httpd_req_t *req)
 {
-    set_cors(req);
     cJSON *root  = cJSON_CreateObject();
     cJSON *files = cJSON_AddArrayToObject(root, "files");
     if (files == NULL)
     {
         cJSON_Delete(root);
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
 
     if (storage_iterate_files(logs_list_cb, files) != ESP_OK)
     {
         cJSON_Delete(root);
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "storage unavailable");
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "storage unavailable");
     }
 
     return send_json(req, root, false);
@@ -441,12 +485,18 @@ static esp_err_t update_config(httpd_req_t *req, const cJSON *base, const cJSON 
     int errors      = cJSON_GetArraySize(update.errors);
     bool restart    = update.restart;
     const char *why = !ok && errors == 0 ? "out of memory" : NULL;
+    // Again, because an automatic arming can come while the body is received (n2)
+    if (ok && !check_only && config_locked())
+    {
+        config_update_free(&update);
+        return send_conflict(req, CONFIG_LOCKED_TEXT);
+    }
     if (ok && !check_only && save_and_use(&update) != ESP_OK)
         why = "the settings could not be saved, nothing changed";
     if (why != NULL)
     {
         config_update_free(&update);
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, why);
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, why);
     }
     ESP_LOGI(TAG, "Settings %s: %d errors", check_only ? "checked" : "received", errors);
 
@@ -471,17 +521,16 @@ static esp_err_t update_config(httpd_req_t *req, const cJSON *base, const cJSON 
 static esp_err_t h_config_post(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): changing the craft's settings is a command, so it needs a login.
-    if (require_privilege(req) != ESP_OK)
+    if (!require_privilege(req))
         return ESP_OK;
-    set_cors(req);
     if (config_locked())
         return send_conflict(req, CONFIG_LOCKED_TEXT);
     if (req->content_len == 0 || req->content_len > CONFIG_MAX_TEXT)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty, or larger than 16 kB");
+        return send_error(req, HTTPD_400_BAD_REQUEST, "empty, or larger than 16 kB");
 
     char *body = malloc(req->content_len);
     if (body == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
 
     size_t received = 0;
     while (received < req->content_len)
@@ -497,7 +546,7 @@ static esp_err_t h_config_post(httpd_req_t *req)
     cJSON *incoming = config_parse(body, received);
     free(body);
     if (incoming == NULL)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "this is not a readable JSON file");
+        return send_error(req, HTTPD_400_BAD_REQUEST, "this is not a readable JSON file");
     esp_err_t ret = update_config(req, config_store_get(), incoming, query_is(req, "check", "1"));
     cJSON_Delete(incoming);
     return ret;
@@ -507,9 +556,8 @@ static esp_err_t h_config_post(httpd_req_t *req)
 static esp_err_t h_config_reset(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): a reset of all settings is a command, so it needs a login.
-    if (require_privilege(req) != ESP_OK)
+    if (!require_privilege(req))
         return ESP_OK;
-    set_cors(req);
     if (config_locked())
         return send_conflict(req, CONFIG_LOCKED_TEXT);
     return update_config(req, config_store_get(), config_store_defaults(), false);
@@ -519,14 +567,13 @@ static esp_err_t h_config_reset(httpd_req_t *req)
 static esp_err_t h_config_restore(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): restoring the old settings is a command, so it needs a login.
-    if (require_privilege(req) != ESP_OK)
+    if (!require_privilege(req))
         return ESP_OK;
-    set_cors(req);
     if (config_locked())
         return send_conflict(req, CONFIG_LOCKED_TEXT);
     cJSON *previous = storage_previous_config();
     if (previous == NULL)
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "there are no previous settings");
+        return send_error(req, HTTPD_404_NOT_FOUND, "there are no previous settings");
     esp_err_t ret = update_config(req, config_store_get(), previous, query_is(req, "check", "1"));
     cJSON_Delete(previous);
     return ret;
@@ -541,14 +588,12 @@ static void reboot_timer_cb(void *arg)
 static esp_err_t h_reboot(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): a reboot is a command, so it needs a login (a foreign page may not reset the craft).
-    if (require_privilege(req) != ESP_OK)
+    if (!require_privilege(req))
         return ESP_OK;
-    set_cors(req);
     if (!on_ground())
         return send_conflict(req, "disarm first");
     ESP_LOGI(TAG, "Reboot requested via web UI");
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t ret = httpd_resp_send(req, "{\"rebooting\":true}", HTTPD_RESP_USE_STRLEN);
+    esp_err_t ret = send_json_text(req, "{\"rebooting\":true}");
 
     // Give the response time to flush before restarting
     const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_reboot" };
@@ -585,16 +630,17 @@ static bool send_csv(const char *text, size_t length, void *arg)
 
 static esp_err_t h_log_download(httpd_req_t *req)
 {
-    set_cors(req);
+    if (!on_ground())
+        return send_conflict(req, LOG_LOCKED_TEXT);
     char name[WEBUI_MAX_LOG_NAME];
     if (get_validated_name(req, name, sizeof(name)) != ESP_OK)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file name");
+        return send_error(req, HTTPD_400_BAD_REQUEST, "invalid file name");
 
     char path[sizeof(STORAGE_BASE_PATH) + WEBUI_MAX_LOG_NAME];
     snprintf(path, sizeof(path), "%s/%s", STORAGE_BASE_PATH, name);
     FILE *f = fopen(path, "rb");
     if (f == NULL)
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such log");
+        return send_error(req, HTTPD_404_NOT_FOUND, "no such log");
 
     // ?format=csv converts a flight to the same CSV as tools/flightlog.py (LOG-11)
     flog_csv_t *csv = NULL;
@@ -605,14 +651,14 @@ static esp_err_t h_log_download(httpd_req_t *req)
         if (fread(header, 1, sizeof(header), f) != sizeof(header) || !flog_decode_header(header, &decoded))
         {
             fclose(f);
-            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "damaged log, download the original");
+            return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "damaged log, download the original");
         }
         rewind(f);
         csv = malloc(sizeof(*csv));
         if (csv == NULL)
         {
             fclose(f);
-            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+            return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
         }
         flog_csv_init(csv, send_csv, req);
         strcpy(strrchr(name, '.'), ".csv");
@@ -620,16 +666,18 @@ static esp_err_t h_log_download(httpd_req_t *req)
 
     char disposition[WEBUI_MAX_LOG_NAME + 32];
     snprintf(disposition, sizeof(disposition), "attachment; filename=\"%s\"", name);
-    httpd_resp_set_type(req, has_extension(name, ".bin") ? "application/octet-stream" : "text/csv");
-    httpd_resp_set_hdr(req, "Content-Disposition", disposition);
 
     char *buf = malloc(WEBUI_DL_CHUNK);
     if (buf == NULL)
     {
         free(csv);
         fclose(f);
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
+
+    set_cors(req);
+    httpd_resp_set_type(req, has_extension(name, ".bin") ? "application/octet-stream" : "text/csv");
+    httpd_resp_set_hdr(req, "Content-Disposition", disposition);
 
     esp_err_t ret = ESP_OK;
     size_t read_bytes;
@@ -639,7 +687,12 @@ static esp_err_t h_log_download(httpd_req_t *req)
             ret = flog_csv_feed(csv, (const uint8_t *)buf, read_bytes) ? ESP_OK : ESP_FAIL;
         else
             ret = httpd_resp_send_chunk(req, buf, read_bytes);
-        if (ret != ESP_OK) // client aborted
+        if (ret == ESP_OK && !on_ground())
+        {
+            ESP_LOGW(TAG, "Download stopped, the device was armed");
+            ret = ESP_FAIL; // closes the connection, so the browser sees an incomplete file
+        }
+        if (ret != ESP_OK) // or the client aborted
             break;
     }
     fclose(f);
@@ -657,35 +710,39 @@ static esp_err_t h_log_download(httpd_req_t *req)
 // WEB-03. Calculated from the file, so it also works for older flights
 static esp_err_t h_log_summary(httpd_req_t *req)
 {
-    set_cors(req);
+    if (!on_ground())
+        return send_conflict(req, LOG_LOCKED_TEXT);
     char name[WEBUI_MAX_LOG_NAME], path[sizeof(STORAGE_BASE_PATH) + WEBUI_MAX_LOG_NAME];
     if (get_validated_name(req, name, sizeof(name)) != ESP_OK || !has_extension(name, ".bin"))
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file name");
+        return send_error(req, HTTPD_400_BAD_REQUEST, "invalid file name");
     snprintf(path, sizeof(path), "%s/%s", STORAGE_BASE_PATH, name);
     FILE *f = fopen(path, "rb");
     if (f == NULL)
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such log");
+        return send_error(req, HTTPD_404_NOT_FOUND, "no such log");
 
     flog_summarizer_t *s = malloc(sizeof(*s));
     float *heights       = malloc(SUMMARY_HEIGHTS * sizeof(float));
     uint8_t *buf         = malloc(WEBUI_DL_CHUNK);
     bool memory          = s != NULL && heights != NULL && buf != NULL;
     bool ok              = memory;
+    bool ground          = true;
     flog_summary_t r     = { 0 };
     if (memory)
     {
         size_t n;
         flog_summary_init(s, heights, SUMMARY_HEIGHTS);
-        while (ok && (n = fread(buf, 1, WEBUI_DL_CHUNK, f)) > 0)
+        while (ok && (ground = on_ground()) && (n = fread(buf, 1, WEBUI_DL_CHUNK, f)) > 0)
             ok = flog_summary_feed(s, buf, n);
-        ok = ok && flog_summary_finish(s, &r);
+        ok = ok && ground && flog_summary_finish(s, &r);
     }
     fclose(f);
     free(buf);
     free(heights);
     free(s);
+    if (!ground)
+        return send_conflict(req, LOG_LOCKED_TEXT);
     if (!ok)
-        return httpd_resp_send_err(
+        return send_error(
           req, HTTPD_500_INTERNAL_SERVER_ERROR, memory ? "no flight in this file" : "out of memory");
 
     char json[256];
@@ -702,32 +759,25 @@ static esp_err_t h_log_summary(httpd_req_t *req)
         n += snprintf(
           json + n, sizeof(json) - n, ",\"duration_s\":%.1f,\"landing_speed_ms\":%.1f", r.duration_s, r.landing_speed);
     snprintf(json + n, sizeof(json) - n, "}");
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    return send_json_text(req, json);
 }
 
 static esp_err_t h_log_delete(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): deleting a log file is a command, so it needs a login.
-    if (require_privilege(req) != ESP_OK)
+    if (!require_privilege(req))
         return ESP_OK;
-    set_cors(req);
     char name[WEBUI_MAX_LOG_NAME];
     if (get_validated_name(req, name, sizeof(name)) != ESP_OK)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid file name");
+        return send_error(req, HTTPD_400_BAD_REQUEST, "invalid file name");
 
     if (bean_flight_file_active(name))
-    {
-        httpd_resp_set_status(req, "409 Conflict");
-        httpd_resp_set_type(req, "application/json");
-        return httpd_resp_send(req, "{\"error\":\"log file is active\"}", HTTPD_RESP_USE_STRLEN);
-    }
+        return send_conflict(req, "log file is active");
 
     if (storage_delete_file(name) != ESP_OK)
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such log");
+        return send_error(req, HTTPD_404_NOT_FOUND, "no such log");
 
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, "{\"deleted\":true}", HTTPD_RESP_USE_STRLEN);
+    return send_json_text(req, "{\"deleted\":true}");
 }
 
 esp_err_t bean_webui_http_init(bean_context_t *ctx)
@@ -739,8 +789,11 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
     config.max_open_sockets = 6;
     config.max_uri_handlers = 20;
     config.lru_purge_enable = true;
+    config.send_wait_timeout = 2; // s. A phone out of range must not hold up a disarm for long (S1)
     config.uri_match_fn     = httpd_uri_match_wildcard; // exact URIs still match; needed for OPTIONS /api/*
 
+    if (server != NULL)
+        return ESP_OK; // a repeated start
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "httpd start failed");
 
     const httpd_uri_t uris[] = {
@@ -762,10 +815,18 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
         { .uri = "/api/login", .method = HTTP_POST, .handler = h_login },
         { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = h_options },
     };
-    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
-        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &uris[i]), TAG, "uri register failed");
-
-    ESP_RETURN_ON_ERROR(bean_webui_ws_register(server), TAG, "ws register failed");
+    esp_err_t err = ESP_OK;
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]) && err == ESP_OK; i++)
+        err = httpd_register_uri_handler(server, &uris[i]);
+    if (err == ESP_OK)
+        err = bean_webui_ws_register(server);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "uri register failed (%s)", esp_err_to_name(err));
+        httpd_stop(server); // so a retry starts from nothing
+        server = NULL;
+        return err;
+    }
 
     ESP_LOGI(TAG, "HTTP server started on port %d", config.server_port);
     return ESP_OK;

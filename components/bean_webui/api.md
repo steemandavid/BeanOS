@@ -38,16 +38,16 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 * **`POST /api/login`** with body `{"password": "<wifi password>"}` → `200`:
   ```json
-  {"session": "ab12cd34ef56ab12cd34ef56ab12cd34ef56", "valid_ms": 300000}
+  {"session": "ab12cd34ef56ab12cd34ef56ab12cd34", "valid_ms": 300000}
   ```
-  A fresh random 32-character hex token, valid for 5 minutes. One session at a time: a new login replaces the old token. The session lives in RAM only; a reboot ends it. Errors: `401 {"error":"wrong password"}`, `400` for a missing or unreadable JSON body.
+  A fresh random 32-character hex token, valid for 5 minutes. One session at a time: a new login replaces the old token. The session lives in RAM only; a reboot ends it. Errors: `401 {"error":"wrong password"}`, `400` for a missing or unreadable JSON body. After 5 wrong passwords in a row every login gets `429` for 30 seconds; a session that already exists keeps working. An empty saved password (an open access point) never gives a login: then only `conf.json` on the USB stick can change the settings.
 * **A logged-in request** sends the token as the header `X-Bean-Session: <token>`. A missing, wrong, or expired token is refused with `401 {"error":"login required"}`. The 5-minute window runs from the login; it is not extended on use.
 
-**Login is required for:** `POST /api/arm`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`.
+**Login is required for:** `POST /api/arm`, `GET /api/armcode`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`.
 
-**Stays open:** `POST /api/disarm` (SAF-05, the safe direction) and every `GET` (status, arm code, logs, settings).
+**Stays open:** `POST /api/disarm` (SAF-05, the safe direction) and every other `GET` (status, logs, settings).
 
-**Foreign pages are refused:** a request that carries an `Origin` header must point at the same host and port it arrives on (its own `Host` header), case-insensitive; otherwise the command is refused with `403 {"error":"commands from another page are refused"}`. A request without an `Origin` header (curl, a ground station, a native app) is allowed and only needs the login. `Origin: null` (a `file://` page) counts as a foreign page. The web UI served from the device matches its own host, so its `Origin` is accepted automatically. Consequence: the local `file://` development mode can still read everything, but cannot log in or send the privileged commands.
+**Foreign pages are refused:** a request that carries an `Origin` header must point at the same host and port it arrives on (its own `Host` header), case-insensitive; otherwise the command is refused with `403 {"error":"commands from another page are refused"}`. An `Origin` that is too long (127 characters or more) is refused too. A request without an `Origin` header (curl, a ground station, a native app) is allowed and only needs the login. `Origin: null` (a `file://` page) counts as a foreign page. The web UI served from the device matches its own host, so its `Origin` is accepted automatically. Consequence: the local `file://` development mode can still read everything, but cannot log in or send the privileged commands.
 
 ### 2.1 Get device status
 * **Endpoint:** `GET /api/status`
@@ -59,6 +59,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "ready": true,
     "problems": "",
     "config_warnings": "",
+    "config_needs_review": false,
     "restart_needed": false,
     "slow_only": false,
     "free_kb": 1936,
@@ -78,6 +79,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   * `flight_state`: `PRELAUNCH`, `ARMED`, `LAUNCH` (not confirmed yet), `ASCENT`, `DESCENT` or `LANDED`; with dual recovery the sequence is `ASCENT`, `DROGUE` (under the first parachute), `MAIN` (under the second) and then `LANDED` (FSD 256-265, §2.6). **Clients must tolerate unknown values.**
   * `ready`: arming is possible. `problems`: text with every fault and warning, empty when there are none.
   * `config_warnings`: what the device changed in `conf.json` at the start. Empty again after saving.
+  * `config_needs_review`: the settings were repaired or could not be read. Arming is refused until they are checked and saved (`POST /api/config`, also with only `{"config_version":3}`). `problems` then gives the reason.
   * `restart_needed`: saved settings wait for a restart.
   * `slow_only`: armed automatically with less than 150 kB free, so only slow logging.
   * `longest_gap_us`, `missed_samples`, `dropped_records`: since arming.
@@ -93,13 +95,13 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 **SAF-11 (FSD 485) is checked first:** every `POST /api/arm` needs a login (§2.0) and must come from the device's own page, so a `401`/`403` refusal precedes the SAF-07, SAF-12 and SAF-09 checks below. Disarm stays open.
 
-**SAF-07 — public WiFi password must be changed (FSD 481):** arming the pyros over the web is refused while the public SoftAP password is still the factory default `skybean123`, so anyone on the network cannot arm them. A `POST /api/arm` in that state is refused with `409 {"error":"change the public WiFi password before arming the pyros"}` — the SAF-12 arm-code step is not even reached. Change `bean_webui.wifi.ap.password` in the settings first (it must be 8 to 63 characters). This gate is checked before SAF-12.
+**SAF-07 — public WiFi password must be changed (FSD 481):** arming the pyros over the web is refused while the public SoftAP password is still the factory default `skybean123`, so anyone on the network cannot arm them. A `POST /api/arm` in that state is refused with `409 {"error":"change the public WiFi password before arming the pyros"}` — the SAF-12 arm-code step is not even reached. Change `bean_webui.wifi.ap.password` in the settings first (it must be 8 to 63 characters) and restart: until then the access point still uses the old password, and the arm is refused with `409 {"error":"restart the device first, the WiFi still uses the old password"}`. This gate is checked before SAF-12.
 
-**SAF-09 — mechanical safety switch must be confirmed (FSD 483):** arming the pyros over the web needs the operator to confirm the mechanical safety switch (fire cut-off or battery disconnect) is in place; software or WiFi alone is not enough. A `POST /api/arm` for a pyro flight must include `{"switch_confirmed": true}` (alongside the SAF-12 `{"code": N}`); without it the arm is refused with `409 {"error":"confirm the mechanical safety switch is in place before arming the pyros"}`. A logger flight has no pyros, so the arm stays one-click. In code this gate is checked after SAF-12.
+**SAF-09 — mechanical safety switch must be confirmed (FSD 483):** arming the pyros over the web needs the operator to confirm the mechanical safety switch (fire cut-off or battery disconnect) is in place; software or WiFi alone is not enough. A `POST /api/arm` for a pyro flight must include `{"switch_confirmed": true}` (alongside the SAF-12 `{"code": N}`); without it the arm is refused with `409 {"error":"confirm the mechanical safety switch is in place before arming the pyros"}`. A logger flight has no pyros, so the arm stays one-click. A request with a code but without the confirmation is refused before the code is used.
 
 **SAF-12 — 4-digit arm code for pyros (FSD 486):** arming the pyros is a two-step action. A `POST /api/arm` with no code is refused with `409 {"error":"arm code required"}`. The operator then fetches a fresh code, reads it on the craft, and posts it back:
 
-1. `GET /api/armcode` → `200 {"code": N, "valid_ms": 60000}` — displays a fresh 4-digit code (1000..9999). A new request supersedes the old code.
+1. `GET /api/armcode` (login required, §2.0) → `200 {"code": N, "valid_ms": 60000}` — displays a fresh 4-digit code (1000..9999). A new request supersedes the old code. A code works once and allows 5 attempts, so ask for a fresh one after a refusal.
 2. `POST /api/arm` with `{"code": N}` → `200` status on success, or `409 {"error":"arm code wrong or expired"}` when the code is wrong, out of range, or past its 60 s window.
 
 * **Logger flights** (no pyros): a `POST /api/arm` with no code already succeeds, so this stays one-click.
@@ -119,7 +121,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 ### 2.4 Download a log
 * **Endpoint:** `GET /api/logs/download?name=<file>[&format=csv]`
 * **Success Response (200 OK):** chunked stream with `Content-Disposition: attachment`. `format=csv` converts a flight, with the same result as `tools/flightlog.py`.
-* **Errors:** `400` invalid name (only `[A-Za-z0-9._-]`, no leading dot, < 32 chars), `404` no such file.
+* **Errors:** `400` invalid name (only `[A-Za-z0-9._-]`, no leading dot, < 32 chars), `404` no such file, `409` unless the state is `PRELAUNCH` or `LANDED`: reading a log would hold up a disarm. When the device is armed during a download, the connection closes and the file is incomplete.
 
 ### 2.5 Flight result
 * **Endpoint:** `GET /api/logs/summary?name=flight_NNN.bin`
@@ -131,7 +133,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   * Height: the estimate up to the detected highest point, so without the pressure pulse of the ejection. Acceleration: the measured vector while the motor burns, 9.8 at rest.
   * Landing speed: barometer, over the last 4 s before touchdown. `duration_s` and `landing_speed_ms` are missing when `landed` is false.
   * `tools/flightlog.py` gives the same values.
-* **Errors:** `400` invalid name, `404` no such file, `500` no flight in this file.
+* **Errors:** `400` invalid name, `404` no such file, `409` unless the state is `PRELAUNCH` or `LANDED`, `500` no flight in this file.
 
 ### 2.5.1 Delete a log
 * **Endpoint:** `DELETE /api/logs?name=<file>`
@@ -195,13 +197,13 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
   Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS
   Access-Control-Allow-Headers: Content-Type, X-Bean-Session
   ```
-  Every `/api` response (including errors) also carries `Access-Control-Allow-Origin: *`, **except** the SAF-11 refusals (`401` login required, `403` foreign page), which echo the request's `Origin` back only when it matches the request's own `Host` header, so a foreign page cannot read the refusal body.
+  Every `/api` response (including errors) also carries `Access-Control-Allow-Origin: *` once, **except** the login, the arm code and the SAF-11 refusals (`401`, `403`, `429`). Those have no such header, so a foreign page cannot read them.
 
 ---
 
 ## 3. WebSocket Streaming Protocol (`/ws`)
 
-Push-only telemetry; the device ignores inbound data frames (all commands go over HTTP). The number of concurrent clients is bounded by the HTTP server's socket pool (6 sockets shared with regular HTTP requests) — treat **2 concurrent telemetry clients** as the practical design limit.
+Push-only telemetry; the device ignores inbound data frames (all commands go over HTTP) and closes the connection after a frame larger than 128 bytes. It also closes a connection on which sending fails; the client should connect again. The number of concurrent clients is bounded by the HTTP server's socket pool (6 sockets shared with regular HTTP requests) — treat **2 concurrent telemetry clients** as the practical design limit.
 
 One JSON text frame per sample tick (default 5 Hz):
 

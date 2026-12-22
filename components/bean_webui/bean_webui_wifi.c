@@ -29,6 +29,12 @@ static bool ap_fallback_started = false;
 static volatile bool stopped    = false;
 static char hostname[32];
 
+// What the start already did, so that a repeated start continues where it failed (n1)
+static bool netifs_created = false;
+static bool driver_ready   = false;
+static bool handlers_ready = false;
+static bool configured     = false; // from here on bean_webui_wifi_start is enough
+
 static const char *cfg_str(const cJSON *obj, const char *key, const char *fallback)
 {
     const cJSON *item = cJSON_GetObjectItem(obj, key);
@@ -170,20 +176,35 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
     wifi_mode = parse_mode(wifi_cfg, sta_ssid);
     build_ap_config(cJSON_GetObjectItem(wifi_cfg, "ap"));
 
-    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init failed");
-    // Create both netifs regardless of mode so the "sta" fallback AP can start later
-    esp_netif_create_default_wifi_ap();
-    esp_netif_create_default_wifi_sta();
+    strlcpy(hostname, cfg_str(webui_cfg, "mdns_hostname", "skybean"), sizeof(hostname));
 
-    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_RETURN_ON_ERROR(esp_wifi_init(&init_cfg), TAG, "wifi init failed");
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init failed");
+    if (!netifs_created)
+    {
+        // Create both netifs regardless of mode so the "sta" fallback AP can start later
+        esp_netif_create_default_wifi_ap();
+        esp_netif_create_default_wifi_sta();
+        netifs_created = true;
+    }
+
+    if (!driver_ready)
+    {
+        wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_RETURN_ON_ERROR(esp_wifi_init(&init_cfg), TAG, "wifi init failed");
+        driver_ready = true;
+    }
     // conf.json is the source of truth for credentials, don't shadow them in NVS
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage failed");
 
-    ESP_RETURN_ON_ERROR(
-      esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL), TAG, "event reg failed");
-    ESP_RETURN_ON_ERROR(
-      esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL), TAG, "event reg failed");
+    if (!handlers_ready)
+    {
+        // Registering the same handler again replaces it, so a retry after half of this is safe
+        ESP_RETURN_ON_ERROR(
+          esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL), TAG, "event reg failed");
+        ESP_RETURN_ON_ERROR(
+          esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL), TAG, "event reg failed");
+        handlers_ready = true;
+    }
 
     wifi_mode_t esp_mode = (wifi_mode == WEBUI_WIFI_MODE_AP)    ? WIFI_MODE_AP
                            : (wifi_mode == WEBUI_WIFI_MODE_STA) ? WIFI_MODE_STA
@@ -203,7 +224,8 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
             ESP_LOGW(TAG, "STA config invalid");
     }
 
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
+    configured = true;
+    ESP_RETURN_ON_ERROR(bean_webui_wifi_start(), TAG, "WiFi start failed");
     if (wifi_mode != WEBUI_WIFI_MODE_STA)
         ESP_LOGI(TAG, "Access point \"%.32s\" started, web UI at http://192.168.4.1", (char *)ap_config.ap.ssid);
     if (wifi_mode != WEBUI_WIFI_MODE_AP)
@@ -212,15 +234,23 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
                  sta_ssid,
                  wifi_mode == WEBUI_WIFI_MODE_STA ? " (AP fallback if it is not found)" : "");
 
-    strlcpy(hostname, cfg_str(webui_cfg, "mdns_hostname", "skybean"), sizeof(hostname));
-    if (mdns_start() != ESP_OK)
-        ESP_LOGW(TAG, "mDNS failed to start, device reachable by IP only");
-
     return ESP_OK;
+}
+
+bool bean_webui_wifi_configured(void)
+{
+    return configured;
+}
+
+const char *bean_webui_wifi_ap_password(void)
+{
+    return ap_config.ap.authmode == WIFI_AUTH_OPEN ? "" : (const char *)ap_config.ap.password;
 }
 
 esp_err_t bean_webui_wifi_stop(void)
 {
+    if (!driver_ready)
+        return ESP_OK; // nothing that can transmit
     stopped = true;
     mdns_free();
     return esp_wifi_stop();

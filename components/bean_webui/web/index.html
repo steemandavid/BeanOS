@@ -99,6 +99,7 @@ th, td { padding: 6px 4px; text-align: left; font-size: .9rem; }
 th { color: var(--muted); font-weight: 500; }
 td:nth-child(2) { font-variant-numeric: tabular-nums; }
 a { color: var(--accent); text-decoration: none; }
+a:not([href]) { color: var(--muted); opacity: .6; }
 footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 8px; }
 #problems { color: #ffb454; margin: 8px 0; }
 #no-logs { color: var(--muted); padding: 8px 4px; }
@@ -225,6 +226,8 @@ const SERVED_FROM_DEVICE = location.protocol.startsWith('http') && !!location.ho
 
 let host = SERVED_FROM_DEVICE ? location.host : (localStorage.getItem(LS_HOST) || '');
 let armed = false;
+let ready = false;
+let needsReview = false; // the device repaired its settings, and waits until they are saved here
 let state = '';
 let ws = null;
 let wsBackoff = 1000;
@@ -267,14 +270,13 @@ function fmtUptime(ms) {
 function applyStatus(st) {
   armed = st.armed;
   state = st.flight_state;
-  const landed = state === 'LANDED', ground = state === 'PRELAUNCH';
+  ready = st.ready;
+  needsReview = !!st.config_needs_review;
   const badge = $('state-badge');
   badge.textContent = st.flight_state;
   badge.className = 'badge ' + (armed ? 'armed' : 'safe');
-  const btn = $('arm-btn');
-  btn.textContent = landed ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
-  btn.className = armed ? 'armed' : '';
-  btn.disabled = ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN'].includes(state) || (ground && !st.ready);
+  updateArmButton();
+  updateLogLinks();
   const notes = [st.problems, st.config_warnings, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
   $('problems').textContent = notes.join('; ');
   $('problems').hidden = !notes.length;
@@ -289,12 +291,32 @@ function applyStatus(st) {
   $('heap').textContent = Math.round(st.free_heap / 1024) + ' kB';
 }
 
+function updateArmButton() {
+  const btn = $('arm-btn'), ground = state === 'PRELAUNCH';
+  btn.textContent = !state ? '…' : state === 'LANDED' ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
+  btn.className = armed ? 'armed' : '';
+  btn.disabled = !state || ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN'].includes(state) || (ground && !ready);
+}
+
+/* Reading a log keeps the device busy and would hold up a disarm, so it refuses that while armed */
+const logsReadable = () => state === 'PRELAUNCH' || state === 'LANDED';
+function updateLogLinks() {
+  const free = logsReadable();
+  for (const a of document.querySelectorAll('#log-table a')) {
+    if (free) a.href = a.dataset.href; else a.removeAttribute('href');
+    a.title = free ? '' : 'Only before arming or after landing';
+  }
+  for (const b of document.querySelectorAll('#log-table button.result')) b.disabled = !free;
+}
+
 async function refreshStatus() {
   if (!host) return;
   try {
     applyStatus(await (await fetch(api('/api/status'))).json());
   } catch (e) {
-    $('arm-btn').disabled = true;
+    // No arming without a fresh status, but Disarm must stay usable (SAF-05)
+    ready = false;
+    updateArmButton();
   }
 }
 
@@ -304,7 +326,7 @@ $('arm-btn').addEventListener('click', async () => {
   try {
     if (state !== 'PRELAUNCH') {
       // SAF-05: disarm stays one-click.
-      if (armed && !confirm('Disarm the logger?')) { btn.disabled = false; return; }
+      if (state === 'ARMED' && !confirm('Disarm the logger?')) { btn.disabled = false; return; }
       const { res, body } = await postJson('/api/disarm', null);
       if (!res.ok) { alert(body.error); refreshStatus(); return; }
       applyStatus(body);
@@ -312,20 +334,25 @@ $('arm-btn').addEventListener('click', async () => {
     }
     // SAF-11 (FSD 485): arming is a command, so it needs a login first.
     const first = await postPriv('/api/arm', null);
-    if (!first.res) { btn.disabled = false; return; }
+    if (!first.res) { refreshStatus(); return; }
     // SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays. A logger
     // flight has no pyros, so the first post already succeeds and we are done.
     if (first.res.ok) { applyStatus(first.body); return; }
     if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
     // SAF-09 (FSD 483): before arming the pyros, confirm the mechanical safety switch is in place.
-    if (!confirmSwitchPresent()) { btn.disabled = false; return; }
-    const code = await askArmCode();
-    if (code === null) { btn.disabled = false; return; }
-    const second = await postPriv('/api/arm', { code, switch_confirmed: true });
-    if (!second.res) { btn.disabled = false; return; }
-    if (!second.res.ok) { alert(second.body.error); refreshStatus(); return; }
-    applyStatus(second.body);
+    if (!confirmSwitchPresent()) { refreshStatus(); return; }
+    // A code works once and only a few attempts are allowed, so every attempt starts with a fresh code
+    for (;;) {
+      const code = await askArmCode();
+      if (code === null) { refreshStatus(); return; }
+      const second = await postPriv('/api/arm', { code, switch_confirmed: true });
+      if (!second.res) { refreshStatus(); return; }
+      if (second.res.ok) { applyStatus(second.body); return; }
+      alert(second.body.error);
+      if (second.body.error !== 'arm code wrong or expired') { refreshStatus(); return; }
+    }
   } catch (e) {
+    alert('No answer from the device. Check the connection and try again.');
     refreshStatus();
   }
 });
@@ -356,23 +383,21 @@ async function postPriv(path, obj) {
   return { res, body };
 }
 
-// SAF-12 (FSD 486): fetch the code the craft displays and have the operator type it back.
+// SAF-12 (FSD 486): fetch a fresh code from the craft (this needs the login) and have the operator type
+// it back. null: cancelled, or no code.
 async function askArmCode() {
-  let code;
-  try {
-    code = (await (await fetch(api('/api/armcode'))).json()).code;
-  } catch (e) {
-    alert('Could not read the arm code from the craft.');
-    return null;
+  for (;;) {
+    const res = await privilegedFetch('/api/armcode', {});
+    if (!res) return null;
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (!res.ok || !body.code) { alert(body.error || 'Could not read the arm code from the craft.'); return null; }
+    const typed = prompt('Type the 4-digit arm code shown by the craft:\n' + body.code);
+    if (typed === null) return null;
+    const n = Number(typed.trim());
+    if (Number.isInteger(n) && n >= 1000 && n <= 9999) return n;
+    alert('That is not a 4-digit code. You get a fresh one.');
   }
-  const typed = prompt('Type the 4-digit arm code shown by the craft:\n' + code);
-  if (typed === null) return null;
-  const n = Number(String(typed).trim());
-  if (!Number.isInteger(n) || n < 1000 || n > 9999) {
-    alert('That is not a 4-digit code. Ask for a fresh one.');
-    return askArmCode();
-  }
-  return n;
 }
 
 // SAF-09 (FSD 483): the operator confirms the mechanical safety switch is in place. Software or
@@ -414,8 +439,8 @@ async function privilegedFetch(path, init) {
   let res = await fetch(api(path), withToken());
   if (res.status === 401) {
     sessionToken = null;
-    if (await askLogin())
-      res = await fetch(api(path), withToken());
+    if (!(await askLogin())) return null; // askLogin already said why
+    res = await fetch(api(path), withToken());
   }
   return res;
 }
@@ -439,6 +464,11 @@ function connectWs() {
     for (const k of ['gx', 'gy', 'gz']) $(k).textContent = d[k].toFixed(3);
     if (d.state !== state) {
       state = d.state;
+      armed = d.armed;
+      ready = false; // until the status arrives
+      updateArmButton();
+      updateLogLinks();
+      updateLock();
       refreshStatus().then(refreshLogs);
       if (state === 'LANDED') setTimeout(refreshLogs, 3000); // the file gets its name just after the landing
     }
@@ -458,20 +488,20 @@ function connectWs() {
 const BASIC = [
   ['flight.auto_arm_on_boot', 'Arm automatically', '',
    'Arms by itself after switching on, when the rocket stands still. No phone needed at the pad.'],
+  ['flight.recovery', 'Recovery', '', 'What happens after the highest point.',
+   { logger: 'Logger only', single: 'One parachute', dual: 'Two parachutes' }],
+  ['flight.main_altitude_m', 'Main parachute height', 'm', 'With two parachutes: the second one opens when the flight is below this height.'],
   ['bean_webui.wifi.mode', 'WiFi', '', 'The own network always works at the field. Joining a network is handy at home.',
    { ap: 'Own network', apsta: 'Own network + join', sta: 'Join, own as backup' }],
   ['bean_webui.wifi.sta.ssid', 'Network to join', '', 'Name of your network. Empty: join nothing.'],
-  ['bean_webui.wifi.sta.password', 'Password of that network', '', ''],
+  ['bean_webui.wifi.sta.password', 'Password of that network', '', 'Leave empty to keep the saved password.'],
 ];
 const ADVANCED = [
   ['Flight'],
   ['flight.launch_accel_g', 'Launch threshold', 'g', 'Net acceleration that counts as a launch.'],
   ['flight.imu_fast_hz', 'Fast logging', 'Hz', 'Samples per second from launch to 3 s after the highest point.'],
   ['flight.imu_slow_hz', 'Slow logging', 'Hz', 'Samples per second during the descent.'],
-  ['flight.recovery', 'Recovery', '', 'What happens after the highest point.',
-   { logger: 'Logger only', single: 'One parachute', dual: 'Two parachutes' }],
   ['flight.apogee_channel', 'Parachute channel (first)', '', 'P0 to P3, the number printed on the board.'],
-  ['flight.main_altitude_m', 'Main parachute height', 'm', 'With two parachutes: the second one opens when the flight is below this height.'],
   ['flight.main_channel', 'Main parachute channel', '', 'P0 to P3, a different number than the first parachute.'],
   ['flight.fl17', 'Fallback if the second does not open', '', 'With two parachutes: fire the second when falling faster than 50 m/s, 3 s after the first. Off by default.'],
   ['flight.pulse_ms', 'Pulse length', 'ms', 'How long the channel stays high.'],
@@ -481,16 +511,16 @@ const ADVANCED = [
   ['flight.wifi_off_in_flight', 'WiFi off in flight', '', 'Goes off when the flight is confirmed, and on after landing.'],
   ['Own WiFi network'],
   ['bean_webui.wifi.ap.ssid', 'Name', '', 'Empty: Skybean-XXXX.'],
-  ['bean_webui.wifi.ap.password', 'Password', '', 'Without a password, anybody nearby can arm or disarm.'],
-  ['bean_webui.wifi.ap.channel', 'Channel', '', ''],
-  ['bean_webui.wifi.ap.max_connections', 'Devices at the same time', '', ''],
+  ['bean_webui.wifi.ap.password', 'Password', '', 'Also the login for arming and settings. Without a password anybody nearby can disarm, and the web page can no longer arm or change settings.'],
+  ['bean_webui.wifi.ap.channel', 'Channel', '', 'Try 1, 6 or 11 when other networks nearby disturb the connection.'],
+  ['bean_webui.wifi.ap.max_connections', 'Devices at the same time', '', 'How many phones or computers can join the own network.'],
   ['Web page'],
   ['bean_webui.enabled', 'Web page and WiFi', '', 'When off, only conf.json on the USB stick can switch them on again.'],
   ['bean_webui.mdns_hostname', 'Address', '.local', 'Name of this page on the network.'],
-  ['bean_webui.sensor_update_hz', 'Live values', 'per s', ''],
+  ['bean_webui.sensor_update_hz', 'Live values', 'per s', 'How often the live data on this page changes.'],
   ['Battery light'],
   ['bean_battery.low_voltage_v', 'Yellow from', 'V', 'Arming is always refused below 3.5 V.'],
-  ['bean_battery.critical_voltage_v', 'Red from', 'V', ''],
+  ['bean_battery.critical_voltage_v', 'Red from', 'V', 'Below this the battery is critical, and the device switches itself off before a flight.'],
   ['bean_battery.shutdown_delay_s', 'Off after', 's', 'When the battery is critical and the flight has not started.'],
 ];
 const LABELS = new Map([...BASIC, ...ADVANCED].filter((r) => r.length > 1).map((r) => [r[0], r]));
@@ -578,11 +608,11 @@ function updateLock() {
   if (!cfg) return;
   const free = state === 'PRELAUNCH';
   const dirty = formChanges() !== null;
-  $('cfg-save').disabled = !free || !dirty;
+  $('cfg-save').disabled = !free || !(dirty || needsReview);
   for (const id of ['cfg-import', 'cfg-restore', 'cfg-reset']) $(id).disabled = !free;
-  $('cfg-state').textContent = free ? (dirty ? 'Changes are not saved yet.' : '')
+  $('cfg-state').textContent = free ? (dirty ? 'Changes are not saved yet.' : needsReview ? 'The device repaired these settings. Check them, above all the recovery and the parachute channels, and press Save settings.' : '')
     : state === 'LANDED' ? 'Press "Ready for next flight" to change settings.' : 'Disarm to change settings.';
-  $('cfg-state').hidden = free && !dirty;
+  $('cfg-state').hidden = free && !dirty && !needsReview;
 }
 
 async function loadSettings() {
@@ -662,6 +692,7 @@ async function postConfig(path, body) {
 function saved(answer) {
   if (answer.restart) $('restart-note').hidden = false;
   loadSettings();
+  refreshStatus();
 }
 
 const errorLines = (answer) => answer.errors.map((e) => (e.path ? fullName(e.path) + ': ' : '') + e.text + (nameOf(e.path) === e.path ? '' : ` (${e.path})`));
@@ -670,10 +701,13 @@ const changeLines = (answer) => answer.changes.map((c) => ('to' in c
 
 $('cfg-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const body = formChanges();
+  // Saving without a change confirms repaired settings
+  const body = formChanges() ?? (needsReview ? { config_version: cfg.config_version } : null);
   if (!body) return;
   if (getPath(body, 'bean_webui.enabled') === false &&
       !await ask('Switch off this web page?', 'After the restart there is no WiFi. Only conf.json on the USB stick can switch it on again.', [], 'Switch off', true)) return;
+  if (getPath(body, 'bean_webui.wifi.ap.password') === '' &&
+      !await ask('Remove the password of the own network?', 'After this nobody can log in, so this page can no longer arm, change settings, delete logs or restart. Only conf.json on the USB stick can set a password again.', [], 'Remove', true)) return;
   $('cfg-save').disabled = true;
   const answer = await postConfig('/api/config', JSON.stringify(body));
   if (answer?.ok) { saved(answer); return; }
@@ -748,7 +782,7 @@ async function showFlight(f) {
   if (!r) {
     try {
       const res = await fetch(api('/api/logs/summary?name=' + encodeURIComponent(f.name)));
-      if (!res.ok) problem = await res.text(); else results.set(key, r = await res.json());
+      if (!res.ok) { problem = await res.text(); try { problem = JSON.parse(problem).error; } catch (e) {} } else results.set(key, r = await res.json());
     } catch (e) { problem = 'No answer from the device.'; }
   }
   if (shownFlight !== key) return; // another flight was chosen meanwhile
@@ -793,7 +827,7 @@ async function refreshLogs() {
     name.title = f.active ? 'currently being written' : '';
 
     if (isFlight(f) && !f.active) {
-      const open = el('button', { className: 'small', textContent: f.name, title: 'show the result' });
+      const open = el('button', { className: 'small result', textContent: f.name, title: 'show the result' });
       open.addEventListener('click', () => { showFlight(f); $('flight-card').scrollIntoView({ behavior: 'smooth' }); });
       name.replaceChildren(open);
     }
@@ -803,12 +837,12 @@ async function refreshLogs() {
 
     const dl = document.createElement('td');
     const a = document.createElement('a');
-    a.href = api('/api/logs/download?name=' + encodeURIComponent(f.name));
+    a.dataset.href = api('/api/logs/download?name=' + encodeURIComponent(f.name)); // updateLogLinks sets href
     a.textContent = 'Download';
     dl.appendChild(a);
     if (f.name.toLowerCase().endsWith('.bin')) {
       const csv = document.createElement('a');
-      csv.href = a.href + '&format=csv';
+      csv.dataset.href = a.dataset.href + '&format=csv';
       csv.textContent = 'CSV';
       a.textContent = 'Original';
       dl.prepend(csv, ' · ');
@@ -822,8 +856,12 @@ async function refreshLogs() {
     btn.addEventListener('click', async () => {
       if (!confirm(`Delete ${f.name}?`)) return;
       // SAF-11 (FSD 485): deleting a log file is a command, so it needs a login.
-      const res = await privilegedFetch('/api/logs?name=' + encodeURIComponent(f.name), { method: 'DELETE' });
-      if (res && !res.ok) { let err = 'The device refused.'; try { err = (await res.json()).error; } catch (e) {} ask('Not deleted', err, []); }
+      try {
+        const res = await privilegedFetch('/api/logs?name=' + encodeURIComponent(f.name), { method: 'DELETE' });
+        if (res && !res.ok) { let err = 'The device refused.'; try { err = (await res.json()).error; } catch (e) {} ask('Not deleted', err, []); }
+      } catch (e) {
+        ask('Delete', 'No answer from the device. Check the connection, and refresh the list to see whether the file is gone.', []);
+      }
       refreshLogs();
     });
     del.appendChild(btn);
@@ -831,11 +869,12 @@ async function refreshLogs() {
     tr.append(name, size, dl, del);
     tbody.appendChild(tr);
   }
+  updateLogLinks();
 
   // After a landing the newest flight shows by itself. Not while armed: reading a file keeps the flash busy
   const last = files.filter((f) => isFlight(f) && !f.active).sort((a, b) => parseInt(a.name.slice(7)) - parseInt(b.name.slice(7))).pop();
   if (!last) $('flight-card').hidden = true;
-  else if (newestFlight !== last.name && (state === 'PRELAUNCH' || state === 'LANDED')) { newestFlight = last.name; showFlight(last); }
+  else if (newestFlight !== last.name && logsReadable()) { newestFlight = last.name; showFlight(last); }
 }
 let newestFlight = '';
 
