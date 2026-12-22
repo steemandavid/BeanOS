@@ -7,6 +7,8 @@
         "imu_slow_hz": 25,
         "recovery": "logger",
         "apogee_channel": 0,
+        "main_altitude_m": 150,
+        "main_channel": 1,
         "pulse_ms": 1000,
         "auto_arm_pyros": false,
         "apogee_lock_s": 0,

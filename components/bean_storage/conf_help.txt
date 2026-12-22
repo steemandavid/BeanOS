@@ -15,12 +15,17 @@ flight
   imu_fast_hz         Samples per second from launch to 3 s after apogee. 100, 200 or 400. Default 400
   imu_slow_hz         Samples per second during the descent. 10, 25, 50 or 100. Default 25
   recovery            What happens after the highest point: "logger" no parachute, "single"
-                      one parachute on the chosen channel. Default "logger"
-  apogee_channel      Channel for the parachute, P0 to P3, the number printed on the board.
+                      one parachute on the chosen channel, "dual" two parachutes in sequence.
+                      Default "logger"
+  apogee_channel      Channel for the first parachute, P0 to P3, the number printed on the board.
                       Default P0
+  main_altitude_m     With "dual": the second parachute opens below this altitude, in m.
+                      50 to 500. Default 150
+  main_channel        With "dual": channel for the second parachute, P0 to P3, a different
+                      number than apogee_channel. Default P1
   pulse_ms            How long the channel stays high, in ms. 100 to 2000. Default 1000
   auto_arm_pyros      true or false. Arm the parachutes by itself after 30 s still and upright.
-                      Only with recovery "single". Default false
+                      Only with recovery "single" or "dual". Default false
   apogee_lock_s       No firing earlier than this many seconds after the launch. 0 to 30.
                       Default 0
   apogee_delay_s      Wait this many seconds after the highest point before firing. 0 to 5.

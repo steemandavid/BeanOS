@@ -35,8 +35,10 @@ static const rule_t rules[] = {
     { "flight.launch_accel_g", RULE_NUMBER, .min = 1.5, .max = 5 },
     { "flight.imu_fast_hz", RULE_NUMBER, .whole = true, .min = 100, .max = 400, .list = { 100, 200, 400 } },
     { "flight.imu_slow_hz", RULE_NUMBER, .whole = true, .min = 10, .max = 100, .list = { 10, 25, 50, 100 } },
-    { "flight.recovery", RULE_OPTION, .options = { "logger", "single" } },
+    { "flight.recovery", RULE_OPTION, .options = { "logger", "single", "dual" } },
     { "flight.apogee_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
+    { "flight.main_altitude_m", RULE_NUMBER, .whole = true, .min = 50, .max = 500 }, // FL-08, FSD 256-265
+    { "flight.main_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
     { "flight.pulse_ms", RULE_NUMBER, .whole = true, .min = 100, .max = 2000 },
     { "flight.auto_arm_pyros", RULE_BOOL, .restart = false },
     { "flight.apogee_lock_s", RULE_NUMBER, .whole = true, .min = 0, .max = 30 },
@@ -443,13 +445,31 @@ static void check_together(work_t *w)
     // Arming the parachutes by itself only makes sense when one of them flies (SAF-06)
     static const char arm_pyros[] = "flight.auto_arm_pyros", recovery[] = "flight.recovery";
     cJSON *p = (cJSON *)config_find(w->out->config, arm_pyros), *r = (cJSON *)config_find(w->out->config, recovery);
-    if (p != NULL && r != NULL && cJSON_IsString(r) && cJSON_IsTrue(p) && strcmp(r->valuestring, "single") != 0)
+    bool pyro = r != NULL && cJSON_IsString(r) && (strcmp(r->valuestring, "single") == 0 || strcmp(r->valuestring, "dual") == 0);
+    if (p != NULL && cJSON_IsTrue(p) && !pyro)
     {
-        add_error(w, arm_pyros, "needs recovery single");
+        add_error(w, arm_pyros, "needs recovery single or dual");
         if (w->fix)
         {
             set_value(w, p, config_find(w->defaults, arm_pyros));
-            set_value(w, r, config_find(w->defaults, recovery));
+            if (r != NULL) set_value(w, r, config_find(w->defaults, recovery));
+        }
+    }
+
+    // A dual deploy opens the two parachutes one after the other, so they need different channels
+    if (pyro && strcmp(r->valuestring, "dual") == 0)
+    {
+        static const char apogee_ch[] = "flight.apogee_channel", main_ch[] = "flight.main_channel";
+        cJSON *ch1 = (cJSON *)config_find(w->out->config, apogee_ch), *ch2 = (cJSON *)config_find(w->out->config, main_ch);
+        if (ch1 != NULL && ch2 != NULL && ch1->valuedouble == ch2->valuedouble)
+        {
+            add_error(w, main_ch, "must be a different channel than apogee_channel");
+            if (w->fix)
+            {
+                set_value(w, ch2, config_find(w->defaults, main_ch));
+                if (ch1->valuedouble == ch2->valuedouble) // both sat on the default of the second one: move the first
+                    set_value(w, ch1, config_find(w->defaults, apogee_ch));
+            }
         }
     }
 }

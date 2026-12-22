@@ -21,9 +21,9 @@ class Rules(unittest.TestCase):
                 u = update({**V, **at(p, v)}); s.assertFalse(u["ok"], (p, v)); s.assertIn(p, paths(u))
                 f = update(at(p, v), fix=True); s.assertTrue(f["ok"]); s.assertEqual(leaves(f["config"]), leaves(DEFAULTS)); s.assertIn(p, paths(f))
     def test_other_types(s):
-        good = {"flight.auto_arm_on_boot": [True, False], "flight.recovery": ["logger", "single"], "bean_webui.mdns_hostname": ["a", "my-rocket2", "x"*31], WIFI+"mode": ["ap", "apsta", "sta"], WIFI+"ap.ssid": ["", "x"*32, "Café"],
+        good = {"flight.auto_arm_on_boot": [True, False], "flight.recovery": ["logger", "single", "dual"], "bean_webui.mdns_hostname": ["a", "my-rocket2", "x"*31], WIFI+"mode": ["ap", "apsta", "sta"], WIFI+"ap.ssid": ["", "x"*32, "Café"],
                 WIFI+"sta.ssid": ["", "é"*16], WIFI+"sta.password": ["", "12345678", "x"*63]}
-        bad = {"flight.auto_arm_on_boot": [0, 1, "true", None], "flight.recovery": ["", "SINGLE", "dual", 1], "bean_webui.mdns_hostname": ["", "-a", "a-", "a b", "a.b", "é", "x"*32, 5], WIFI+"mode": ["", "AP", 1], WIFI+"ap.ssid": ["x"*33, "a\nb", 1],
+        bad = {"flight.auto_arm_on_boot": [0, 1, "true", None], "flight.recovery": ["", "SINGLE", "singles", 1], "bean_webui.mdns_hostname": ["", "-a", "a-", "a b", "a.b", "é", "x"*32, 5], WIFI+"mode": ["", "AP", 1], WIFI+"ap.ssid": ["x"*33, "a\nb", 1],
                WIFI+"sta.ssid": ["é"*17], WIFI+"sta.password": ["1234567", "x"*64, "passéword", "tab\t12345", 12345678]}
         for p, L in good.items():
             for v in L: u = update({**V, **at(p, v)}); s.assertTrue(u["ok"], (p, v, u["errors"])); s.assertEqual(leaves(u["config"])[p], v)
@@ -34,7 +34,18 @@ class Rules(unittest.TestCase):
         s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.1}}, fix=True)["config"], DEFAULTS)
     def test_arm_pyros_needs_a_parachute(s):                              # SAF-06
         s.assertFalse(update({**V, "flight": {"auto_arm_pyros": True}})["ok"]); s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True, "recovery": "single"}})["ok"])
+        s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True, "recovery": "dual"}})["ok"])
         s.assertEqual(update({"flight": {"auto_arm_pyros": True, "recovery": "logger"}}, fix=True)["config"], DEFAULTS)
+    def test_main_parachute_settings(s):                                  # FSD 256-265, CFG-05
+        s.assertTrue(update({**V, "flight": {"main_altitude_m": 50}})["ok"]); s.assertTrue(update({**V, "flight": {"main_altitude_m": 500}})["ok"])
+        s.assertEqual(paths(update({**V, "flight": {"main_altitude_m": 49}})), ["flight.main_altitude_m"])
+        s.assertTrue(update({**V, "flight": {"main_channel": 0}})["ok"])   # unused while no dual deploy is selected
+        s.assertTrue(update({**V, "flight": {"recovery": "dual", "main_channel": 1}})["ok"])
+        s.assertTrue(update({**V, "flight": {"recovery": "dual", "apogee_channel": 2, "main_channel": 3}})["ok"])
+        s.assertEqual(paths(update({**V, "flight": {"recovery": "dual", "main_channel": 0}})), ["flight.main_channel"])
+        s.assertEqual(paths(update({**V, "flight": {"recovery": "dual", "apogee_channel": 2, "main_channel": 2}})), ["flight.main_channel"])
+        u = update({"flight": {"recovery": "dual", "apogee_channel": 1, "main_channel": 1}}, fix=True)
+        s.assertTrue(u["ok"]); s.assertEqual(u["config"]["flight"], {**DEFAULTS["flight"], "recovery": "dual"})
     def test_bad_text(s):                                                # CFG-03
         for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
         s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})
