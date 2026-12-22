@@ -11,6 +11,7 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "flight_log.h"
@@ -19,10 +20,20 @@
 #define WEBUI_DL_CHUNK     2048
 #define WEBUI_MAX_LOG_NAME 32
 
+// SAF-11 (FSD 485): commands that change the craft need a login. One session in RAM, 5 minutes.
+#define WEBUI_SESSION_TTL_MS   300000
+#define WEBUI_SESSION_HEADER   "X-Bean-Session"
+#define WEBUI_SESSION_MAX_LEN  32
+
 static const char *TAG = "BEAN_WEBUI_HTTP";
 
 static httpd_handle_t server = NULL;
 static bean_context_t *bean_ctx;
+
+// The single active session: the token (NUL-terminated, 32 hex chars) and when it expires.
+// RAM only (B20 style): a reboot ends the login. One token at a time, so a new login replaces it.
+static char    g_session[WEBUI_SESSION_MAX_LEN + 1];
+static int64_t g_session_expiry_ms;
 
 extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
 extern const uint8_t index_html_gz_end[] asm("_binary_index_html_gz_end");
@@ -47,7 +58,7 @@ static esp_err_t h_options(httpd_req_t *req)
 {
     set_cors(req);
     httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, X-Bean-Session");
     return httpd_resp_send(req, NULL, 0);
 }
 
@@ -120,6 +131,107 @@ static esp_err_t send_conflict(httpd_req_t *req, const char *text)
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
+// SAF-11 (FSD 485): a refusal a page may read only when the page is on this host. A foreign
+// page gets no Access-Control-Allow-Origin header, so its script cannot read the answer.
+static esp_err_t send_privilege_error(httpd_req_t *req, int status, const char *text)
+{
+    char origin[128];
+    char host[128];
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK &&
+        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK &&
+        bean_flight_web_origin_allowed(origin, host))
+    {
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", origin);
+    }
+    char json[160];
+    snprintf(json, sizeof(json), "{\"error\":\"%s\"}", text);
+    const char *st = "400 Bad Request";
+    if (status == 401)
+        st = "401 Unauthorized";
+    else if (status == 403)
+        st = "403 Forbidden";
+    httpd_resp_set_status(req, st);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+// SAF-11 (FSD 485): gate for the commands that change the craft (arm, configure, reboot, delete).
+// Two checks: the Origin header, when present, must be this host (a foreign page is refused, 403),
+// and a valid login session must be presented (401 without one). Disarm stays open (SAF-05, the
+// safe direction) and the read endpoints stay open for the ground station and the file:// UI.
+static esp_err_t require_privilege(httpd_req_t *req)
+{
+    char origin[128];
+    char host[128];
+    const char *o = NULL;
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK)
+        o = origin;
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !bean_flight_web_origin_allowed(o, host))
+        return send_privilege_error(req, 403, "commands from another page are refused");
+
+    char token[WEBUI_SESSION_MAX_LEN + 1];
+    const char *t = NULL;
+    if (httpd_req_get_hdr_value_str(req, WEBUI_SESSION_HEADER, token, sizeof(token)) == ESP_OK)
+        t = token;
+    if (!bean_flight_web_session_valid(g_session, t, esp_timer_get_time() / 1000, g_session_expiry_ms))
+        return send_privilege_error(req, 401, "login required");
+    return ESP_OK;
+}
+
+// SAF-11 (FSD 485): login with the public access-point password. That is the same password
+// SAF-07 forces to be changed away from the factory default. A wrong password is a 401; a good
+// one issues a token for WEBUI_SESSION_TTL_MS, replacing the previous session.
+static esp_err_t h_login(httpd_req_t *req)
+{
+    // No session is required for a login (that would be circular); only the origin check applies.
+    char origin[128];
+    char host[128];
+    const char *o = NULL;
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK)
+        o = origin;
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || !bean_flight_web_origin_allowed(o, host))
+        return send_privilege_error(req, 403, "login from another page is refused");
+
+    if (req->content_len == 0 || req->content_len > 255)
+        return send_privilege_error(req, 400, "empty, or larger than 255 bytes");
+    char body[256];
+    size_t received = 0;
+    while (received < req->content_len)
+    {
+        int ret = httpd_req_recv(req, body + received, req->content_len - received);
+        if (ret <= 0)
+            return ESP_FAIL;
+        received += ret;
+    }
+    body[received] = '\0';
+    cJSON *root = cJSON_Parse(body);
+    if (root == NULL)
+        return send_privilege_error(req, 400, "this is not a readable JSON body");
+    bool ok       = false;
+    const cJSON *ap = config_find(config_store_get(), "bean_webui.wifi.ap.password");
+    cJSON *pw      = cJSON_GetObjectItemCaseSensitive(root, "password");
+    if (cJSON_IsString(pw) && pw->valuestring != NULL && ap != NULL && cJSON_IsString(ap) && ap->valuestring != NULL)
+        ok = strcmp(pw->valuestring, ap->valuestring) == 0;
+    cJSON_Delete(root);
+    if (!ok)
+        return send_privilege_error(req, 401, "wrong password");
+
+    uint8_t raw[16];
+    esp_fill_random(raw, sizeof(raw));
+    int n = 0;
+    for (size_t i = 0; i < sizeof(raw); i++)
+        n += snprintf(g_session + n, sizeof(g_session) - n, "%02x", raw[i]);
+    g_session_expiry_ms = esp_timer_get_time() / 1000 + WEBUI_SESSION_TTL_MS;
+    ESP_LOGI(TAG, "Web login: new session issued");
+
+    cJSON *out = cJSON_CreateObject();
+    if (out == NULL)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    cJSON_AddStringToObject(out, "session", g_session);
+    cJSON_AddNumberToObject(out, "valid_ms", WEBUI_SESSION_TTL_MS);
+    return send_json(req, out, false);
+}
+
 // SAF-12 / SAF-09: read the optional {"code": N, "switch_confirmed": true} body once. The body
 // stream can only be read once, so both fields are pulled from the same parse. *have_code is set
 // when a numeric code was present; *switch_confirmed is set to the boolean value (false by default).
@@ -165,6 +277,9 @@ static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, boo
 
 static esp_err_t h_arm(httpd_req_t *req)
 {
+    // SAF-11 (FSD 485): a login and the same-origin check come first; the SAF gates follow.
+    if (require_privilege(req) != ESP_OK)
+        return ESP_OK;
     // SAF-07 (FSD 481): a web arm of the pyros is refused while the public AP password is still
     // the factory default ("Weigering met skybean123"). A logger flight has no pyros, so
     // bean_flight_web_arm_allowed passes and the arm stays one-click.
@@ -355,6 +470,9 @@ static esp_err_t update_config(httpd_req_t *req, const cJSON *base, const cJSON 
 // Any part of the settings, or a whole file. ?check=1 changes nothing
 static esp_err_t h_config_post(httpd_req_t *req)
 {
+    // SAF-11 (FSD 485): changing the craft's settings is a command, so it needs a login.
+    if (require_privilege(req) != ESP_OK)
+        return ESP_OK;
     set_cors(req);
     if (config_locked())
         return send_conflict(req, CONFIG_LOCKED_TEXT);
@@ -388,6 +506,9 @@ static esp_err_t h_config_post(httpd_req_t *req)
 // CFG-14: as on a new device, so WiFi and passwords too
 static esp_err_t h_config_reset(httpd_req_t *req)
 {
+    // SAF-11 (FSD 485): a reset of all settings is a command, so it needs a login.
+    if (require_privilege(req) != ESP_OK)
+        return ESP_OK;
     set_cors(req);
     if (config_locked())
         return send_conflict(req, CONFIG_LOCKED_TEXT);
@@ -397,6 +518,9 @@ static esp_err_t h_config_reset(httpd_req_t *req)
 // CFG-12: back to conf.bak. The present settings become conf.bak, so doing it twice changes nothing
 static esp_err_t h_config_restore(httpd_req_t *req)
 {
+    // SAF-11 (FSD 485): restoring the old settings is a command, so it needs a login.
+    if (require_privilege(req) != ESP_OK)
+        return ESP_OK;
     set_cors(req);
     if (config_locked())
         return send_conflict(req, CONFIG_LOCKED_TEXT);
@@ -416,6 +540,9 @@ static void reboot_timer_cb(void *arg)
 // Applies saved WiFi settings in the field without a power cycle
 static esp_err_t h_reboot(httpd_req_t *req)
 {
+    // SAF-11 (FSD 485): a reboot is a command, so it needs a login (a foreign page may not reset the craft).
+    if (require_privilege(req) != ESP_OK)
+        return ESP_OK;
     set_cors(req);
     if (!on_ground())
         return send_conflict(req, "disarm first");
@@ -581,6 +708,9 @@ static esp_err_t h_log_summary(httpd_req_t *req)
 
 static esp_err_t h_log_delete(httpd_req_t *req)
 {
+    // SAF-11 (FSD 485): deleting a log file is a command, so it needs a login.
+    if (require_privilege(req) != ESP_OK)
+        return ESP_OK;
     set_cors(req);
     char name[WEBUI_MAX_LOG_NAME];
     if (get_validated_name(req, name, sizeof(name)) != ESP_OK)
@@ -629,6 +759,7 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
         { .uri = "/api/config/restore", .method = HTTP_POST, .handler = h_config_restore },
         { .uri = "/api/logs/summary", .method = HTTP_GET, .handler = h_log_summary },
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = h_reboot },
+        { .uri = "/api/login", .method = HTTP_POST, .handler = h_login },
         { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = h_options },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)

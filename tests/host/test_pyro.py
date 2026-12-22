@@ -379,5 +379,84 @@ class Saaf12ArmCode(unittest.TestCase):
         self.assertFalse(c.ok(ARM_CODE_MIN + ARM_CODE_RANGE, 0))  # 10000: 5 digits
 
 
+class Saaf11Origin(unittest.TestCase):
+    """SAF-11 (FSD 485): a mutating command must come from the device's own page. A request
+    with no Origin header (curl, ground station) is allowed; a foreign Origin is refused.
+    The check is the Origin against the request's own Host header, case-insensitive."""
+
+    def test_no_origin_allowed(self):
+        # curl / a ground station sends no Origin header: allowed, but still needs a login.
+        self.assertTrue(web_origin_allowed(None, "192.168.4.1"))
+
+    def test_same_host_allowed(self):
+        self.assertTrue(web_origin_allowed("http://192.168.4.1", "192.168.4.1"))
+
+    def test_same_host_explicit_port_allowed(self):
+        self.assertTrue(web_origin_allowed("http://192.168.4.1:80", "192.168.4.1"))
+
+    def test_different_host_refused(self):
+        self.assertFalse(web_origin_allowed("http://evil.example", "192.168.4.1"))
+
+    def test_different_port_refused(self):
+        # Same IP, different port: a different origin, so refused.
+        self.assertFalse(web_origin_allowed("http://192.168.4.1:8080", "192.168.4.1"))
+
+    def test_null_origin_refused(self):
+        # "Origin: null" is a file:// (or sandboxed) page: a foreign page.
+        self.assertFalse(web_origin_allowed("null", "192.168.4.1"))
+
+    def test_hostname_case_insensitive(self):
+        self.assertTrue(web_origin_allowed("http://Skybean.Local", "skybean.local"))
+
+    def test_bad_scheme_refused(self):
+        self.assertFalse(web_origin_allowed("ftp://192.168.4.1", "192.168.4.1"))
+
+    def test_no_scheme_refused(self):
+        self.assertFalse(web_origin_allowed("192.168.4.1", "192.168.4.1"))
+
+    def test_path_in_origin_refused(self):
+        self.assertFalse(web_origin_allowed("http://192.168.4.1/admin", "192.168.4.1"))
+
+    def test_credentials_refused(self):
+        self.assertFalse(web_origin_allowed("http://user:pw@192.168.4.1", "192.168.4.1"))
+
+    def test_ipv6_literal_refused(self):
+        # Bracketed IPv6 is not supported by the check; refused rather than guessed at.
+        self.assertFalse(web_origin_allowed("http://[::1]", "[::1]"))
+
+
+class Saaf11Session(unittest.TestCase):
+    """SAF-11 (FSD 485): a mutating command needs the login token, and the session must not be
+    expired. A missing or wrong token is refused; an expired session is refused."""
+
+    def test_match_not_expired_valid(self):
+        self.assertTrue(web_session_valid("abc123", "abc123", now_ms=0, expiry_ms=1000))
+
+    def test_match_at_expiry_still_valid(self):
+        # now < expiry; exactly at expiry (now == expiry) is the expired side.
+        self.assertTrue(web_session_valid("abc123", "abc123", now_ms=999, expiry_ms=1000))
+        self.assertFalse(web_session_valid("abc123", "abc123", now_ms=1000, expiry_ms=1000))
+
+    def test_expired_refused(self):
+        self.assertFalse(web_session_valid("abc123", "abc123", now_ms=1000, expiry_ms=999))
+
+    def test_mismatch_refused(self):
+        self.assertFalse(web_session_valid("abc123", "abc124", now_ms=0, expiry_ms=1000))
+
+    def test_length_mismatch_refused(self):
+        self.assertFalse(web_session_valid("abc123", "abc12", now_ms=0, expiry_ms=1000))
+
+    def test_stored_empty_refused(self):
+        # No session was ever issued: nothing can be valid.
+        self.assertFalse(web_session_valid("", "abc123", now_ms=0, expiry_ms=1000))
+
+    def test_presented_empty_refused(self):
+        self.assertFalse(web_session_valid("abc123", "", now_ms=0, expiry_ms=1000))
+
+    def test_presented_none_refused(self):
+        # No X-Bean-Session header at all.
+        self.assertFalse(web_session_valid("abc123", None, now_ms=0, expiry_ms=1000))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

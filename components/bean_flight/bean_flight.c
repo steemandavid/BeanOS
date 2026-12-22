@@ -857,6 +857,21 @@ bool bean_flight_web_arm_allowed_switch(bool switch_confirmed)
     return ok;
 }
 
+// SAF-11 (FSD 485): a command carrying an Origin header must come from the page the request
+// arrived on (Origin == Host). A request without an Origin header (curl, the ground station)
+// is allowed. Pure check, no state: the web server passes the two headers straight through.
+bool bean_flight_web_origin_allowed(const char *origin, const char *host)
+{
+    return pyro_web_origin_allowed(origin, host);
+}
+
+// SAF-11 (FSD 485): the presented session token must match the stored one and not be expired.
+// Pure check: the web server owns the stored token and the expiry time.
+bool bean_flight_web_session_valid(const char *stored, const char *presented, int64_t now_ms, int64_t expiry_ms)
+{
+    return pyro_web_session_valid(stored, presented, now_ms, expiry_ms);
+}
+
 // Slow checks and automatic arming
 static void service_task(void *arg)
 {

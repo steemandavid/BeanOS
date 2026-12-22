@@ -228,6 +228,7 @@ let armed = false;
 let state = '';
 let ws = null;
 let wsBackoff = 1000;
+let sessionToken = null; // SAF-11 (FSD 485): the login for the commands that change the craft
 
 const api = (path) => `http://${host}${path}`;
 
@@ -309,16 +310,19 @@ $('arm-btn').addEventListener('click', async () => {
       applyStatus(body);
       return;
     }
+    // SAF-11 (FSD 485): arming is a command, so it needs a login first.
+    const first = await postPriv('/api/arm', null);
+    if (!first.res) { btn.disabled = false; return; }
     // SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays. A logger
     // flight has no pyros, so the first post already succeeds and we are done.
-    const first = await postJson('/api/arm', null);
     if (first.res.ok) { applyStatus(first.body); return; }
     if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
     // SAF-09 (FSD 483): before arming the pyros, confirm the mechanical safety switch is in place.
     if (!confirmSwitchPresent()) { btn.disabled = false; return; }
     const code = await askArmCode();
     if (code === null) { btn.disabled = false; return; }
-    const second = await postJson('/api/arm', { code, switch_confirmed: true });
+    const second = await postPriv('/api/arm', { code, switch_confirmed: true });
+    if (!second.res) { btn.disabled = false; return; }
     if (!second.res.ok) { alert(second.body.error); refreshStatus(); return; }
     applyStatus(second.body);
   } catch (e) {
@@ -333,6 +337,20 @@ async function postJson(path, obj) {
     headers: obj ? { 'Content-Type': 'application/json' } : {},
     body: obj ? JSON.stringify(obj) : null
   });
+  let body;
+  try { body = await res.json(); } catch (e) { body = {}; }
+  return { res, body };
+}
+
+// SAF-11 (FSD 485): a post for a command that needs a login (arm). Disarm stays open (SAF-05,
+// the safe direction), so it keeps using postJson without a session.
+async function postPriv(path, obj) {
+  const res = await privilegedFetch(path, {
+    method: 'POST',
+    headers: obj ? { 'Content-Type': 'application/json' } : {},
+    body: obj ? JSON.stringify(obj) : null
+  });
+  if (!res) return { res: null, body: {} };
   let body;
   try { body = await res.json(); } catch (e) { body = {}; }
   return { res, body };
@@ -361,6 +379,45 @@ async function askArmCode() {
 // WiFi alone is not enough, so arming the pyros needs this confirmation.
 function confirmSwitchPresent() {
   return confirm('Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.');
+}
+
+/* ---------- SAF-11 (FSD 485): login for the commands that change the craft ---------- */
+
+// Log in with the WiFi password and keep the session token for the rest of this page session.
+async function askLogin() {
+  const pw = prompt('Enter the WiFi password to log in');
+  if (pw === null) return false;
+  try {
+    const res = await fetch(api('/api/login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pw })
+    });
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (res.ok && body.session) {
+      sessionToken = body.session;
+      return true;
+    }
+    await ask('Login refused', body.error || 'The device refused the login.', []);
+  } catch (e) {
+    await ask('Login', 'No answer from the device. Check the connection.', []);
+  }
+  return false;
+}
+
+// A request with the login header. After a 401 (the session is gone) it logs in once more and
+// retries the same request. Returns the Response, or null when the login itself did not work.
+async function privilegedFetch(path, init) {
+  if (!sessionToken && !(await askLogin())) return null;
+  const withToken = () => ({ ...init, headers: Object.assign({}, init.headers, { 'X-Bean-Session': sessionToken }) });
+  let res = await fetch(api(path), withToken());
+  if (res.status === 401) {
+    sessionToken = null;
+    if (await askLogin())
+      res = await fetch(api(path), withToken());
+  }
+  return res;
 }
 
 /* ---------- live data over websocket ---------- */
@@ -582,10 +639,12 @@ function ask(title, text, items, yes, danger) {
 $('dlg-yes').addEventListener('click', () => $('dlg').close('yes'));
 $('dlg-no').addEventListener('click', () => $('dlg').close(''));
 
-/* -> answer of the device, or null after showing what went wrong. 400 with a list of errors is an answer */
+/* -> answer of the device, or null after showing what went wrong. 400 with a list of errors is an answer.
+   SAF-11 (FSD 485): saving, restoring and resetting settings are commands, so they need a login. */
 async function postConfig(path, body) {
   try {
-    const res = await fetch(api(path), { method: 'POST', body });
+    const res = await privilegedFetch(path, { method: 'POST', body });
+    if (!res) return null;
     const text = await res.text();
     let answer = null;
     try { answer = JSON.parse(text); } catch (e) {}
@@ -664,8 +723,9 @@ $('cfg-reset').addEventListener('click', async () => {
 $('reboot-btn').addEventListener('click', async () => {
   if (!await ask('Restart the Skybean?', 'The page comes back after a few seconds. With other WiFi settings, connect to the new network first.', [], 'Restart')) return;
   try {
-    const res = await fetch(api('/api/reboot'), { method: 'POST' });
-    if (!res.ok) ask('Not restarted', (await res.json()).error, []);
+    // SAF-11 (FSD 485): a reboot is a command, so it needs a login.
+    const res = await privilegedFetch('/api/reboot', { method: 'POST' });
+    if (res && !res.ok) { let err = 'The device refused.'; try { err = (await res.json()).error; } catch (e) {} ask('Not restarted', err, []); }
   } catch (e) {}
 });
 
@@ -758,7 +818,9 @@ async function refreshLogs() {
     btn.disabled = f.active;
     btn.addEventListener('click', async () => {
       if (!confirm(`Delete ${f.name}?`)) return;
-      await fetch(api('/api/logs?name=' + encodeURIComponent(f.name)), { method: 'DELETE' });
+      // SAF-11 (FSD 485): deleting a log file is a command, so it needs a login.
+      const res = await privilegedFetch('/api/logs?name=' + encodeURIComponent(f.name), { method: 'DELETE' });
+      if (res && !res.ok) { let err = 'The device refused.'; try { err = (await res.json()).error; } catch (e) {} ask('Not deleted', err, []); }
       refreshLogs();
     });
     del.appendChild(btn);

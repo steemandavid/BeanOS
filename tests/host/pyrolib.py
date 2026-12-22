@@ -115,6 +115,10 @@ def build():
     L.pyro_web_arm_refused_password.restype = ctypes.c_bool
     L.pyro_web_arm_refused_switch.argtypes = [ctypes.c_bool, ctypes.c_bool]
     L.pyro_web_arm_refused_switch.restype = ctypes.c_bool
+    L.pyro_web_origin_allowed.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    L.pyro_web_origin_allowed.restype = ctypes.c_bool
+    L.pyro_web_session_valid.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
+    L.pyro_web_session_valid.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -206,6 +210,25 @@ def web_arm_refused_switch(recovery_single, switch_confirmed):
     (recovery_single=True) without switch_confirmed is refused; a logger flight (False) never is."""
     L = build()
     return bool(L.pyro_web_arm_refused_switch(bool(recovery_single), bool(switch_confirmed)))
+
+
+def web_origin_allowed(origin, host):
+    """SAF-11 (FSD 485): may a command with this Origin proceed? origin=None means "no Origin
+    header" (curl, ground station) and is allowed. Otherwise the Origin must point at the same
+    host and port as host (the request's own Host header), case-insensitive."""
+    L = build()
+    o = None if origin is None else origin.encode("utf-8")
+    h = host.encode("utf-8")
+    return bool(L.pyro_web_origin_allowed(o, h))
+
+
+def web_session_valid(stored, presented, now_ms=0, expiry_ms=1000):
+    """SAF-11 (FSD 485): does the presented session match the stored one and is it not expired?
+    stored=None/"" or presented=None/"" is refused, as is now_ms >= expiry_ms."""
+    L = build()
+    s = None if stored is None else stored.encode("utf-8")
+    p = None if presented is None else presented.encode("utf-8")
+    return bool(L.pyro_web_session_valid(s, p, int(now_ms), int(expiry_ms)))
 
 
 class ArmCodeCtl:

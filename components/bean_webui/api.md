@@ -16,7 +16,7 @@ Communication is split into two pathways:
 The web UI is a **single self-contained `index.html`** (no external assets). It runs in two modes:
 
 * **Served from the device** at `http://<host>/` — API host is taken from `location.host`.
-* **Opened locally** from `file://` during development — the user enters the device's IP/hostname in the connect bar (persisted in `localStorage`). All `/api` responses carry `Access-Control-Allow-Origin: *` and `OPTIONS /api/*` answers CORS preflights, so a locally-opened page can talk to the device.
+* **Opened locally** from `file://` during development — the user enters the device's IP/hostname in the connect bar (persisted in `localStorage`). The read endpoints carry `Access-Control-Allow-Origin: *` and `OPTIONS /api/*` answers CORS preflights, so a locally-opened page can read the device. A `file://` page is a foreign page for the privileged commands (§2.0), so it can read but not arm, change settings, delete logs or reboot.
 
 ### Sensor hardware
 
@@ -31,6 +31,23 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 ---
 
 ## 2. HTTP Control API
+
+### 2.0 Login for commands (SAF-11)
+
+**SAF-11 (FSD 485):** commands that change the craft need a login, and a command that comes from a foreign page is refused. The login reuses the public WiFi password (already required to be non-default by SAF-07), so no one on the network can arm, change settings, delete logs or reboot without logging in.
+
+* **`POST /api/login`** with body `{"password": "<wifi password>"}` → `200`:
+  ```json
+  {"session": "ab12cd34ef56ab12cd34ef56ab12cd34ef56", "valid_ms": 300000}
+  ```
+  A fresh random 32-character hex token, valid for 5 minutes. One session at a time: a new login replaces the old token. The session lives in RAM only; a reboot ends it. Errors: `401 {"error":"wrong password"}`, `400` for a missing or unreadable JSON body.
+* **A logged-in request** sends the token as the header `X-Bean-Session: <token>`. A missing, wrong, or expired token is refused with `401 {"error":"login required"}`. The 5-minute window runs from the login; it is not extended on use.
+
+**Login is required for:** `POST /api/arm`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`.
+
+**Stays open:** `POST /api/disarm` (SAF-05, the safe direction) and every `GET` (status, arm code, logs, settings).
+
+**Foreign pages are refused:** a request that carries an `Origin` header must point at the same host and port it arrives on (its own `Host` header), case-insensitive; otherwise the command is refused with `403 {"error":"commands from another page are refused"}`. A request without an `Origin` header (curl, a ground station, a native app) is allowed and only needs the login. `Origin: null` (a `file://` page) counts as a foreign page. The web UI served from the device matches its own host, so its `Origin` is accepted automatically. Consequence: the local `file://` development mode can still read everything, but cannot log in or send the privileged commands.
 
 ### 2.1 Get device status
 * **Endpoint:** `GET /api/status`
@@ -72,6 +89,8 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 * **Success Response (200 OK):** the full status object (§2.1) reflecting the new state.
 * **Errors:** `409` `{"error":"reason"}` when arming is refused or not possible in this state.
 * `disarm` also works after a launch that is not confirmed yet. After a landing it makes the device ready for the next flight. In a confirmed flight it is refused.
+
+**SAF-11 (FSD 485) is checked first:** every `POST /api/arm` needs a login (§2.0) and must come from the device's own page, so a `401`/`403` refusal precedes the SAF-07, SAF-12 and SAF-09 checks below. Disarm stays open.
 
 **SAF-07 — public WiFi password must be changed (FSD 481):** arming the pyros over the web is refused while the public SoftAP password is still the factory default `skybean123`, so anyone on the network cannot arm them. A `POST /api/arm` in that state is refused with `409 {"error":"change the public WiFi password before arming the pyros"}` — the SAF-12 arm-code step is not even reached. Change `bean_webui.wifi.ap.password` in the settings first (it must be 8 to 63 characters). This gate is checked before SAF-12.
 
@@ -115,8 +134,9 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 ### 2.5.1 Delete a log
 * **Endpoint:** `DELETE /api/logs?name=<file>`
+* **Login:** required (§2.0).
 * **Success Response (200 OK):** `{"deleted":true}`
-* **Errors:** `400` invalid name, `404` no such file, `409 Conflict` `{"error":"log file is active"}` when the logger holds the file open.
+* **Errors:** `401` login required, `403` foreign page, `400` invalid name, `404` no such file, `409 Conflict` `{"error":"log file is active"}` when the logger holds the file open.
 
 ### 2.6 Settings
 The rules are in `components/bean_context/config_rules.c`, the defaults in `default.json`. Settings change only in `PRELAUNCH`; otherwise the answer is `409` `{"error":"reason"}`.
@@ -127,7 +147,7 @@ The rules are in `components/bean_context/config_rules.c`, the defaults in `defa
 * **`POST /api/config/reset`**: all defaults, including WiFi.
 * **`POST /api/config/restore[?check=1]`**: the settings from before the last save (`conf.bak`). `404` when there are none.
 
-The three `POST` requests answer `200`, or `400` when there are errors:
+The three `POST` requests need a login (§2.0) and must come from the device's own page; the two `GET`s stay open. They answer `200`, or `400` when there are errors:
 ```json
 {"ok":false,"saved":false,"restart":false,
  "errors":[{"path":"flight.launch_accel_g","text":"must be a number from 1.5 to 5"}],
@@ -151,6 +171,7 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
 
 ### 2.7 Restart
 * **Endpoint:** `POST /api/reboot`
+* **Login:** required (§2.0); a reboot is a command, so it needs a login and must come from the device's own page.
 * **Success Response (200 OK):** `{"rebooting":true}` — the device restarts ~0.5 s later. Used to apply saved WiFi settings in the field.
 
 ### 2.8 CORS preflight
@@ -159,9 +180,9 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
   ```
   Access-Control-Allow-Origin: *
   Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS
-  Access-Control-Allow-Headers: Content-Type
+  Access-Control-Allow-Headers: Content-Type, X-Bean-Session
   ```
-  Every `/api` response (including errors) also carries `Access-Control-Allow-Origin: *`.
+  Every `/api` response (including errors) also carries `Access-Control-Allow-Origin: *`, **except** the SAF-11 refusals (`401` login required, `403` foreign page), which echo the request's `Origin` back only when it matches the request's own `Host` header, so a foreign page cannot read the refusal body.
 
 ---
 

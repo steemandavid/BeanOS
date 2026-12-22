@@ -131,6 +131,20 @@ void pyro_arm_code_request(pyro_arm_code_t *s, int64_t now_ms);
 // Accept an entered code: it must be the displayed one and not expired (60 s).
 bool pyro_arm_code_ok(const pyro_arm_code_t *s, uint16_t entered, int64_t now_ms);
 
+// SAF-11 (FSD 485): mutating commands (arm, configure, update) need a login, and a command
+// coming from a foreign page is refused. Two pure checks for the web server:
+//
+// origin_allowed: the Origin header, when present, must point at the same host the request
+// arrived on (its Host header). A request without an Origin header (curl, ground station)
+// is allowed; "Origin: null" (a file:// page) is refused. The comparison is done on the
+// authority (host plus explicit port, default 80), case-insensitive.
+bool pyro_web_origin_allowed(const char *origin, const char *host);
+
+// session_valid: the presented session token must match the stored one, and the session
+// must not be expired. The compare is constant-time in the length (no early return).
+// now_ms and expiry_ms are logical times in ms.
+bool pyro_web_session_valid(const char *stored, const char *presented, int64_t now_ms, int64_t expiry_ms);
+
 void pyro_logic_init(pyro_logic_t *py);
 
 // Arm the pyro for this session with channel (0..3) and pulse_ms (SAF-04).

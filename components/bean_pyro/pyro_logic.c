@@ -1,4 +1,6 @@
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "pyro_logic.h"
 
@@ -164,6 +166,146 @@ bool pyro_arm_code_ok(const pyro_arm_code_t *s, uint16_t entered, int64_t now_ms
         return false; // expired after 60 s (a clock step back is treated as still valid)
     }
     return s->code == entered;
+}
+
+// SAF-11 (FSD 485): compare two host parts of the given lengths, case-insensitively, without
+// assuming NUL termination (the hosts are slices of header strings).
+static bool host_equals(const char *a, size_t a_len, const char *b, size_t b_len)
+{
+    if (a_len != b_len)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < a_len; i++)
+    {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z')
+        {
+            ca = (char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z')
+        {
+            cb = (char)(cb - 'A' + 'a');
+        }
+        if (ca != cb)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// SAF-11 (FSD 485): parse an authority (host, with an optional :port) out of a header value.
+// host_len_out receives the host length (without the port); port_out the port, or 80 when the
+// header had none. An IPv6 bracket, an empty host, or a bad port is rejected.
+static bool authority_parse(const char *value, size_t *host_len_out, unsigned *port_out)
+{
+    if (value == NULL || value[0] == '\0' || value[0] == '[')
+    {
+        return false;
+    }
+    size_t len = 0;
+    while (value[len] != '\0' && value[len] != ':' && value[len] != ' ' && value[len] != '/')
+    {
+        len++;
+    }
+    if (len == 0)
+    {
+        return false;
+    }
+    unsigned port = 80;
+    if (value[len] == ':')
+    {
+        char *end = NULL;
+        long p = strtol(value + len + 1, &end, 10);
+        if (end == value + len + 1 || p <= 0 || p > 65535)
+        {
+            return false;
+        }
+        port = (unsigned)p;
+    }
+    *host_len_out = len;
+    *port_out = port;
+    return true;
+}
+
+bool pyro_web_origin_allowed(const char *origin, const char *host)
+{
+    // SAF-11 (FSD 485): no Origin header (curl, the ground station, a redirect) is allowed.
+    // With an Origin, it must name the same authority the request arrived on (its Host header);
+    // a different host, a different port, or the "null" origin of a file:// page is refused.
+    if (origin == NULL || origin[0] == '\0')
+    {
+        return true;
+    }
+    const char *auth = NULL;
+    if (strncmp(origin, "http://", 7) == 0)
+    {
+        auth = origin + 7;
+    }
+    else if (strncmp(origin, "https://", 8) == 0)
+    {
+        auth = origin + 8;
+    }
+    else
+    {
+        return false; // another scheme (ftp://, ...): not our host
+    }
+    // The Origin is a bare authority; a '/' (a path) or an '@' (credentials) makes it not one.
+    size_t auth_len = strlen(auth);
+    if (memchr(auth, '/', auth_len) != NULL)
+    {
+        return false;
+    }
+    if (memchr(auth, '@', auth_len) != NULL)
+    {
+        return false;
+    }
+    size_t a_host_len = 0;
+    unsigned a_port = 80;
+    size_t b_host_len = 0;
+    unsigned b_port = 80;
+    if (!authority_parse(auth, &a_host_len, &a_port))
+    {
+        return false;
+    }
+    if (!authority_parse(host, &b_host_len, &b_port))
+    {
+        return false; // no usable Host header: a command that carries an Origin cannot be verified
+    }
+    if (a_port != b_port)
+    {
+        return false;
+    }
+    return host_equals(auth, a_host_len, host, b_host_len);
+}
+
+bool pyro_web_session_valid(const char *stored, const char *presented, int64_t now_ms, int64_t expiry_ms)
+{
+    // SAF-11 (FSD 485): a stored (non-empty) session must be presented, and not expired.
+    if (stored == NULL || stored[0] == '\0')
+    {
+        return false;
+    }
+    if (presented == NULL || presented[0] == '\0')
+    {
+        return false;
+    }
+    if (now_ms >= expiry_ms)
+    {
+        return false; // the session is over
+    }
+    size_t stored_len = strlen(stored);
+    size_t presented_len = strlen(presented);
+    unsigned diff = 0;
+    size_t min_len = stored_len < presented_len ? stored_len : presented_len;
+    for (size_t i = 0; i < min_len; i++)
+    {
+        diff |= (unsigned)(unsigned char)stored[i] ^ (unsigned)(unsigned char)presented[i];
+    }
+    diff |= (stored_len == presented_len) ? 0u : 1u;
+    return diff == 0u;
 }
 
 pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
