@@ -96,6 +96,12 @@ bool pyro_disarm_hold_sample(pyro_disarm_hold_t *s, bool tilted_still, uint32_t 
 #define PYRO_ARM_MAX_TILT_DEG 20.0f
 bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg);
 
+// SAF-07 (FSD 481): arming the pyros over the web needs the public access-point password
+// changed away from the factory default, or anyone on the network could arm them.
+// "Weigering met skybean123." Returns true when the web arm must be refused.
+#define PYRO_AP_PASSWORD_DEFAULT "skybean123"
+bool pyro_web_arm_refused_password(const char *ap_password);
+
 // SAF-12 (FSD 486): arming the pyros from the ground needs a 4-digit code the craft displays,
 // valid for 60 s. "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05).
 #define PYRO_ARM_CODE_TTL_MS 60000

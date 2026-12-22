@@ -156,6 +156,20 @@ static bool read_arm_code(httpd_req_t *req, uint16_t *code)
 
 static esp_err_t h_arm(httpd_req_t *req)
 {
+    // SAF-07 (FSD 481): a web arm of the pyros is refused while the public AP password is still
+    // the factory default ("Weigering met skybean123"). A logger flight has no pyros, so
+    // bean_flight_web_arm_allowed passes and the arm stays one-click.
+    const char *ap_password = NULL;
+    const cJSON *ap         = config_find(config_store_get(), "bean_webui.wifi.ap.password");
+    if (ap != NULL && cJSON_IsString(ap) && ap->valuestring != NULL)
+    {
+        ap_password = ap->valuestring;
+    }
+    if (!bean_flight_web_arm_allowed(ap_password))
+    {
+        return send_conflict(req, "change the public WiFi password before arming the pyros");
+    }
+
     // SAF-12 (FSD 486): a pyro arm needs the displayed, unexpired code. A logger flight has no
     // pyros, so bean_flight_arm_code_ok passes with no code and this stays one-click.
     uint16_t code    = 0;

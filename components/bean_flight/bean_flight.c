@@ -836,6 +836,16 @@ bool bean_flight_arm_code_ok(uint16_t code)
     return ok;
 }
 
+// SAF-07 (FSD 481): a web arm of a pyro flight is refused while the public AP password is still
+// the factory default. "Weigering met skybean123". A logger flight has no pyros, so it always passes.
+bool bean_flight_web_arm_allowed(const char *ap_password)
+{
+    taskENTER_CRITICAL(&lock);
+    bool ok = !settings.recovery_single || !pyro_web_arm_refused_password(ap_password);
+    taskEXIT_CRITICAL(&lock);
+    return ok;
+}
+
 // Slow checks and automatic arming
 static void service_task(void *arg)
 {

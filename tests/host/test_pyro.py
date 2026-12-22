@@ -288,6 +288,30 @@ class Fl16ArmTiltRefused(unittest.TestCase):
         self.assertTrue(arm_tilt_refused(True, MAX_ARM_TILT_DEG + 0.1))
 
 
+class Saaf07Password(unittest.TestCase):
+    """SAF-07 (FSD 481): a web arm of the pyros needs the public AP password changed from the
+    factory default. "Weigering met skybean123." A changed password is accepted."""
+
+    def test_factory_default_refused(self):
+        self.assertTrue(web_arm_refused_password(AP_PASSWORD_DEFAULT))
+
+    def test_empty_refused(self):
+        # An empty password is an open AP, at least as insecure as the default.
+        self.assertTrue(web_arm_refused_password(""))
+
+    def test_none_refused(self):
+        # A missing password (open AP) is refused, not treated as changed.
+        self.assertTrue(web_arm_refused_password(None))
+
+    def test_changed_password_allowed(self):
+        self.assertFalse(web_arm_refused_password("hunter2-secret-pass"))
+
+    def test_default_like_but_not_exact_allowed(self):
+        # Near the default but different: this is a deliberate change, so it is allowed.
+        self.assertFalse(web_arm_refused_password("skybean1234"))
+        self.assertFalse(web_arm_refused_password("skybean124"))
+
+
 class Saaf12ArmCode(unittest.TestCase):
     """SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays, valid 60 s.
     "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05)."""

@@ -21,6 +21,7 @@ DISARM_TILT_DEG = 45.0  # SAF-10: laid down means more than this from vertical (
 ARM_CODE_TTL_MS = 60000  # SAF-12: a displayed arm code is valid for 60 s (FSD 486)
 ARM_CODE_MIN = 1000  # SAF-12: 4-digit codes are 1000..9999
 ARM_CODE_RANGE = 9000
+AP_PASSWORD_DEFAULT = "skybean123"  # SAF-07: the factory AP password that must be changed (FSD 481)
 
 _lib = None
 
@@ -110,6 +111,8 @@ def build():
     L.pyro_arm_code_request.argtypes = [ctypes.POINTER(ArmCode), ctypes.c_int64]
     L.pyro_arm_code_ok.argtypes = [ctypes.POINTER(ArmCode), ctypes.c_uint16, ctypes.c_int64]
     L.pyro_arm_code_ok.restype = ctypes.c_bool
+    L.pyro_web_arm_refused_password.argtypes = [ctypes.c_char_p]
+    L.pyro_web_arm_refused_password.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -186,6 +189,14 @@ def arm_tilt_refused(recovery_single, tilt_deg):
     """FL-16 (FSD 264): is arming refused for tilt? Pyro flights yes beyond 20 deg; loggers never."""
     L = build()
     return bool(L.pyro_arm_tilt_refused(bool(recovery_single), tilt_deg))
+
+
+def web_arm_refused_password(ap_password):
+    """SAF-07 (FSD 481): is a web arm refused for the AP password? Default skybean123 (or
+    empty/None) refused; a changed password allowed."""
+    L = build()
+    c_bytes = None if ap_password is None else ap_password.encode("utf-8")
+    return bool(L.pyro_web_arm_refused_password(c_bytes))
 
 
 class ArmCodeCtl:

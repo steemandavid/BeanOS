@@ -51,6 +51,10 @@ esp_err_t bean_flight_disarm(const char *who);
 void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms);
 bool bean_flight_arm_code_ok(uint16_t code);
 
+// SAF-07 (FSD 481): a web arm of the pyros needs the public AP password changed from the factory
+// default. Returns true when the arm is allowed. A logger flight has no pyros, so it always passes.
+bool bean_flight_web_arm_allowed(const char *ap_password);
+
 void bean_flight_get_status(bean_flight_status_t *status);
 bool bean_flight_in_flight(flight_state_t state); // flight confirmed and not landed
 void bean_flight_problem_text(uint32_t problems, char *text, size_t size);

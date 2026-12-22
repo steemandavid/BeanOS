@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "pyro_logic.h"
 
 void pyro_logic_init(pyro_logic_t *py)
@@ -94,6 +96,18 @@ bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg)
     // FL-16 (FSD 264): a parachute flight (pyros) may only be armed while the craft is upright.
     // "De logger waarschuwt alleen": a logger flight is never refused for tilt.
     return recovery_single && tilt_deg > PYRO_ARM_MAX_TILT_DEG;
+}
+
+bool pyro_web_arm_refused_password(const char *ap_password)
+{
+    // SAF-07 (FSD 481): while the public AP password is still the factory default, anyone on the
+    // network could arm the pyros, so a web arm is refused. "Weigering met skybean123".
+    // A NULL or empty password (an open AP) is at least as insecure, so refuse that too.
+    if (ap_password == NULL || ap_password[0] == '\0')
+    {
+        return true;
+    }
+    return strcmp(ap_password, PYRO_AP_PASSWORD_DEFAULT) == 0;
 }
 
 static uint32_t arm_code_rng;
