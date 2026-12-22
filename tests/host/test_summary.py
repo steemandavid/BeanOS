@@ -18,7 +18,13 @@ class Recording(Flight):
             s.rec.append((t, get()))
         if e and e[1] == STATE and e[3] == LAUNCH: s.t_launch = t-.2
         return e
+    def keep(s, t): L.log_reset(4096); L.log_put_flight(round(t*1e4), s.p, 1, 0); s.rec.append((t, get()))
     def file(s): return head(s.get()["ground"], round(s.t_launch*1e4)) + b"".join(b for t, b in s.rec if t > s.t_launch-3)
+
+def dual_flight(n, seed=3, sink=8.):
+    """Dual deploy: DROGUE at the highest point, MAIN below 100 m"""
+    F = Recording(1); F.dual(); f = lambda t, tap, F, x: F.get()["state"] == DROGUE and F.get()["h"] < 100 and F.enter_main(t+20) and F.keep(t+20)
+    return test_simulated.run(test_simulated.ROCKETS[n], seed, sink=sink, F=F, fault=f)
 
 def both(s, b):
     o = (ctypes.c_double*7)(); r = [dict(zip(K, o)) if L.log_summary(b, len(b), c, o) else None for c in (1, 2048)]; s.assertEqual(r[0], r[1]); c, p = r[0], flightlog.summary(b)
@@ -32,6 +38,10 @@ class Summary(unittest.TestCase):
             for sink in (5., 14.) if n != "K" else (20.,):                # K from 9.5 km at 5 m/s takes longer than the log
                 F = test_simulated.run(p, 3, sink=sink, F=Recording(1)); c = both(s, F.file()); m = (n, sink, c, F.top, F.tap-F.t_launch, F.land-F.t_launch); s.assertTrue(c["landed"], m)
                 s.assertLess(abs(c["max_height_m"]-F.top), max(4, .06*F.top), m); s.assertLess(abs(c["apogee_s"]-(F.tap-F.t_launch)), .7, m); s.assertLess(abs(c["landing_speed_ms"]-sink), .1*sink, m); s.assertLess(abs(c["duration_s"]-(F.land-F.t_launch)), 1, m)
+    def test_dual_deploy(s):                                             # WEB-03 with DROGUE and MAIN in place of DESCENT
+        for n in ("F", "H", "J"):
+            F = dual_flight(n); b = F.file(); c = both(s, b); m = (n, c, F.events, F.top, F.tap-F.t_launch, F.land-F.t_launch); s.assertIn(DROGUE, [e[3] for e in F.events], m); s.assertNotIn(DESCENT, [e[3] for e in F.events], m); s.assertIsNotNone(F.at(MAIN), m)
+            s.assertTrue(c["landed"], m); s.assertLess(abs(c["max_height_m"]-F.top), max(4, .06*F.top), m); s.assertLess(abs(c["apogee_s"]-(F.tap-F.t_launch)), .7, m); s.assertLess(abs(c["landing_speed_ms"]-8), .8, m); s.assertLess(abs(c["duration_s"]-(F.land-F.t_launch)), 1, m)
     def test_acceleration(s):
         F = test_simulated.run(test_simulated.ROCKETS["H"], F=Recording(1)); b = F.file(); t0 = round(F.t_launch*1e4); end = round(F.at(0, BURNOUT)[0]*1e4)
         want = max(math.sqrt(sum((x*LSB)**2 for x in struct.unpack_from("<3h", r, 5))) for t, k, r in flightlog.records(b) if t == "I" and t0 <= k <= end); s.assertAlmostEqual(both(s, b)["max_accel_ms2"], want, 2); s.assertFalse(both(s, b)["accel_limited"])

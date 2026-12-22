@@ -3,6 +3,8 @@ SkyBean settings (conf.json)
 The web page is the easiest way to change them. You can also edit conf.json with any text editor and restart the
 device. Keep the quotes, commas and braces as they are.
 A value outside its range is replaced by the default. A file that cannot be read is kept as conf.bad.
+After that, or after a wrong recovery or channel value, the parachutes cannot be armed until you save the settings on
+the web page. The file conf.chk remembers this.
 conf.bak holds the settings from before the last change. Remove conf.json to get all defaults.
 This text is written by the device.
 
@@ -47,6 +49,6 @@ bean_webui
 bean_battery
   low_voltage_v       LED 2 turns yellow at this voltage. 3.0 to 4.2. Default 3.5
   critical_voltage_v  LED 2 turns red at this voltage. 3.0 to 4.2. Default 3.3.
-                      Not higher than low_voltage_v
+                      Must be lower than low_voltage_v
   shutdown_delay_s    Seconds before switching off when the battery is critical and the
                       flight has not started. 5 to 60. Default 20

@@ -74,6 +74,7 @@ char *cfg_update(const char *current, const char *defaults, const char *incoming
     cJSON *o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "ok", config_update(c, d, i, fix, &u));
     cJSON_AddBoolToObject(o, "restart", u.restart);
+    cJSON_AddBoolToObject(o, "review", u.review);
     cJSON_AddItemToObject(o, "config", cJSON_Duplicate(u.config, 1));
     cJSON_AddItemToObject(o, "errors", cJSON_Duplicate(u.errors, 1));
     cJSON_AddItemToObject(o, "changes", cJSON_Duplicate(u.changes, 1));
@@ -130,6 +131,35 @@ char *cfg_load(const char *directory, int *result)
     cut      = 0;
     *result  = (int)config_file_load(directory, &c);
     return text_of(c);
+}
+
+int cfg_review(const char *directory, int clear)
+{
+    cut = 0;
+    if (clear)
+    {
+        config_file_clear_review(directory);
+    }
+    return config_file_needs_review(directory);
+}
+
+// Loading with a power cut. 1 = finished
+int cfg_load_cut(const char *directory, int cut_at)
+{
+    static cJSON *c;
+    static int done;
+    c    = NULL;
+    done = 0;
+    cut  = cut_at;
+    op   = 0;
+    if (setjmp(off) == 0)
+    {
+        config_file_load(directory, &c);
+        done = 1;
+    }
+    cut = 0;
+    cJSON_Delete(c);
+    return done;
 }
 
 char *cfg_previous(const char *directory)

@@ -3,11 +3,44 @@
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
+#include "msc_storage.h" // private header of esp_tinyusb, for the storage functions
+#include "safe_sector.h"
+#include "storage_safe.h"
 
 static const char *TAG = "BEAN_STORAGE_USB";
 
 static bool usb_msc_enabled = false;
 static tinyusb_msc_storage_handle_t storage_handle;
+
+// esp_tinyusb writes straight to the flash. Unplugging during an update of the file list would then lose the list
+// (FSD 5.4). The linker sends its request for the storage functions here (--wrap in CMakeLists.txt), so that writes
+// from the PC go through the journal too
+static storage_medium_t journalled;
+static esp_err_t (*direct_write)(uint32_t lba, uint32_t offset, size_t size, const void *data);
+
+static esp_err_t write_sectors(uint32_t lba, uint32_t offset, size_t size, const void *data)
+{
+    if (!storage_safe_journal_ok() || offset != 0 || size % SAFE_SECTOR_SIZE != 0)
+    { // no file system or journal to protect
+        return direct_write(lba, offset, size, data);
+    }
+    return storage_safe_write(lba, data, size / SAFE_SECTOR_SIZE) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t __real_storage_spiflash_open_medium(wl_handle_t wl_handle, const storage_medium_t **medium);
+esp_err_t __wrap_storage_spiflash_open_medium(wl_handle_t wl_handle, const storage_medium_t **medium)
+{
+    const storage_medium_t *original;
+    esp_err_t err = __real_storage_spiflash_open_medium(wl_handle, &original);
+    if (err == ESP_OK)
+    {
+        memcpy(&journalled, original, sizeof(journalled)); // it has a const member
+        direct_write     = original->write;
+        journalled.write = write_sectors;
+        *medium          = &journalled;
+    }
+    return err;
+}
 
 // USB MSC mount changed callback
 static void storage_mount_changed_cb(tinyusb_msc_storage_handle_t handle, tinyusb_msc_event_t *event, void *arg)
@@ -27,7 +60,7 @@ static void storage_mount_changed_cb(tinyusb_msc_storage_handle_t handle, tinyus
         ESP_LOGW(TAG, "Storage mount transition failed");
         break;
     case TINYUSB_MSC_EVENT_FORMAT_REQUIRED:
-        ESP_LOGW(TAG, "Storage requires FAT formatting");
+        ESP_LOGE(TAG, "No readable file system. Nothing was formatted: repair it on a PC after a restart");
         break;
     case TINYUSB_MSC_EVENT_FORMAT_FAILED:
         ESP_LOGW(TAG, "Storage format failed");
@@ -50,7 +83,8 @@ esp_err_t bean_storage_usb_init(wl_handle_t s_wl_handle)
         .mount_point                          = TINYUSB_MSC_STORAGE_MOUNT_USB,
         .fat_fs.base_path                     = STORAGE_BASE_PATH,
         .fat_fs.config.max_files              = 5,
-        .fat_fs.config.format_if_mount_failed = false,
+        .fat_fs.config.format_if_mount_failed = false, // esp_tinyusb ignores this one, do_not_format counts
+        .fat_fs.do_not_format                 = true, // LOG-06: also after an eject. Damaged files may be recoverable
         .fat_fs.config.allocation_unit_size   = CONFIG_WL_SECTOR_SIZE,
     };
 

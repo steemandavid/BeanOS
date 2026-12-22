@@ -54,6 +54,40 @@ static cJSON *read_config(const char *path, bool *exists)
     return json;
 }
 
+bool config_file_needs_review(const char *directory)
+{
+    char path[MAX_PATH];
+    return access(full(path, directory, "conf.chk"), F_OK) == 0;
+}
+
+bool config_file_set_review(const char *directory)
+{
+    static const char text[] = "Settings were repaired. Check them and save them on the web page before arming a "
+                               "parachute.\n";
+    char path[MAX_PATH];
+    if (config_file_needs_review(directory))
+    {
+        return true;
+    }
+    FILE *f = fopen(full(path, directory, "conf.chk"), "wb");
+    if (f == NULL)
+    {
+        return false;
+    }
+    fwrite(text, 1, sizeof(text) - 1, f); // the file itself is the mark, so the text may fail
+    fclose(f);
+    return config_file_needs_review(directory);
+}
+
+void config_file_clear_review(const char *directory)
+{
+    char path[MAX_PATH];
+    if (config_file_needs_review(directory))
+    {
+        unlink(full(path, directory, "conf.chk"));
+    }
+}
+
 config_file_result_t config_file_load(const char *directory, cJSON **config)
 {
     char path[MAX_PATH], other[MAX_PATH];
@@ -74,7 +108,11 @@ config_file_result_t config_file_load(const char *directory, cJSON **config)
         return CONFIG_FILE_OK;
     }
     if (*config == NULL)
-    { // CFG-03: keep it for the user
+    { // CFG-03: keep it for the user. The mark first: after a power loss conf.json is only missing, not damaged
+        if (!config_file_set_review(directory))
+        {
+            return CONFIG_FILE_DAMAGED;
+        }
         full(other, directory, "conf.bad");
         unlink(other);
         rename(path, other);

@@ -30,7 +30,7 @@ class Rules(unittest.TestCase):
         for p, L in bad.items():
             for v in L: s.assertEqual(paths(update({**V, **at(p, v)})), [p], v)
     def test_voltages_together(s):
-        s.assertFalse(update({**V, "bean_battery": {"low_voltage_v": 3.4, "critical_voltage_v": 3.6}})["ok"]); s.assertTrue(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.6}})["ok"])
+        s.assertFalse(update({**V, "bean_battery": {"low_voltage_v": 3.4, "critical_voltage_v": 3.6}})["ok"]); s.assertEqual(paths(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.6}})), ["bean_battery.critical_voltage_v"]); s.assertTrue(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.59}})["ok"])   # FSD 7.2: lower
         s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.1}}, fix=True)["config"], DEFAULTS)
     def test_arm_pyros_needs_a_parachute(s):                              # SAF-06
         s.assertFalse(update({**V, "flight": {"auto_arm_pyros": True}})["ok"]); s.assertTrue(update({**V, "flight": {"auto_arm_pyros": True, "recovery": "single"}})["ok"])
@@ -53,6 +53,12 @@ class Rules(unittest.TestCase):
         for bad in (0, 1, "true", None, "false"):
             s.assertEqual(paths(update({**V, "flight": {"fl17": bad}})), ["flight.fl17"], bad)
         s.assertFalse(update({**V, "flight": {"fl17": True}})["restart"])    # no restart needed
+    def test_bad_pyro_values_need_a_review(s):                           # CFG-03
+        many = {"k%d" % i: {} for i in range(40)}
+        for f in ({"recovery": "Single"}, {"recovery": None}, {"apogee_channel": 4}, {"main_channel": -1}, {"main_channel": "1"}, {"recovery": "dual", "main_channel": 0}, 5):
+            u = update({**V, "flight": f}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"], f)
+        s.assertTrue(update({"bean_webui": 1, **{p.split(".")[0]: 1 for p in RULES}, "flight": {**{"launch_accel_g": 99}, "recovery": 1}}, fix=True)["review"])
+        for f in ({}, {"recovery": "dual"}, {"launch_accel_g": 99}, {"pulse_ms": 1}, many): s.assertFalse(update({**V, "flight": f}, fix=True)["review"], f)
     def test_bad_text(s):                                                # CFG-03
         for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
         s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})
@@ -84,7 +90,13 @@ class OlderFiles(unittest.TestCase):                                     # CFG-1
         old = json.loads(read("tests", "host", "data", "conf_v1.json")); old["bean_battery"] = {"low_voltage": 3.65, "critical_voltage": 3.45}; old["bean_webui"]["wifi"]["sta"] = {"ssid": "Home", "password": "home-secret-2"}
         for fix in (True, False):
             u = update(old, fix=fix); c = u["config"]; s.assertTrue(u["ok"]); s.assertEqual(c["bean_battery"], {"low_voltage_v": 3.65, "critical_voltage_v": 3.45, "shutdown_delay_s": 20}); s.assertEqual(c["bean_webui"]["wifi"]["sta"]["password"], "home-secret-2")
-            s.assertEqual((c["config_version"], len(u["notes"]), u["errors"]), (3, 2, []))
+            s.assertEqual((c["config_version"], len(u["notes"]), u["errors"]), (3, 3 if fix else 2, [])); s.assertFalse(u["review"])
+    def test_second_version(s):
+        old = json.loads(read("tests", "host", "data", "conf_v2.json")); new = sorted(set(leaves(DEFAULTS))-set(leaves(old))); s.assertIn("flight.recovery", new)
+        for fix in (True, False):
+            u = update(old, fix=fix); c = leaves(u["config"]); s.assertTrue(u["ok"]); s.assertEqual((c["config_version"], c["flight.launch_accel_g"], c["bean_battery.low_voltage_v"]), (3, 2.5, 3.6)); s.assertFalse(u["review"])
+            s.assertEqual(len(u["notes"]), 1); s.assertTrue(u["notes"][0].startswith("new settings: ")); s.assertEqual(sorted(u["notes"][0][14:].split(", ")), new); s.assertTrue(all(c[k] == leaves(DEFAULTS)[k] for k in new))
+        s.assertEqual(update(u["config"], fix=True)["notes"], [])
     def test_original_beanos(s):
         old = json.loads(read("tests", "host", "data", "conf_upstream.json")); old["bean_webui"]["wifi"]["sta"]["ssid"] = "Home"
         for fix in (True, False): u = update(old, fix=fix); s.assertTrue(u["ok"], u["errors"]); s.assertEqual(u["config"]["bean_webui"]["wifi"]["sta"]["ssid"], "Home"); s.assertTrue(any("bean_core" in n for n in u["notes"])); s.assertEqual(set(leaves(u["config"])), set(leaves(DEFAULTS)))
@@ -110,6 +122,15 @@ class Saving(unittest.TestCase):                                         # CFG-1
     def test_damaged_file_is_kept(s):                                    # CFG-03
         for b in (b"", b'{"flight": {', b"x"*20000):
             save(s.d, MINE); s.put("conf.json", b); s.assertEqual(load(s.d), (DAMAGED, None)); s.assertEqual(Path(s.f("conf.bad")).read_bytes(), b); s.assertEqual(load(s.d), (MISSING, None))
+    def test_review_mark(s):                                             # CFG-03
+        save(s.d, MINE); s.assertFalse(review(s.d)); s.put("conf.json", b"{"); load(s.d); s.assertTrue(review(s.d))
+        save(s.d, DEFAULTS); s.assertEqual(load(s.d), (OK, DEFAULTS)); s.assertTrue(review(s.d)); s.assertFalse(review(s.d, clear=True)); s.assertFalse(review(s.d))
+    def test_review_mark_survives_power_loss(s):
+        for cut in range(1, 99):
+            for x in os.listdir(s.d): os.unlink(s.f(x))
+            save(s.d, MINE); s.put("conf.json", b"{"); done = load_cut(s.d, cut); got = load(s.d)[0]; s.assertTrue(review(s.d), (cut, got))
+            if done: break
+        s.assertGreater(cut, 3)
     def test_removed_file_gives_defaults(s): save(s.d, MINE); save(s.d, MINE); os.unlink(s.f("conf.json")); s.assertEqual(load(s.d), (MISSING, None))
     def test_windows_editor(s): s.put("conf.json", b"\xef\xbb\xbf" + json.dumps(MINE, indent=1).replace("\n", "\r\n").encode()); s.assertEqual(load(s.d), (OK, MINE))
     def test_no_space(s): s.assertEqual(save(s.f("missing"), MINE)[0], 0)

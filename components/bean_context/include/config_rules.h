@@ -15,6 +15,7 @@ typedef struct
     cJSON *changes; // [{path, from, to}], only {path} for a password
     cJSON *notes; // [text], about older files
     bool restart; // a change works after a restart
+    bool review; // CFG-03: a recovery or channel value was wrong, so the user must check it before a pyro is armed
 } config_update_t;
 
 // NULL when the text is not a JSON object. Also refuses deep nesting and very long lists,

@@ -404,7 +404,7 @@ static void summary_record(const uint8_t *r, void *arg)
         else if (r[5] == FLIGHT_EVENT_STATE)
         {
             s->state = r[7];
-            if (s->state == FLIGHT_STATE_DESCENT && up)
+            if ((s->state == FLIGHT_STATE_DESCENT || s->state == FLIGHT_STATE_DROGUE) && up) // DROGUE: dual deploy
             {
                 highest(s, t, (int32_t)get32(r + 9) / 100.0f);
                 s->apogee = t > 0 ? (size_t)(t / BLOCK_TICKS) + 1 : 0;

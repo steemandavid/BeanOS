@@ -16,7 +16,8 @@ static cJSON *defaults;
 static config_live_t live;
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static bool restart_needed;
-static char warnings[400];
+static volatile bool needs_review;
+static char warnings[800];
 
 const cJSON *config_store_get(void)
 {
@@ -68,6 +69,16 @@ void config_store_add_warning(const char *text)
     snprintf(warnings + n, sizeof(warnings) - n, "%s%s", n > 0 ? "; " : "", text);
 }
 
+bool config_store_needs_review(void)
+{
+    return needs_review;
+}
+
+void config_store_set_needs_review(void)
+{
+    needs_review = true;
+}
+
 bool config_store_load(const cJSON *stored)
 {
     config_update_t update;
@@ -89,6 +100,10 @@ bool config_store_load(const cJSON *stored)
         {
             config_store_add_warning(item->valuestring);
         }
+        if (update.review)
+        {
+            needs_review = true;
+        }
         cJSON_Delete(config);
         config        = update.config;
         update.config = NULL;
@@ -105,6 +120,7 @@ void config_store_replace(config_update_t *update)
     config         = update->config;
     update->config = NULL;
     restart_needed |= update->restart;
+    needs_review = false;
     warnings[0] = '\0'; // the user has seen and checked the settings
     update_live();
 }

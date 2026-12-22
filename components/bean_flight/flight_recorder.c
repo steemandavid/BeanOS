@@ -20,7 +20,11 @@
 #define PAGE_SIZE      256
 #define FLUSH_US       250000 // LOG-05: at most the last second may be lost
 #define KEEP_FREE_KB   48 // for conf.json and events.txt
-#define NOTE_SIZE      96
+#define SLOW_RESERVE   (110 * 1024) // file space kept for slow logging, about 2 min. At most half of the file
+#define SLOW_BARO      1000 // ticks between barometer records in slow logging, 10 Hz
+#define HEADER_TRIES   5
+#define NOTES_RETRY_US 5000000
+#define NOTE_SIZE      128
 #define EVENTS_MAX     (64 * 1024)
 #define EVENTS_PATH    STORAGE_BASE_PATH "/events.txt"
 #define EVENTS_OLDPATH STORAGE_BASE_PATH "/events.old"
@@ -33,15 +37,35 @@ static bool recording, finishing, want_file;
 static bool skip_recovery;
 static flog_header_t next_header;
 static recorder_stats_t stats;
+static uint32_t unwritten; // records that left the ring but did not reach the flash
+static uint32_t last_imu, last_baro; // times of the last kept records while thinning
 
 static TaskHandle_t task;
 static QueueHandle_t notes;
 static char active_name[24]; // written by the recorder task under the lock
 
+// Under the lock. A sample that is left out here is not a loss: it is the slow rate
+static bool too_soon(const uint8_t *record)
+{
+    if (!stats.thinned || !recording || (record[0] != FLOG_IMU && record[0] != FLOG_BARO))
+    {
+        return false;
+    }
+    uint32_t time = (uint32_t)record[1] | (uint32_t)record[2] << 8 | (uint32_t)record[3] << 16 | (uint32_t)record[4] << 24;
+    uint32_t *last = record[0] == FLOG_IMU ? &last_imu : &last_baro;
+    uint32_t step  = record[0] == FLOG_BARO ? SLOW_BARO : 1000000 / FLOG_TICK_US / (next_header.slow_hz > 0 ? next_header.slow_hz : 25);
+    if (time - *last < step - step / 8) // some room for uneven sample times
+    {
+        return true;
+    }
+    *last = time;
+    return false;
+}
+
 void recorder_put(const uint8_t *record, size_t length)
 {
     taskENTER_CRITICAL(&lock);
-    if (ring.data != NULL && !finishing)
+    if (ring.data != NULL && !finishing && !too_soon(record))
     {
         flog_ring_put(&ring, record, length, !recording);
         if (recording && ring.used > stats.highest_fill)
@@ -57,6 +81,8 @@ static void empty(bool reserve)
     taskENTER_CRITICAL(&lock);
     recording = finishing = false;
     want_file             = reserve;
+    stats.write_failed = stats.thinned = false;
+    unwritten                          = 0;
     flog_ring_reset(&ring);
     taskEXIT_CRITICAL(&lock);
 }
@@ -79,7 +105,6 @@ void recorder_start(const flog_header_t *header, uint32_t oldest_time)
     recording = want_file = true;
     finishing             = false;
     stats.highest_fill    = ring.used;
-    stats.write_failed    = false;
     taskEXIT_CRITICAL(&lock);
 }
 
@@ -87,6 +112,13 @@ void recorder_finish(void)
 {
     taskENTER_CRITICAL(&lock);
     finishing = recording;
+    taskEXIT_CRITICAL(&lock);
+}
+
+static void lose_notes(uint32_t n)
+{
+    taskENTER_CRITICAL(&lock);
+    stats.lost_notes += n;
     taskEXIT_CRITICAL(&lock);
 }
 
@@ -98,9 +130,9 @@ void recorder_note(const char *format, ...)
     va_start(args, format);
     vsnprintf(line + n, sizeof(line) - n, format, args);
     va_end(args);
-    if (notes != NULL)
+    if (notes == NULL || xQueueSend(notes, line, 0) != pdTRUE)
     {
-        xQueueSend(notes, line, 0);
+        lose_notes(1);
     }
 }
 
@@ -108,7 +140,7 @@ void recorder_get_stats(recorder_stats_t *out)
 {
     taskENTER_CRITICAL(&lock);
     *out         = stats;
-    out->dropped = ring.dropped;
+    out->dropped = ring.dropped + unwritten;
     taskEXIT_CRITICAL(&lock);
 }
 
@@ -156,8 +188,10 @@ static int next_number(void)
 
 static void write_notes(void)
 {
+    static int64_t retry_at;
+    static uint32_t reported; // lost lines that events.txt mentions
     char line[NOTE_SIZE];
-    if (uxQueueMessagesWaiting(notes) == 0)
+    if (uxQueueMessagesWaiting(notes) == 0 || esp_timer_get_time() < retry_at)
     {
         return;
     }
@@ -167,17 +201,34 @@ static void write_notes(void)
         unlink(EVENTS_OLDPATH);
         rename(EVENTS_PATH, EVENTS_OLDPATH);
     }
-    FILE *f = fopen(EVENTS_PATH, "a");
-    while (xQueueReceive(notes, line, 0) == pdTRUE)
+    FILE *f          = fopen(EVENTS_PATH, "a");
+    uint32_t written = 0;
+    bool ok          = f != NULL;
+    if (ok && reported != stats.lost_notes)
     {
-        if (f != NULL)
+        uint32_t lost = stats.lost_notes;
+        ok            = fprintf(f, "%lu earlier lines are missing here\n", (unsigned long)(lost - reported)) > 0 && fflush(f) == 0;
+        reported      = ok ? lost : reported;
+    }
+    // A line leaves the queue only after it was written. With a full flash the queue fills up and counts the rest
+    while (ok && xQueuePeek(notes, line, 0) == pdTRUE)
+    {
+        ok = fprintf(f, "%s\n", line) > 0 && fflush(f) == 0;
+        if (ok)
         {
-            fprintf(f, "%s\n", line);
+            xQueueReceive(notes, line, 0);
+            written++;
         }
     }
-    if (f != NULL)
+    if (f != NULL && fclose(f) != 0)
     {
-        fclose(f);
+        ok = false;
+        lose_notes(written);
+    }
+    if (!ok)
+    {
+        ESP_LOGE(TAG, "Cannot write to events.txt, %lu lines lost so far", (unsigned long)stats.lost_notes);
+        retry_at = esp_timer_get_time() + NOTES_RETRY_US;
     }
 }
 
@@ -282,34 +333,84 @@ static bool reserve_file(int *number)
     return false;
 }
 
+static uint32_t session; // of the ring, as the recorder task knows it
+
 static void set_failed(void)
 {
     taskENTER_CRITICAL(&lock);
-    stats.write_failed = true;
+    if (session == ring.session) // not for the next flight
+    {
+        stats.write_failed = true;
+    }
     taskEXIT_CRITICAL(&lock);
 }
 
-static bool append(const uint8_t *data, size_t length)
+// Counts the records that start in data. The ring gives whole records one after the other, cut at any place
+static uint32_t count_records(const uint8_t *data, size_t length, size_t *rest)
 {
+    uint32_t n = 0;
+    size_t at  = *rest;
+    while (at < length)
+    {
+        size_t size = flog_record_size(data[at]);
+        at += size > 0 ? size : 1;
+        n++;
+    }
+    *rest = at - length;
+    return n;
+}
+
+static void add_unwritten(uint32_t records)
+{
+    taskENTER_CRITICAL(&lock);
+    if (session == ring.session)
+    {
+        unwritten += records;
+    }
+    taskEXIT_CRITICAL(&lock);
+}
+
+// LOG-07: keep the last part of the file for slow logging
+static void check_space(void)
+{
+    size_t size = log_file.count * STORAGE_LOG_SECTOR;
+    size_t keep = size / 2 < SLOW_RESERVE ? size / 2 : SLOW_RESERVE;
+    taskENTER_CRITICAL(&lock);
+    bool now = session == ring.session && !stats.thinned && log_file.length + ring.used + keep > size;
+    if (now)
+    {
+        stats.thinned = true;
+    }
+    taskEXIT_CRITICAL(&lock);
+    if (now)
+    {
+        ESP_LOGW(TAG, "%s is nearly full, slow logging from here", log_file.name);
+    }
+}
+
+static esp_err_t append(const uint8_t *data, size_t length)
+{
+    uint32_t skipped = log_file.skipped;
     int64_t start = esp_timer_get_time();
     esp_err_t err = storage_log_append(&log_file, data, length);
     uint32_t ms   = (uint32_t)((esp_timer_get_time() - start) / 1000);
     taskENTER_CRITICAL(&lock);
     stats.longest_write_ms = ms > stats.longest_write_ms ? ms : stats.longest_write_ms;
     taskEXIT_CRITICAL(&lock);
-    if (err != ESP_OK)
+    if (err != ESP_OK || log_file.skipped != skipped)
     {
-        ESP_LOGE(TAG, "%s stops at %u bytes: %s", log_file.name, (unsigned)log_file.length, esp_err_to_name(err));
+        ESP_LOGE(TAG, "%s write error at %u bytes: %s", log_file.name, (unsigned)log_file.length, esp_err_to_name(err));
         set_failed();
     }
-    return err == ESP_OK;
+    return err;
 }
 
 static void recorder_task(void *arg)
 {
     static uint8_t chunk[CHUNK_SIZE];
     bool have_file = false, writable = false, refused = false;
-    uint32_t session   = 0;
+    int header_tries   = 0;
+    size_t rest        = 0; // bytes at the start of the next chunk that belong to a record of the last one
     int64_t last_write = 0;
     if (!skip_recovery)
     {
@@ -330,9 +431,15 @@ static void recorder_task(void *arg)
         {
             session = ring_session;
             refused = false;
-            if (have_file && wanted && log_file.length > 0)
+            rest = header_tries = 0;
+            if (have_file && wanted && (log_file.length > 0 || !writable))
             { // LOG-10: false launch, use the same file again
                 writable = storage_log_restart(&log_file) == ESP_OK;
+                if (!writable)
+                {
+                    ESP_LOGE(TAG, "Cannot use %s again", log_file.name);
+                    set_failed();
+                }
             }
         }
         if (have_file && !wanted)
@@ -364,7 +471,12 @@ static void recorder_task(void *arg)
         if (writable && log_file.length == 0)
         {
             flog_encode_header(&header, chunk);
-            writable = append(chunk, FLOG_HEADER_SIZE);
+            if (append(chunk, FLOG_HEADER_SIZE) != ESP_OK)
+            { // the records wait in RAM
+                writable = ++header_tries < HEADER_TRIES && storage_log_restart(&log_file) == ESP_OK;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
         }
         size_t got = 0;
         if (waiting >= PAGE_SIZE || closing || esp_timer_get_time() - last_write > FLUSH_US)
@@ -373,9 +485,16 @@ static void recorder_task(void *arg)
             got = flog_ring_get(&ring, session, chunk, CHUNK_SIZE);
             taskEXIT_CRITICAL(&lock);
             last_write = esp_timer_get_time();
-            if (got > 0 && writable)
+            uint32_t records = count_records(chunk, got, &rest);
+            esp_err_t err    = got == 0 ? ESP_OK : (writable ? append(chunk, got) : ESP_FAIL);
+            if (err != ESP_OK)
+            { // LOG-04. Only a full file ends the log, after another error the next chunk can work
+                add_unwritten(records);
+                writable = writable && err != ESP_ERR_NO_MEM;
+            }
+            if (writable)
             {
-                writable = append(chunk, got);
+                check_space();
             }
         }
         if (closing && got == waiting)
@@ -386,8 +505,19 @@ static void recorder_task(void *arg)
                 final_name(target, sizeof(target));
                 bool ok = storage_log_close(&log_file, target) == ESP_OK;
                 ESP_LOGI(TAG, "%s %s, %u bytes", target, ok ? "complete" : "NOT CLOSED", (unsigned)log_file.length);
-                recorder_note("%s %s", target, ok ? "complete" : "not closed");
+                recorder_stats_t s;
+                recorder_get_stats(&s);
+                recorder_note("%s %s, %lu records lost%s%s",
+                              target,
+                              ok ? "complete" : "not closed",
+                              (unsigned long)s.dropped,
+                              s.write_failed ? ", write errors" : "",
+                              s.thinned ? ", slow at the end: file nearly full" : "");
                 number = next_number();
+            }
+            else
+            {
+                recorder_note("flight without a log: no file could be reserved");
             }
             have_file = false;
             set_active("");

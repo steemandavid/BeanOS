@@ -175,6 +175,11 @@ esp_err_t bean_storage_init(bean_context_t *ctx)
     { // the defaults are in use, so the device still works
         ESP_LOGE(TAG, "Failed to write the configuration");
     }
+    if (!bean_storage_journal_ok())
+    {
+        config_store_add_warning("no journal: a power loss while files change can damage the file list. Flash the "
+                                 "firmware again with its partition table");
+    }
     write_config_help();
     return ESP_OK;
 }
@@ -182,6 +187,11 @@ esp_err_t bean_storage_init(bean_context_t *ctx)
 bool bean_storage_ok(void)
 {
     return mounted;
+}
+
+bool bean_storage_journal_ok(void)
+{
+    return mounted && storage_safe_journal_ok();
 }
 
 uint32_t bean_storage_free_kb(void)
@@ -192,44 +202,6 @@ uint32_t bean_storage_free_kb(void)
         return 0;
     }
     return (uint32_t)(available / 1024);
-}
-
-esp_err_t storage_write_file(char *filename, const char *data)
-{
-    char *abs_filename = malloc(strlen(base_path) + strlen(filename) + 2);
-    strcpy(abs_filename, base_path);
-    strcat(abs_filename, "/");
-    strcat(abs_filename, filename);
-    FILE *f = fopen(abs_filename, "wb");
-    if (f == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to open file for writing");
-        free(abs_filename);
-        return ESP_FAIL;
-    }
-    fprintf(f, "%s", data);
-    fclose(f);
-    free(abs_filename);
-    return ESP_OK;
-}
-
-esp_err_t storage_append_file(char *filename, const char *data)
-{
-    char *abs_filename = malloc(strlen(base_path) + strlen(filename) + 2);
-    strcpy(abs_filename, base_path);
-    strcat(abs_filename, "/");
-    strcat(abs_filename, filename);
-    FILE *f = fopen(abs_filename, "a");
-    if (f == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to open file for writing (append))");
-        free(abs_filename);
-        return ESP_FAIL;
-    }
-    fprintf(f, "%s", data);
-    fclose(f);
-    free(abs_filename);
-    return ESP_OK;
 }
 
 esp_err_t storage_list_files()
@@ -302,6 +274,7 @@ esp_err_t storage_read_file(char *filename)
 static esp_err_t load_config(void)
 {
     cJSON *stored               = NULL;
+    bool marked                 = config_file_needs_review(base_path); // by an earlier start
     config_file_result_t result = config_file_load(base_path, &stored);
     bool save                   = true;
     if (result == CONFIG_FILE_OK)
@@ -311,9 +284,19 @@ static esp_err_t load_config(void)
     }
     else if (result == CONFIG_FILE_DAMAGED)
     {
+        config_store_set_needs_review();
         config_store_add_warning("conf.json was not readable and is kept as conf.bad, using the defaults");
     }
-    return save ? storage_save_config(config_store_get()) : ESP_OK;
+    if (config_store_needs_review())
+    { // CFG-03. Without the mark the bad file must stay, so the next start finds the fault again
+        save = config_file_set_review(base_path) && save;
+    }
+    else if (marked)
+    {
+        config_store_set_needs_review();
+        config_store_add_warning("the settings were repaired earlier: check them and save them on the web page");
+    }
+    return !save || config_file_save(base_path, config_store_get()) ? ESP_OK : ESP_FAIL;
 }
 
 static void write_config_help(void)
@@ -335,7 +318,12 @@ static void write_config_help(void)
 
 esp_err_t storage_save_config(const cJSON *config)
 {
-    return mounted && config_file_save(base_path, config) ? ESP_OK : ESP_FAIL;
+    if (!mounted || !config_file_save(base_path, config))
+    {
+        return ESP_FAIL;
+    }
+    config_file_clear_review(base_path); // CFG-03: the user has checked them
+    return ESP_OK;
 }
 
 cJSON *storage_previous_config(void)

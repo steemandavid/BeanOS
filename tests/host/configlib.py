@@ -29,3 +29,5 @@ def leaves(c, pre=""): return {k: v for n, x in c.items() for k, v in (leaves(x,
 def at(path, v):
     for n in reversed(path.split(".")): v = {n: v}
     return v
+def review(d, clear=False): return bool(build().cfg_review(d.encode(), clear))
+def load_cut(d, cut): return bool(build().cfg_load_cut(d.encode(), cut))

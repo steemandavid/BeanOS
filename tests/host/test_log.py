@@ -1,5 +1,5 @@
 """Ring buffer, record format and CSV (LOG-03, LOG-04, LOG-05, LOG-09, LOG-11)"""
-import ctypes, io, os, random, struct, sys, unittest
+import ctypes, io, os, random, struct, subprocess, sys, tempfile, unittest
 from flightlib import *
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import flightlog
@@ -33,6 +33,17 @@ class Log(unittest.TestCase):
         b = bytearray(s.flight()); r = random.Random(3)
         for _ in range(20): b[r.randrange(80, len(b))] ^= 1 << r.randrange(8)
         p, info = py_csv(bytes(b)); s.assertEqual(c_csv(bytes(b)), p); s.assertGreater(info["imu"], 2950); s.assertGreater(info["bad"], 0)
+    def test_damaged_event_records(s):                                   # a record with a good CRC but impossible numbers
+        def event(k, a, z, why): r = b"V" + struct.pack("<I4Bi5hB", 60000, k, a, z, why, 0, 0, 0, 0, 0, 0, 0); return r + bytes([flightlog.crc8(r)])
+        b = s.flight()
+        for e in ((1, 0, 99, 0), (1, 200, 8, 255), (9, 0, 0, 0), (255, 255, 255, 255)): x = b + event(*e) + b[80:4000]; p, info = py_csv(x); s.assertEqual(c_csv(x), p); s.assertEqual(info["bad"], 0); flightlog.summary(x)
+    def test_script_continues_with_the_next_file(s):
+        with tempfile.TemporaryDirectory() as d:
+            f = lambda n: os.path.join(d, n)
+            for n, x in (("a.bin", b"x"*200), ("b.bin", head(ground=-1.) + s.flight()[80:]), ("d.bin", s.flight())):
+                with open(f(n), "wb") as o: o.write(x)
+            r = subprocess.run([sys.executable, flightlog.__file__, *(f(n+".bin") for n in "abcd")], capture_output=True, text=True)
+            s.assertEqual(r.returncode, 1); s.assertIn("d.csv: 3000 IMU", r.stdout); s.assertEqual(r.stderr, ""); s.assertTrue(os.path.exists(f("d.csv"))); s.assertFalse(os.path.exists(f("a.csv")))
     def test_cut_off_file(s):                                            # LOG-05
         b = s.flight()
         for cut in (80, 81, 97, 98, 5000): p, info = py_csv(b[:cut]); s.assertEqual(c_csv(b[:cut]), p); s.assertEqual(info["bad"], 0)

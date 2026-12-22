@@ -160,8 +160,16 @@ static const rule_t *find_rule(const char *path)
     return NULL;
 }
 
+// CFG-03. "flight" is the whole group: its values are lost when it is not a group
+static bool decides_pyros(const char *path)
+{
+    return strcmp(path, "flight") == 0 || strcmp(path, "flight.recovery") == 0 ||
+           strcmp(path, "flight.apogee_channel") == 0 || strcmp(path, "flight.main_channel") == 0;
+}
+
 static void add_error(work_t *w, const char *path, const char *text)
 {
+    w->out->review |= decides_pyros(path); // before the limit, so a long list cannot hide it
     int n = cJSON_GetArraySize(w->out->errors);
     if (n > MAX_ERRORS)
     {
@@ -187,7 +195,7 @@ static void add_note(work_t *w, const char *path, const char *text)
     {
         return;
     }
-    char line[MAX_PATH + 64];
+    char line[420];
     snprintf(line, sizeof(line), "%s %s", path, text);
     cJSON *note = cJSON_CreateString(line);
     if (note == NULL || !cJSON_AddItemToArray(w->out->notes, note))
@@ -433,9 +441,9 @@ static void check_together(work_t *w)
 {
     static const char low[] = "bean_battery.low_voltage_v", critical[] = "bean_battery.critical_voltage_v";
     cJSON *a = (cJSON *)config_find(w->out->config, low), *b = (cJSON *)config_find(w->out->config, critical);
-    if (a != NULL && b != NULL && b->valuedouble > a->valuedouble)
+    if (a != NULL && b != NULL && b->valuedouble >= a->valuedouble)
     {
-        add_error(w, critical, "must not be higher than low_voltage_v");
+        add_error(w, critical, "must be lower than low_voltage_v");
         if (w->fix)
         {
             set_value(w, a, config_find(w->defaults, low));
@@ -472,6 +480,42 @@ static void check_together(work_t *w)
                     set_value(w, ch1, config_find(w->defaults, apogee_ch));
             }
         }
+    }
+}
+
+// CFG-13: settings that the older file did not have yet
+static void list_new(work_t *w, const cJSON *incoming)
+{
+    if (w->version >= CONFIG_VERSION ||
+        (!w->fix && cJSON_GetObjectItemCaseSensitive(incoming, "config_version") == NULL))
+    { // without a number the web page sends a part of the settings, not an older file
+        return;
+    }
+    char line[400];
+    size_t n = 0;
+    for (size_t i = 0; i < RULES; i++)
+    {
+        const char *path = rules[i].path;
+        bool present     = config_find(incoming, path) != NULL;
+        for (size_t k = 0; k < sizeof(renamed) / sizeof(renamed[0]); k++)
+        {
+            present |= w->version < renamed[k].version && strcmp(renamed[k].new_path, path) == 0 &&
+                       config_find(incoming, renamed[k].old_path) != NULL;
+        }
+        if (present)
+        {
+            continue;
+        }
+        if (n + strlen(path) + 8 > sizeof(line))
+        {
+            n += (size_t)snprintf(line + n, sizeof(line) - n, ", ...");
+            break;
+        }
+        n += (size_t)snprintf(line + n, sizeof(line) - n, "%s%s", n > 0 ? ", " : "", path);
+    }
+    if (n > 0)
+    {
+        add_note(w, "new settings:", line);
     }
 }
 
@@ -514,6 +558,7 @@ bool config_update(const cJSON *current, const cJSON *defaults, const cJSON *inc
     check_version(&w, incoming);
     apply_object(&w, incoming, incoming);
     check_together(&w);
+    list_new(&w, incoming);
     list_changes(&w, current);
     return !w.no_memory && (fix || cJSON_GetArraySize(out->errors) == 0);
 }

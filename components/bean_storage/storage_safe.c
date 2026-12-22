@@ -18,6 +18,7 @@ static const esp_partition_t *journal;
 static safe_sector_t safe;
 static bool safe_ok;
 static FATFS *fat;
+static uint32_t first_data; // sector after the file list. A copy: esp_tinyusb can free the FATFS object on an eject
 static char drive[3];
 
 static bool journal_read(size_t address, void *data, size_t length)
@@ -56,18 +57,24 @@ static DRESULT disk_read_sectors(BYTE pdrv, BYTE *data, DWORD sector, UINT count
     return wl_read(handle, sector * SAFE_SECTOR_SIZE, data, count * SAFE_SECTOR_SIZE) == ESP_OK ? RES_OK : RES_ERROR;
 }
 
-static DRESULT disk_write_sectors(BYTE pdrv, const BYTE *data, DWORD sector, UINT count)
+bool storage_safe_write(uint32_t sector, const void *content, size_t count)
 {
-    for (UINT i = 0; i < count; i++, data += SAFE_SECTOR_SIZE)
+    const uint8_t *data = content;
+    for (size_t i = 0; i < count; i++, data += SAFE_SECTOR_SIZE)
     {
-        // Everything before database is the allocation table and the file list
-        bool listing = safe_ok && (fat == NULL || sector + i < fat->database);
+        // Everything before first_data is the allocation table and the file list
+        bool listing = safe_ok && (first_data == 0 || sector + i < first_data);
         if (!(listing ? safe_sector_write(&safe, sector + i, data) : target_rewrite(sector + i, data)))
         {
-            return RES_ERROR;
+            return false;
         }
     }
-    return RES_OK;
+    return true;
+}
+
+static DRESULT disk_write_sectors(BYTE pdrv, const BYTE *data, DWORD sector, UINT count)
+{
+    return storage_safe_write(sector, data, count) ? RES_OK : RES_ERROR;
 }
 
 static DRESULT disk_control(BYTE pdrv, BYTE command, void *data)
@@ -114,10 +121,19 @@ esp_err_t storage_safe_start(wl_handle_t wl)
     ff_diskio_register(pdrv, &disk);
     DWORD clusters;
     ESP_RETURN_ON_FALSE(f_getfree(drive, &clusters, &fat) == FR_OK, ESP_FAIL, TAG, "file system not readable");
+    first_data = (uint32_t)fat->database;
     return ESP_OK;
 }
 
+bool storage_safe_journal_ok(void)
+{
+    return safe_ok;
+}
+
 /* ---------- log files ---------- */
+
+#define LOG_TRIES       3 // for each write or erase
+#define LOG_BAD_SECTORS 3 // one after the other, then the data is given up
 
 static void full_name(char *out, size_t size, const char *name)
 {
@@ -139,7 +155,7 @@ static esp_err_t find_sectors(storage_log_t *log, size_t *size)
         {
             // Not on the edge, so sect is this sector. The chain can be shorter than the size when the power went
             // off while the file was being cut: use what is there
-            if (f_lseek(file, log->count * STORAGE_LOG_SECTOR + 1) != FR_OK || file->sect < fat->database ||
+            if (f_lseek(file, log->count * STORAGE_LOG_SECTOR + 1) != FR_OK || file->sect < first_data ||
                 file->sect >= wl_size(handle) / STORAGE_LOG_SECTOR)
             {
                 break;
@@ -154,13 +170,23 @@ static esp_err_t find_sectors(storage_log_t *log, size_t *size)
 
 static esp_err_t erase(const storage_log_t *log, size_t index)
 {
-    return index < log->count ? wl_erase_range(handle, log->sectors[index] * STORAGE_LOG_SECTOR, STORAGE_LOG_SECTOR)
-                              : ESP_OK;
+    esp_err_t err = ESP_OK;
+    for (int tries = 0; index < log->count && tries < LOG_TRIES; tries++)
+    {
+        err = wl_erase_range(handle, log->sectors[index] * STORAGE_LOG_SECTOR, STORAGE_LOG_SECTOR);
+        if (err == ESP_OK)
+        {
+            break;
+        }
+    }
+    return err;
 }
 
 esp_err_t storage_log_restart(storage_log_t *log)
 {
     log->length   = 0;
+    log->dirty    = false;
+    log->skipped  = 0;
     esp_err_t err = erase(log, 0);
     return err != ESP_OK ? err : erase(log, 1);
 }
@@ -220,6 +246,8 @@ esp_err_t storage_log_open(storage_log_t *log, const char *name)
 {
     uint8_t part[64];
     size_t size;
+    log->dirty   = false;
+    log->skipped = 0;
     strlcpy(log->name, name, sizeof(log->name));
     ESP_RETURN_ON_ERROR(find_sectors(log, &size), TAG, "sectors of %s", name);
     // The sector after the current one is always erased first, so the first one with a blank start is the end.
@@ -255,9 +283,26 @@ esp_err_t storage_log_open(storage_log_t *log, const char *name)
     return ESP_OK;
 }
 
+// Go on in the next sector. Zeros need no erase: they wipe what an older flight left here, and show storage_log_open
+// that the log continues after this sector
+static void skip_sector(storage_log_t *log)
+{
+    static const uint8_t zeros[256];
+    size_t index = log->length / STORAGE_LOG_SECTOR;
+    for (size_t at = log->length % STORAGE_LOG_SECTOR; at < STORAGE_LOG_SECTOR;)
+    {
+        size_t n = sizeof(zeros) - at % sizeof(zeros);
+        wl_write(handle, log->sectors[index] * STORAGE_LOG_SECTOR + at, zeros, n);
+        at += n;
+    }
+    log->length = (index + 1) * STORAGE_LOG_SECTOR;
+    log->skipped++;
+}
+
 esp_err_t storage_log_append(storage_log_t *log, const void *data, size_t length)
 {
     const uint8_t *p = data;
+    int bad          = 0;
     while (length > 0)
     {
         size_t index = log->length / STORAGE_LOG_SECTOR, at = log->length % STORAGE_LOG_SECTOR;
@@ -267,10 +312,31 @@ esp_err_t storage_log_append(storage_log_t *log, const void *data, size_t length
         }
         if (at == 0 && index > 0)
         {
-            ESP_RETURN_ON_ERROR(erase(log, index + 1), TAG, "erase");
+            bool here  = log->dirty; // the erase of this sector failed when the previous one was started
+            log->dirty = erase(log, index + 1) != ESP_OK;
+            if (here && erase(log, index) != ESP_OK)
+            {
+                skip_sector(log);
+                ESP_RETURN_ON_FALSE(++bad < LOG_BAD_SECTORS, ESP_FAIL, TAG, "erase");
+                continue;
+            }
         }
-        size_t n = STORAGE_LOG_SECTOR - at < length ? STORAGE_LOG_SECTOR - at : length;
-        ESP_RETURN_ON_ERROR(wl_write(handle, log->sectors[index] * STORAGE_LOG_SECTOR + at, p, n), TAG, "write");
+        size_t n      = STORAGE_LOG_SECTOR - at < length ? STORAGE_LOG_SECTOR - at : length;
+        esp_err_t err = ESP_FAIL;
+        for (int tries = 0; tries < LOG_TRIES && err != ESP_OK; tries++)
+        { // writing the same bytes once more over a partial write is allowed
+            err = wl_write(handle, log->sectors[index] * STORAGE_LOG_SECTOR + at, p, n);
+        }
+        if (err != ESP_OK)
+        {
+            if (log->length == 0)
+            { // the header must be at the start of the file
+                return err;
+            }
+            skip_sector(log);
+            ESP_RETURN_ON_FALSE(++bad < LOG_BAD_SECTORS, err, TAG, "write");
+            continue;
+        }
         log->length += n;
         p += n;
         length -= n;
