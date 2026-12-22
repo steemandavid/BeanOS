@@ -565,5 +565,63 @@ class DualDeployV4(unittest.TestCase):
         self.assertEqual(DUAL_MAIN_ALT_DEFAULT, 150.0)
 
 
+class DualMainEventV4(unittest.TestCase):
+    """pyro_logic_event_main: the same SAF gates as pyro_logic_event, minus the apogee
+    gate (the main parachute fires below the set altitude, not at the highest point)."""
+
+    def test_fires_where_the_drogue_gate_would_not(self):
+        p = Pyro()
+        p.arm()
+        # Mid-descent: no apogee. The drogue slot refuses here...
+        self.assertEqual(p.event(recovery=True, confirmed=True, apogee=False), NOT_APOGEE)
+        # ...but the main slot fires (FSD 256: "Ingestelde hoogte bereikt").
+        self.assertEqual(p.event_main(dual=True, confirmed=True), FIRED)
+
+    def test_dual_not_selected_is_no_recovery(self):
+        p = Pyro()
+        p.arm()
+        self.assertEqual(p.event_main(dual=False, confirmed=True), NO_RECOVERY)
+
+    def test_not_confirmed(self):
+        p = Pyro()
+        p.arm()
+        self.assertEqual(p.event_main(dual=True, confirmed=False), NOT_CONFIRMED)
+
+    def test_usb_never_fires(self):
+        p = Pyro()
+        p.arm()
+        self.assertEqual(p.event_main(dual=True, confirmed=True, usb=True), USB)
+
+    def test_not_armed(self):
+        p = Pyro()
+        self.assertEqual(p.event_main(dual=True, confirmed=True), NOT_ARMED)
+
+    def test_bad_config_never_fires(self):
+        p = Pyro()
+        p.arm(channel=4, pulse=PULSE_DEFAULT)
+        self.assertEqual(p.event_main(dual=True, confirmed=True), BAD_CONFIG)
+        p2 = Pyro()
+        p2.arm(channel=1, pulse=PULSE_MIN - 1)
+        self.assertEqual(p2.event_main(dual=True, confirmed=True), BAD_CONFIG)
+
+    def test_fires_exactly_once(self):
+        # SAF-04 / B20: one main parachute per session, even though the gate stays open.
+        p = Pyro()
+        p.arm()
+        self.assertEqual(p.event_main(dual=True, confirmed=True), FIRED)
+        self.assertEqual(p.event_main(dual=True, confirmed=True), ALREADY_FIRED)
+
+    def test_disarm_cancels(self):
+        p = Pyro()
+        p.arm()
+        p.disarm()
+        self.assertEqual(p.event_main(dual=True, confirmed=True), NOT_ARMED)
+
+    def test_reason_names_are_stable(self):
+        p = Pyro()
+        self.assertEqual(p.reason_name(FIRED), "FIRED")
+        self.assertEqual(p.reason_name(ALREADY_FIRED), "ALREADY_FIRED")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

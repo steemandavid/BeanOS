@@ -38,7 +38,11 @@ static const gpio_num_t pyro_pins[PYRO_CHANNELS] = {
 };
 #endif
 
+// Two armed slots: the drogue (V3 path, fires at the apogee) and, for a dual deploy
+// (V4), the main parachute, which fires on the altitude decision below it. Each slot
+// has its own SAF-04 "fired in this session" latch and its own armed channel.
 static pyro_logic_t py;
+static pyro_logic_t py_main;
 static SemaphoreHandle_t fire_mutex; // one channel at a time (SAF-04)
 static QueueHandle_t   fire_queue;   // fire requests, depth PYRO_CHANNELS
 static TaskHandle_t    fire_task_handle;
@@ -49,6 +53,7 @@ typedef struct
     int channel;
     int pulse_ms;
     uint32_t delay_ms; // wait this long before driving (apogee_lock_s / apogee_delay_s), 0 = now
+    bool main_slot;    // re-check against py_main; the drogue path (false) is unchanged
 } pyro_request_t;
 
 #ifdef BEAN_PYRO_SIM
@@ -92,7 +97,8 @@ static void fire_task(void *arg)
         if (req.delay_ms)
             vTaskDelay(pdMS_TO_TICKS(req.delay_ms)); // apogee lock / post-apogee delay
         // Re-check right before driving: a disarm or USB power during the wait cancels.
-        if (py.armed && !bean_battery_is_usb_powered())
+        pyro_logic_t *slot = req.main_slot ? &py_main : &py;
+        if (slot->armed && !bean_battery_is_usb_powered())
         {
 #ifdef BEAN_PYRO_SIM
             sim_last_channel = req.channel;
@@ -109,6 +115,7 @@ static void fire_task(void *arg)
 esp_err_t bean_pyro_init(void)
 {
     pyro_logic_init(&py);
+    pyro_logic_init(&py_main);
     fire_mutex = xSemaphoreCreateMutex();
     fire_queue = xQueueCreate(PYRO_CHANNELS, sizeof(pyro_request_t));
     if (fire_mutex == NULL || fire_queue == NULL)
@@ -138,10 +145,23 @@ bool bean_pyro_arm(int channel, int pulse_ms)
     return pyro_logic_arm(&py, channel, pulse_ms);
 }
 
+// Arm the main parachute of a dual deploy on its own channel (V4, FSD 256-265).
+// Same session rules as bean_pyro_arm() but a separate slot, so drogue and main
+// each keep their own fired latch (B20) and can never be armed onto one channel.
+bool bean_pyro_arm_main(int channel, int pulse_ms)
+{
+    if (!pyro_ready)
+        return false;
+    return pyro_logic_arm(&py_main, channel, pulse_ms);
+}
+
 void bean_pyro_disarm(void)
 {
     if (pyro_ready)
+    {
         pyro_logic_disarm(&py);
+        pyro_logic_disarm(&py_main);
+    }
 }
 
 pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms)
@@ -171,18 +191,44 @@ pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms)
     return reason;
 }
 
+pyro_reason_t bean_pyro_on_main(bool dual_set, uint32_t delay_ms)
+{
+    if (!pyro_ready)
+        return PYRO_NOT_ARMED;
+
+    pyro_context_t ctx;
+    ctx.recovery_set = dual_set; // the gate here is "dual deploy selected" (SAF-03)
+    ctx.flight_confirmed = true; // the flight only calls this mid-descent after a confirmed apogee
+    ctx.at_apogee    = false; // ignored by pyro_logic_event_main(); the timing is the altitude decision
+    ctx.usb_powered  = bean_battery_is_usb_powered(); // SAF-02, enforced here regardless of the caller
+
+    pyro_reason_t reason = pyro_logic_event_main(&py_main, &ctx);
+    if (reason == PYRO_FIRED)
+    {
+        pyro_request_t req = { .channel = py_main.channel, .pulse_ms = py_main.pulse_ms,
+                               .delay_ms = delay_ms, .main_slot = true };
+        if (xQueueSend(fire_queue, &req, 0) != pdPASS)
+            return PYRO_ALREADY_FIRED;
+    }
+    return reason;
+}
+
 pyro_state_t bean_pyro_state(void)
 {
     if (!pyro_ready)
         return PYRO_STATE_SAFE;
-    return pyro_logic_state(&py);
+    // The worse of the two slots: FIRED > ARMED > SAFE, so a fired main reads as FIRED
+    // even while the drogue slot still shows ARMED.
+    pyro_state_t drogue = pyro_logic_state(&py);
+    pyro_state_t main   = pyro_logic_state(&py_main);
+    return drogue > main ? drogue : main;
 }
 
 bool bean_pyro_fired(void)
 {
     if (!pyro_ready)
         return false;
-    return py.fired;
+    return py.fired || py_main.fired;
 }
 
 #ifdef BEAN_PYRO_SIM

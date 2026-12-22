@@ -35,9 +35,19 @@ esp_err_t bean_pyro_init(void);
 // a reboot leaves the pyro unarmed until it is armed again. Refused once a
 // channel has fired (SAF-04) and, in any case, never when the line is already
 // safe. Returns true when the pyro is now armed.
+//
+// V3 path: this arms the drogue slot (single deploy, or the drogue of a dual
+// deploy). The drogue slot fires at the confirmed apogee via bean_pyro_on_apogee().
 bool bean_pyro_arm(int channel, int pulse_ms);
 
-// Disarm immediately (SAF-05). Always allowed, including mid-flight.
+// Arm the main parachute of a dual deploy (V4, FSD 256-265) on its own channel.
+// Same session rules as bean_pyro_arm(), but a separate slot: its own armed
+// channel, its own fired latch (B20), fired on the altitude decision via
+// bean_pyro_on_main(). The flight picks two different channels for the two
+// slots; arming the same channel on both would be a config error (check_together).
+bool bean_pyro_arm_main(int channel, int pulse_ms);
+
+// Disarm both slots immediately (SAF-05). Always allowed, including mid-flight.
 void bean_pyro_disarm(void);
 
 // Called by the flight exactly once, when it crosses into descent (apogee).
@@ -50,10 +60,21 @@ void bean_pyro_disarm(void);
 // never stalls the flight. Returns the decision, for the flight log.
 pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms);
 
-// The current decision-layer state, for the flight log and the web UI.
+// Called by the flight when the main parachute's altitude decision (pyro_dual_t,
+// FSD 256-265) says it is due: the set altitude has been below for 300 ms at
+// least 2 s after the drogue (FL-08/FL-09), or the FL-17 over-speed fallback.
+// dual_set is the "dual deploy selected" gate (SAF-03); the USB check (SAF-02)
+// is enforced here, independently, as in bean_pyro_on_apogee(). The apogee gate
+// does not apply: the main fires below the set altitude, not at the highest
+// point. Queues the armed main-channel pulse for the fire task (same
+// one-channel-at-a-time mutex, SAF-04) and returns the decision.
+pyro_reason_t bean_pyro_on_main(bool dual_set, uint32_t delay_ms);
+
+// The current decision-layer state of the worse slot (drogue or main), for the
+// flight log and the web UI: FIRED > ARMED > SAFE.
 pyro_state_t bean_pyro_state(void);
 
-// True once a channel has fired in this session (SAF-04 latch).
+// True once either slot has fired in this session (SAF-04 latch).
 bool bean_pyro_fired(void);
 
 #ifdef BEAN_PYRO_SIM

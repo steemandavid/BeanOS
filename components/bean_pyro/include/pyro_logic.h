@@ -213,7 +213,13 @@ void pyro_logic_disarm(pyro_logic_t *py);
 
 // One call per flight update, from a single task. Returns the fire decision and its reason;
 // PYRO_FIRED means the channel must be fired with the armed channel and pulse duration.
+// This is the drogue channel: it fires at the confirmed apogee (ctx->at_apogee).
 pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx);
+
+// The main parachute of a dual deploy (FSD 256-257): the same SAF gates as pyro_logic_event,
+// except the apogee gate. When is it due is the pyro_dual_t altitude decision; here
+// ctx->recovery_set must mean "dual deploy selected" and ctx->at_apogee is ignored.
+pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx);
 
 pyro_state_t pyro_logic_state(const pyro_logic_t *py);
 

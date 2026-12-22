@@ -403,7 +403,7 @@ bool pyro_dual_main_fired(const pyro_dual_t *d)
     return d->main_fired;
 }
 
-pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
+static pyro_reason_t pyro_logic_event_impl(pyro_logic_t *py, const pyro_context_t *ctx, bool require_apogee)
 {
     if (ctx == NULL)
     {
@@ -434,7 +434,7 @@ pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
         // SAF-03: the flight is not confirmed yet.
         return PYRO_NOT_CONFIRMED;
     }
-    if (!ctx->at_apogee)
+    if (require_apogee && !ctx->at_apogee)
     {
         // SAF-03: the phase does not allow a fire (the highest point is not reached).
         return PYRO_NOT_APOGEE;
@@ -446,6 +446,21 @@ pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
     }
     py->fired = true;
     return PYRO_FIRED;
+}
+
+pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
+{
+    // The drogue channel of a (single or dual) deploy fires at the confirmed apogee.
+    return pyro_logic_event_impl(py, ctx, true);
+}
+
+pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx)
+{
+    // V4 dual deploy (FSD 256-257): the main parachute fires below the set altitude, not at
+    // the apogee; that timing is the pyro_dual_t decision. Every other SAF gate is identical,
+    // and ctx->recovery_set must then mean "dual deploy selected" (a single deploy has no
+    // main parachute and may never fire one).
+    return pyro_logic_event_impl(py, ctx, false);
 }
 
 pyro_state_t pyro_logic_state(const pyro_logic_t *py)

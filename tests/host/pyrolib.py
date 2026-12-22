@@ -112,6 +112,8 @@ def build():
     L.pyro_logic_disarm.argtypes = [ctypes.POINTER(Logic)]
     L.pyro_logic_event.argtypes = [ctypes.POINTER(Logic), ctypes.POINTER(Context)]
     L.pyro_logic_event.restype = ctypes.c_int
+    L.pyro_logic_event_main.argtypes = [ctypes.POINTER(Logic), ctypes.POINTER(Context)]
+    L.pyro_logic_event_main.restype = ctypes.c_int
     L.pyro_logic_state.argtypes = [ctypes.POINTER(Logic)]
     L.pyro_logic_state.restype = ctypes.c_int
     L.pyro_state_name.argtypes = [ctypes.c_int]
@@ -177,6 +179,12 @@ class Pyro:
     def event(s, recovery=True, confirmed=True, usb=False, apogee=False):
         ctx = Context(recovery, confirmed, usb, apogee)
         return s.L.pyro_logic_event(s.p, ctx)
+
+    def event_main(s, dual=True, confirmed=True, usb=False):
+        """The dual-deploy main parachute gate: like event() but the apogee gate does
+        not apply (at_apogee is always false) and recovery_set means dual deploy."""
+        ctx = Context(dual, confirmed, usb, False)
+        return s.L.pyro_logic_event_main(s.p, ctx)
 
     def state(s):
         return s.L.pyro_logic_state(s.p)
