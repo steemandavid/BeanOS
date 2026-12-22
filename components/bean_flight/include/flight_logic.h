@@ -44,7 +44,7 @@ extern "C"
         FLIGHT_REASON_RESTART, // resumed after an unexpected reset
         // The numbers are stored in the logs: only add at the end, and also to tools/flightlog.py
         FLIGHT_REASON_FAST_DESCENT, // main: falling too fast under the drogue (FL-17)
-        FLIGHT_REASON_SENSOR_FAILED, // disarmed: the barometer failed on the pad
+        FLIGHT_REASON_SENSOR_FAILED, // the barometer failed: disarmed on the pad, or the main fired under the drogue
         FLIGHT_REASON_COUNT
     } flight_reason_t;
 

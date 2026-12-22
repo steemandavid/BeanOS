@@ -14,10 +14,14 @@
 #include "bean_pyro.h"
 #include "pyro_logic.h"
 #include "bean_context.h" // PIN_PYRO_*
-#include "bean_battery.h" // SAF-02: bean_battery_is_usb_powered()
+#include "bean_battery.h" // only for the bench simulation
 #include <stdint.h>
+#include <string.h>
 #include <driver/gpio.h>
 #include "esp_log.h"
+#include "esp_attr.h"
+#include "esp_rom_crc.h"
+#include "esp_rtc_time.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -54,7 +58,7 @@ typedef struct
 {
     int channel;
     int pulse_ms;
-    pyro_fire_t fire; // delay (apogee_lock_s / apogee_delay_s), USB check and session
+    pyro_fire_t fire; // delay (apogee_lock_s / apogee_delay_s) and session
     bool main_slot;
 } pyro_request_t;
 
@@ -65,6 +69,48 @@ typedef struct
     uint64_t at_us;
 } pyro_result_t;
 static pyro_result_t results[2] = { { .reason = PYRO_NOT_ARMED }, { .reason = PYRO_NOT_ARMED } }; // drogue, main
+
+// Copy of both slots for a reset in flight (FL-12). Written in turn, so a reset during a write leaves the previous
+// one. RTC memory keeps its content over a reset, not over a power loss
+typedef struct
+{
+    uint32_t crc;
+    uint32_t count;
+    pyro_logic_t slot[2]; // drogue, main
+    uint64_t fired_rtc_us[2];
+} kept_t;
+RTC_NOINIT_ATTR static kept_t kept[2];
+static uint32_t kept_count;
+static uint64_t fired_rtc_us[2];
+
+static uint32_t kept_crc(const kept_t *k)
+{
+    return esp_rom_crc32_le(0x71, (const uint8_t *)k + sizeof(k->crc), sizeof(*k) - sizeof(k->crc));
+}
+
+// Under slot_lock, after every change of a slot. For a fire this is done before the pulse starts, so a brownout by
+// the pulse can never fire the same channel again
+static void keep_slots(void)
+{
+    kept_t *k = &kept[++kept_count & 1];
+    memset(k, 0, sizeof(*k)); // padding too, for the CRC
+    k->count           = kept_count;
+    k->slot[0]         = py;
+    k->slot[1]         = py_main;
+    k->fired_rtc_us[0] = fired_rtc_us[0];
+    k->fired_rtc_us[1] = fired_rtc_us[1];
+    k->crc             = kept_crc(k);
+}
+
+// A simulated flight on USB must not drive real pins
+static bool on_bench(void)
+{
+#if defined(BEAN_FLIGHT_SIM) && !defined(BEAN_PYRO_SIM)
+    return bean_battery_is_usb_powered();
+#else
+    return false;
+#endif
+}
 
 #ifdef BEAN_PYRO_SIM
 // Instead of driving the GPIO, record what would have been driven.
@@ -104,16 +150,20 @@ static void fire_task(void *arg)
         // One channel at a time (SAF-04). Held for the whole delay plus pulse.
         if (xSemaphoreTake(fire_mutex, portMAX_DELAY) != pdPASS)
             continue;
-        // Disarm, landing and USB are checked every tick until the pulse starts. A high USB reading
-        // postpones the fire; it does not cancel it at once (SAF-02, M1).
+        // Disarm and landing are checked every tick until the pulse starts
         pyro_logic_t *slot = req.main_slot ? &py_main : &py;
         pyro_reason_t reason;
         while (1)
         {
-            bool usb     = bean_battery_is_usb_powered();
-            uint64_t now = (uint64_t)esp_timer_get_time();
+            bool bench   = on_bench();
+            uint64_t now = (uint64_t)esp_timer_get_time(), rtc = esp_rtc_get_time_us();
             taskENTER_CRITICAL(&slot_lock);
-            reason = pyro_fire_step(&req.fire, slot, usb, now);
+            reason = pyro_fire_step(&req.fire, slot, bench, now);
+            if (reason == PYRO_FIRED)
+            {
+                fired_rtc_us[req.main_slot] = rtc;
+                keep_slots();
+            }
             if (reason != PYRO_PENDING && reason != PYRO_CANCELLED)
             { // a cancelled request was already reported by the disarm
                 results[req.main_slot] = (pyro_result_t){ .reason = reason, .at_us = now };
@@ -163,6 +213,45 @@ esp_err_t bean_pyro_init(void)
     return ESP_OK;
 }
 
+bool bean_pyro_resume(bool in_flight, float outage_s)
+{
+    uint64_t now = (uint64_t)esp_timer_get_time(), rtc = esp_rtc_get_time_us();
+    bool armed = false;
+    taskENTER_CRITICAL(&slot_lock);
+    const kept_t *best = NULL;
+    for (int i = 0; in_flight && pyro_ready && i < 2; i++)
+    {
+        if (kept[i].count != 0 && kept[i].crc == kept_crc(&kept[i]) &&
+            (best == NULL || (int32_t)(kept[i].count - best->count) > 0))
+        {
+            best = &kept[i];
+        }
+    }
+    if (best != NULL)
+    {
+        kept_count            = best->count;
+        pyro_logic_t *slots[] = { &py, &py_main };
+        for (int i = 0; i < 2; i++)
+        {
+            pyro_logic_resume(slots[i], &best->slot[i], outage_s);
+            armed |= slots[i]->armed;
+            if (slots[i]->fired)
+            {
+                fired_rtc_us[i] = best->fired_rtc_us[i];
+                uint64_t ago    = rtc >= fired_rtc_us[i] ? rtc - fired_rtc_us[i] : 0;
+                results[i]      = (pyro_result_t){ .reason = PYRO_FIRED, .at_us = now > ago ? now - ago : 0 };
+            }
+        }
+        keep_slots();
+    }
+    else
+    {
+        memset(kept, 0, sizeof(kept));
+    }
+    taskEXIT_CRITICAL(&slot_lock);
+    return armed;
+}
+
 bool bean_pyro_can_arm(bool dual, int channel, int main_channel, int pulse_ms)
 {
     if (!pyro_ready)
@@ -182,6 +271,7 @@ bool bean_pyro_arm_flight(bool dual, int channel, int main_channel, int pulse_ms
     bool ok = pyro_flight_can_arm(&py, &py_main, dual, channel, main_channel, pulse_ms) &&
               pyro_logic_arm(&py, channel, pulse_ms) &&
               (!dual || pyro_logic_arm(&py_main, main_channel, pulse_ms));
+    keep_slots();
     taskEXIT_CRITICAL(&slot_lock);
     return ok;
 }
@@ -198,10 +288,11 @@ void bean_pyro_disarm(void)
         if (results[i].reason == PYRO_PENDING)
             results[i].reason = PYRO_CANCELLED;
     }
+    keep_slots();
     taskEXIT_CRITICAL(&slot_lock);
 }
 
-// Non-blocking: never stall the flight. The fire task does the waiting, the USB check and the latch.
+// Non-blocking: never stall the flight. The fire task does the waiting and the latch.
 static pyro_reason_t request_fire(bool main_slot, bool recovery_set, uint32_t delay_ms)
 {
     if (!pyro_ready)

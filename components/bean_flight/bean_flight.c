@@ -88,6 +88,8 @@ typedef struct
     uint64_t rtc_us;
     uint32_t launch_tick;
     bool slow_only;
+    uint64_t since_apogee_us; // from DESCENT or DROGUE on
+    settings_t settings; // a damaged conf.json must not change a flight that is under way
     flight_logic_t fl;
 } saved_t;
 RTC_NOINIT_ATTR static saved_t saved[2]; // written in turn, so one is always complete
@@ -115,6 +117,8 @@ static pyro_disarm_hold_t pyro_disarm; // SAF-10: the 5 s laid-down still hold; 
 static pyro_arm_code_t arm_code;       // SAF-12: the pending 4-digit arm code the craft displays
 static uint32_t save_count;
 static uint64_t descent_us;
+static uint64_t apogee_us; // not changed by a restart, may then lie before the zero of the clock
+static bool resumed; // this flight went through a restart
 static pyro_dual_t dual; // V4: the main-parachute decision; only the flight task touches it
 static uint64_t main_us; // V4: when the main parachute fired, for the fast-logging window
 typedef enum
@@ -124,7 +128,7 @@ typedef enum
     FIRE_WAIT, // accepted, wait for the result
 } fire_step_t;
 static fire_step_t drogue_step, main_step; // only the flight task touches these
-static uint32_t drogue_wait_ms;
+static uint64_t drogue_due_us;
 
 static uint32_t launch_tick;
 static uint32_t tick_offset; // after a restart the log continues on the clock of before
@@ -154,12 +158,14 @@ static uint32_t saved_crc(const saved_t *s)
 static void save_state(void)
 {
     saved_t *s     = &saved[++save_count & 1];
-    s->crc         = 0;
+    memset(s, 0, sizeof(*s)); // padding too, for the CRC
     s->count       = save_count;
     s->rtc_us      = esp_rtc_get_time_us();
     s->launch_tick = launch_tick;
     s->slow_only   = slow_only;
-    s->fl          = fl;
+    s->since_apogee_us = esp_timer_get_time() - apogee_us;
+    s->settings        = active;
+    s->fl              = fl;
     s->crc         = saved_crc(s);
 }
 
@@ -386,6 +392,7 @@ static void end_pyro_session(void)
 {
     bean_pyro_disarm(); // SAF-05, also cancels a fire that still waits
     drogue_step = main_step = FIRE_IDLE;
+    resumed                 = false;
     pyro_auto_arm_reset(&pyro_hold);
     pyro_disarm_hold_reset(&pyro_disarm);
     pyro_dual_reset(&dual);
@@ -400,17 +407,30 @@ static void show_refused(uint32_t problems)
     taskEXIT_CRITICAL(&lock);
 }
 
+// After a restart in flight: first a fresh height, and never on the ground
+static bool may_fire(uint64_t now)
+{
+    return !resumed || pyro_resume_may_fire(
+                         flight_logic_baro_ok(&fl), fl.baro_count >= FLIGHT_BARO_WINDOW, now - fl.resume_us, fl.h);
+}
+
 static void poll_drogue(uint64_t now)
 {
     if (drogue_step == FIRE_ASK)
     {
-        pyro_reason_t r = bean_pyro_on_apogee(has_pyros(&active), drogue_wait_ms);
+        if (!may_fire(now))
+        {
+            return;
+        }
+        uint32_t wait_ms = drogue_due_us > now ? (uint32_t)((drogue_due_us - now) / 1000) : 0;
+        pyro_reason_t r  = bean_pyro_on_apogee(has_pyros(&active), wait_ms);
         if (r == PYRO_BUSY)
         {
             return; // again on the next run
         }
-        drogue_step = r == PYRO_PENDING ? FIRE_WAIT : FIRE_IDLE;
-        recorder_note("pyro at apogee: %s, wait %u ms", pyro_reason_name(r), (unsigned)drogue_wait_ms);
+        // Already fired: before a restart. The result tells when, so the main can follow
+        drogue_step = r == PYRO_PENDING || r == PYRO_ALREADY_FIRED ? FIRE_WAIT : FIRE_IDLE;
+        recorder_note("pyro at apogee: %s, wait %u ms", pyro_reason_name(r), (unsigned)wait_ms);
     }
     if (drogue_step != FIRE_WAIT)
     {
@@ -425,7 +445,7 @@ static void poll_drogue(uint64_t now)
     drogue_step = FIRE_IDLE;
     recorder_note("pyro drogue: %s", pyro_reason_name(r));
     if (r == PYRO_FIRED || r == PYRO_USB)
-    { // FL-09 and FL-17 count from the real pulse. Given up on the USB pin: the main must stay possible
+    { // FL-09 and FL-17 count from the real pulse. PYRO_USB only exists in a bench simulation
         pyro_dual_drogue_fired(&dual, at_us);
     }
 }
@@ -440,7 +460,7 @@ static void handle_event(uint64_t now)
     {
         recorder_prepare();
         // The pyros were armed by handle_request(), or arm later on the auto path (SAF-06). A false
-        // launch comes back here with its pyros still armed. After a restart nothing arms (B20).
+        // launch comes back here with its pyros still armed. A restart in flight does not come here.
         pyro_auto_arm_reset(&pyro_hold);
     }
     else if (state_change && e->to == FLIGHT_STATE_PRELAUNCH)
@@ -468,16 +488,23 @@ static void handle_event(uint64_t now)
     else if (e->to == FLIGHT_STATE_DESCENT || e->to == FLIGHT_STATE_DROGUE)
     {
         descent_us = now;
+        if (e->reason != FLIGHT_REASON_RESTART)
+        {
+            apogee_us = now;
+        }
         // Apogee: fire the drogue, or the only parachute (SAF-03). The longest of two waits applies
         // (FSD 452/453): apogee_lock_s since launch, apogee_delay_s after the highest point. The
-        // executor waits, checks USB and fires; poll_drogue() hears what really happened.
+        // executor waits and fires; poll_drogue() hears what really happened. After a restart this asks again,
+        // and the executor knows what already fired. Both times can then lie before the zero of the clock, so only
+        // use differences.
         uint64_t lock_us         = (uint64_t)active.apogee_lock_s * 1000000ULL;
-        uint64_t since_launch_us = (now >= fl.launch_us) ? (now - fl.launch_us) : 0;
+        uint64_t since_launch_us = now - fl.launch_us, since_apogee_us = now - apogee_us;
         uint64_t wait_lock_us    = (since_launch_us < lock_us) ? (lock_us - since_launch_us) : 0;
-        uint64_t wait_delay_us   = (uint64_t)active.apogee_delay_s * 1000000ULL;
+        uint64_t delay_us        = (uint64_t)active.apogee_delay_s * 1000000ULL;
+        uint64_t wait_delay_us   = (since_apogee_us < delay_us) ? (delay_us - since_apogee_us) : 0;
         uint64_t wait_us         = (wait_lock_us > wait_delay_us) ? wait_lock_us : wait_delay_us;
-        drogue_wait_ms = (uint32_t)(wait_us / 1000);
-        drogue_step    = FIRE_ASK;
+        drogue_due_us = now + wait_us;
+        drogue_step   = FIRE_ASK;
         poll_drogue(now);
     }
     else if (e->to == FLIGHT_STATE_LANDED)
@@ -571,7 +598,7 @@ static void handle_request(uint64_t now)
 // changes to MAIN after a real pulse. The sign flips because the flight logic counts up as positive.
 static void poll_main(uint64_t now)
 {
-    if (main_step == FIRE_IDLE && pyro_dual_sample(&dual, now, fl.h, -fl.v))
+    if (main_step == FIRE_IDLE && pyro_dual_sample(&dual, now, fl.h, -fl.v, flight_logic_baro_ok(&fl)) && may_fire(now))
     {
         pyro_reason_t r = bean_pyro_on_main(active.recovery_dual, 0);
         if (r == PYRO_BUSY)
@@ -580,7 +607,7 @@ static void poll_main(uint64_t now)
         }
         pyro_dual_main_requested(&dual);
         recorder_note("pyro main: %s", pyro_reason_name(r));
-        if (r != PYRO_PENDING)
+        if (r != PYRO_PENDING && r != PYRO_ALREADY_FIRED) // already fired: just before a restart
         {
             pyro_dual_main_result(&dual, false);
             return;
@@ -603,7 +630,10 @@ static void poll_main(uint64_t now)
     if (r == PYRO_FIRED)
     {
         main_us = at_us;
-        if (flight_logic_enter_main(&fl, dual.fast_descent ? FLIGHT_REASON_FAST_DESCENT : FLIGHT_REASON_HEIGHT))
+        flight_reason_t why = dual.baro_lost      ? FLIGHT_REASON_SENSOR_FAILED
+                              : dual.fast_descent ? FLIGHT_REASON_FAST_DESCENT
+                                                  : FLIGHT_REASON_HEIGHT;
+        if (flight_logic_enter_main(&fl, why))
         {
             handle_event(now);
         }
@@ -623,10 +653,12 @@ static bool log_fast(uint64_t now)
         return !slow_only && now - descent_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
     case FLIGHT_STATE_DROGUE:
         // V4 (FSD 295): fast for 3 s after the apogee, and again from 1 s before the main can fire
-        return !slow_only && now - fl.launch_us < FAST_LIMIT_US &&
-               (now - descent_us < FAST_AFTER_US || pyro_dual_log_fast(&dual, fl.h, -fl.v));
+        // David, 2026-12-22: around a main that can really fire also later than the 60 s of LOG-08
+        return !slow_only && ((now - fl.launch_us < FAST_LIMIT_US && now - descent_us < FAST_AFTER_US) ||
+                              ((now - fl.launch_us < FAST_LIMIT_US || dual.drogue_fired) &&
+                               pyro_dual_log_fast(&dual, fl.h, -fl.v)));
     case FLIGHT_STATE_MAIN: // V4 (FSD 295): fast again around the main, 1 s before to 3 s after.
-        return !slow_only && now - main_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
+        return !slow_only && now - main_us < FAST_AFTER_US;
     default:
         return false;
     }
@@ -658,22 +690,37 @@ static void flight_task(void *arg)
     flight_logic_init(&fl, &active.logic);
     if (interrupted)
     {
-        uint64_t now = (uint64_t)esp_timer_get_time();
+        uint64_t now   = (uint64_t)esp_timer_get_time();
+        float outage_s = (esp_rtc_get_time_us() - resume_copy.rtc_us) / 1e6f;
         fl           = resume_copy.fl;
         slow_only    = resume_copy.slow_only;
         save_count   = resume_copy.count;
         descent_us   = now; // log fast again for a moment when the reset came after apogee
-        if (flight_logic_resume(&fl, now, (esp_rtc_get_time_us() - resume_copy.rtc_us) / 1e6f))
+        if (flight_logic_resume(&fl, now, outage_s))
         {
+            active      = resume_copy.settings;
+            apogee_us   = now - resume_copy.since_apogee_us - (uint64_t)(outage_s * 1e6f);
+            resumed     = true;
             launch_tick = resume_copy.launch_tick;
             tick_offset = launch_tick - (ticks(now) - (uint32_t)((now - fl.launch_us) / FLOG_TICK_US));
-            pyro_dual_init(&dual, active.main_altitude_m, active.fl17); // for the logging; no pyros (B20)
+            pyro_dual_init(&dual, active.main_altitude_m, active.fl17);
+            // FL-12, SAF-08: the pyros continue too, without what already fired (David, 2026-12-22)
+            if (has_pyros(&active))
+            {
+                bool armed = bean_pyro_resume(true, outage_s);
+                recorder_note("restart in flight, pyros %s", armed ? "armed again" : "NOT armed");
+            }
             handle_event(now);
         }
         else
         {
+            bean_pyro_resume(false, 0.0f);
             flight_logic_init(&fl, &active.logic);
         }
+    }
+    else
+    {
+        bean_pyro_resume(false, 0.0f);
     }
     if (start_timer() != ESP_OK)
     {
@@ -683,8 +730,8 @@ static void flight_task(void *arg)
         taskEXIT_CRITICAL(&lock);
         vTaskDelete(NULL);
     }
-    // Reports a stopped sample timer. The watchdog only prints: CONFIG_ESP_TASK_WDT_PANIC must stay off,
-    // because a restart in flight means no parachutes (B20)
+    // Reports a stopped sample timer. The watchdog only prints: CONFIG_ESP_TASK_WDT_PANIC must stay off:
+    // a restart in flight costs time and measurements
 #ifndef CONFIG_ESP_TASK_WDT_PANIC
     bool watched = esp_task_wdt_add(NULL) == ESP_OK;
 #else

@@ -26,7 +26,9 @@ Files in `components/bean_flight`. The first two have no hardware dependency and
 
 After an unexpected reset in flight, the state comes back from RTC memory and the log continues in the same file.
 
-The pyro outputs are locked low at the start of `app_main`. There is no code that can fire them.
+The pyro outputs are locked low at the start of `app_main`. Only the fire task in `components/bean_pyro/bean_pyro.c` can drive them, after a decision by `pyro_logic.c` in a confirmed flight. The USB pin plays no part in a confirmed flight.
+
+After a reset in flight both the flight and the pyros continue. The state of both pyro slots is kept in RTC memory and is written before each pulse, so a brownout by a pulse never fires the same channel again. The pyros stay unarmed after a power loss or an outage of more than 10 s, and nothing fires after a restart while the barometer shows less than 15 m. If the barometer fails for 3 s under the drogue, the main parachute fires at any height.
 
 ## Battery
 

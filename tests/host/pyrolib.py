@@ -56,7 +56,6 @@ class FireT(ctypes.Structure):
     _fields_ = [
         ("session", ctypes.c_uint32),
         ("due_us", ctypes.c_uint64),
-        ("clear", ctypes.c_uint8),
     ]
 
 
@@ -89,6 +88,8 @@ class Dual(ctypes.Structure):
         ("main_ended", ctypes.c_bool),
         ("main_fired", ctypes.c_bool),
         ("fast_descent", ctypes.c_bool),
+        ("baro_lost", ctypes.c_bool),
+        ("lost_us", ctypes.c_uint32),
         ("fast_us", ctypes.c_uint32),
         ("below_us", ctypes.c_uint32),
         ("last_us", ctypes.c_uint64),
@@ -161,6 +162,7 @@ def build():
         ctypes.c_uint64,
         ctypes.c_float,
         ctypes.c_float,
+        ctypes.c_bool,
     ]
     L.pyro_dual_sample.restype = ctypes.c_bool
     L.pyro_dual_main_fired.argtypes = [ctypes.POINTER(Dual)]
@@ -180,6 +182,9 @@ def build():
     L.pyro_fire_request.restype = ctypes.c_int
     L.pyro_fire_step.argtypes = [ctypes.POINTER(FireT), ctypes.POINTER(Logic), ctypes.c_bool, ctypes.c_uint64]
     L.pyro_fire_step.restype = ctypes.c_int
+    L.pyro_logic_resume.argtypes = [ctypes.POINTER(Logic), ctypes.POINTER(Logic), ctypes.c_float]
+    L.pyro_resume_may_fire.argtypes = [ctypes.c_bool, ctypes.c_bool, ctypes.c_uint64, ctypes.c_float]
+    L.pyro_resume_may_fire.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -236,6 +241,12 @@ class Pyro:
             t += 10_000
         return PENDING, t
 
+    def after_reset(s, outage_s=1.0):
+        """The same slot after a reset in flight."""
+        p = Pyro(s.channel, s.pulse)
+        s.L.pyro_logic_resume(p.p, s.p, outage_s)
+        return p
+
     def state_name(s):
         return s.L.pyro_state_name(s.state()).decode()
 
@@ -275,6 +286,11 @@ class DisarmHold:
     @property
     def complete(s):
         return s.p.tilted_us >= DISARM_HOLD_MS * 1000
+
+
+def resume_may_fire(baro_ok, settled, since_ms, altitude_m):
+    """May a parachute fire after a reset in flight?"""
+    return bool(build().pyro_resume_may_fire(baro_ok, settled, since_ms * 1000, altitude_m))
 
 
 def flight_can_arm(drogue, main, dual=True, channel=0, main_channel=1, pulse=PULSE_DEFAULT):
@@ -366,9 +382,9 @@ class DualCtl:
         """Mark the drogue charge as fired; starts the FL-09 / FL-17 clocks."""
         s.L.pyro_dual_drogue_fired(s.p, int(now_us))
 
-    def sample(s, now_us, altitude_m, v_down_m_s):
+    def sample(s, now_us, altitude_m, v_down_m_s, baro_ok=True):
         """One sample: altitude_m in m, v_down_m_s positive while descending."""
-        return bool(s.L.pyro_dual_sample(s.p, int(now_us), float(altitude_m), float(v_down_m_s)))
+        return bool(s.L.pyro_dual_sample(s.p, int(now_us), float(altitude_m), float(v_down_m_s), baro_ok))
 
     def requested(s):
         s.L.pyro_dual_main_requested(s.p)

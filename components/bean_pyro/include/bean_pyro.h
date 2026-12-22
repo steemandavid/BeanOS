@@ -32,8 +32,12 @@ extern "C"
 esp_err_t bean_pyro_init(void);
 
 // Two slots: the drogue (or the only parachute), fired at the apogee, and the main parachute of a
-// dual deploy (V4), fired on its altitude decision. Arming is RAM-only (B20): a reboot leaves both
-// unarmed. A slot that fired can only be armed again after a restart (SAF-04).
+// dual deploy (V4), fired on its altitude decision. A power loss leaves both unarmed; after a
+// reset in flight bean_pyro_resume() continues with them. A slot that fired can only be armed again after a restart (SAF-04).
+
+// Once at every start, before any arming. in_flight: a reset in a confirmed or starting flight, outage_s after the
+// last sign of life. Returns true when a slot is armed again. Otherwise the kept state is thrown away.
+bool bean_pyro_resume(bool in_flight, float outage_s);
 
 // Can every slot this flight needs still be armed? Ask before arming the flight itself.
 bool bean_pyro_can_arm(bool dual, int channel, int main_channel, int pulse_ms);
@@ -47,7 +51,7 @@ void bean_pyro_disarm(void);
 
 // Called by the flight once, at the apogee. recovery_set is the config choice (SAF-03). delay_ms is
 // the apogee lock and the post-apogee delay folded into one wait. PYRO_PENDING: accepted; the fire
-// task waits, checks USB (SAF-02) and fires. Anything else: refused. Never blocks.
+// task waits and fires, whatever the USB pin says: the flight only calls this in a confirmed flight. Anything else: refused. Never blocks.
 pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms);
 
 // The same for the main parachute, when pyro_dual_sample() says it is due. dual_set is the "dual
@@ -55,7 +59,7 @@ pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms);
 pyro_reason_t bean_pyro_on_main(bool dual_set, uint32_t delay_ms);
 
 // What became of the last request: PYRO_PENDING while it waits, PYRO_FIRED once the pulse started
-// (at_us, esp_timer clock), PYRO_USB when the pin stayed high, PYRO_CANCELLED after a disarm.
+// (at_us, esp_timer clock), PYRO_USB only in a bench simulation, PYRO_CANCELLED after a disarm.
 pyro_reason_t bean_pyro_result(bool main_slot, uint64_t *at_us);
 
 // The current decision-layer state of the worse slot (drogue or main), for the

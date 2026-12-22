@@ -26,17 +26,18 @@ class Saaf01FreshSafe(unittest.TestCase):
 
 
 class Saaf02Usb(unittest.TestCase):
+    """SAF-02: nothing fires on the connector. In a confirmed flight the USB pin does not count."""
+
     def test_never_fires_on_the_connector(self):
         p = Pyro()
         p.arm()
-        self.assertEqual(p.event(recovery=True, confirmed=True, apogee=True, usb=True), USB)
+        self.assertEqual(p.event(recovery=True, confirmed=False, apogee=True, usb=True), USB)
+        self.assertFalse(p.p.fired)
 
-    def test_usb_blocks_even_when_armed_and_confirmed(self):
+    def test_ignored_in_a_confirmed_flight(self):
         p = Pyro()
         p.arm()
-        r = p.event(recovery=True, confirmed=True, apogee=True, usb=True)
-        self.assertEqual(r, USB)
-        self.assertNotEqual(r, FIRED)
+        self.assertEqual(p.event(recovery=True, confirmed=True, apogee=True, usb=True), FIRED)
 
 
 class Saaf03Gates(unittest.TestCase):
@@ -597,10 +598,11 @@ class DualMainEventV4(unittest.TestCase):
         p.arm()
         self.assertEqual(p.event_main(dual=True, confirmed=False), NOT_CONFIRMED)
 
-    def test_usb_never_fires(self):
+    def test_usb_only_counts_without_a_confirmed_flight(self):
         p = Pyro()
         p.arm()
-        self.assertEqual(p.event_main(dual=True, confirmed=True, usb=True), USB)
+        self.assertEqual(p.event_main(dual=True, confirmed=False, usb=True), USB)
+        self.assertEqual(p.event_main(dual=True, confirmed=True, usb=True), FIRED)
 
     def test_not_armed(self):
         p = Pyro()
@@ -666,7 +668,7 @@ class SecondFlight(unittest.TestCase):
 
 
 class WaitingFire(unittest.TestCase):
-    """M1, M2, M3: the fire that waits for its delay and for a clear USB pin."""
+    """M2, M3: the fire that waits for its delay."""
 
     S = 1_000_000
 
@@ -678,31 +680,19 @@ class WaitingFire(unittest.TestCase):
         self.assertFalse(p.p.fired)  # not latched before the pulse
         return p, f
 
-    def test_fires_within_30_ms(self):
+    def test_fires_at_once(self):
         p, f = self.pending()
-        r, t = p.run(f, 0)
-        self.assertEqual(r, FIRED)
-        self.assertLessEqual(t, 30_000)
-        self.assertEqual(p.step(f, t + 10_000), ALREADY_FIRED)
+        self.assertEqual(p.run(f, 0), (FIRED, 0))
+        self.assertEqual(p.step(f, 10_000), ALREADY_FIRED)
 
     def test_waits_for_the_delay(self):
         p, f = self.pending(delay_ms=3000)
         self.assertEqual(p.run(f, 0), (FIRED, 3 * self.S))
 
-    def test_one_high_reading_only_postpones(self):
-        p, f = self.pending(delay_ms=1000)
-        r, t = p.run(f, 0, usb=lambda t: t == self.S)
-        self.assertEqual(r, FIRED)
-        self.assertLess(t, self.S + 50_000)
-
-    def test_usb_never_fires_and_is_given_up(self):
+    def test_bench_simulation_on_usb_refuses(self):
         p, f = self.pending()
-        self.assertEqual(p.run(f, 0, usb=lambda t: True), (USB, 5 * self.S))
+        self.assertEqual(p.run(f, 0, usb=lambda t: True), (USB, 0))
         self.assertFalse(p.p.fired)
-
-    def test_single_low_reading_on_usb_does_not_fire(self):
-        p, f = self.pending()
-        self.assertEqual(p.run(f, 0, usb=lambda t: t // 10_000 % 3 != 0)[0], USB)
 
     def test_landing_cancels_a_delayed_fire(self):
         p, f = self.pending(delay_ms=30_000)
@@ -767,6 +757,103 @@ class DualClocks(unittest.TestCase):
     def test_fast_logging_before_fl17(self):
         self.assertTrue(DualCtl(fl17=True).log_fast(900.0, 45.0))
         self.assertFalse(DualCtl(fl17=False).log_fast(900.0, 45.0))
+
+
+class DualWithoutBarometer(unittest.TestCase):
+    """The main opens at any height after 3 s without a barometer (David, 2026-12-22)."""
+
+    MS = 1000
+
+    def first_due(self, d, start, stop, ok, altitude=400.0, v=0.0):
+        return next((ms for ms in range(start, stop, 10) if d.sample(ms * self.MS, altitude, v, ok(ms))), None)
+
+    def test_main_after_3_s(self):
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertEqual(self.first_due(d, 10, 20000, lambda ms: ms < 5000), 7990)
+        self.assertTrue(d.p.baro_lost)
+        self.assertFalse(d.p.fast_descent)
+
+    def test_already_lost_at_the_apogee(self):
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertEqual(self.first_due(d, 10, 9000, lambda ms: False), 3000)
+
+    def test_short_dropouts_do_not_fire(self):
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertIsNone(self.first_due(d, 10, 60000, lambda ms: ms % 3000 < 50))
+
+    def test_guessed_height_and_speed_are_not_used(self):
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(0)
+        self.assertEqual(self.first_due(d, 10, 9000, lambda ms: False, altitude=10.0, v=90.0), 3000)
+
+    def test_never_without_the_drogue(self):
+        self.assertIsNone(self.first_due(DualCtl(main_alt_m=150), 10, 9000, lambda ms: False))
+
+    def test_logs_fast_meanwhile(self):
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertFalse(d.log_fast(400.0, 5.0))
+        d.sample(10 * self.MS, 400.0, 5.0, False)
+        self.assertTrue(d.log_fast(400.0, 5.0))
+
+
+class ResetInFlight(unittest.TestCase):
+    """FL-12 and SAF-08: the pyros continue after a reset in flight (David, 2026-12-22)."""
+
+    def test_armed_slot_fires_after_a_reset(self):
+        p = Pyro(channel=2, pulse=500)
+        p.arm()
+        q = p.after_reset()
+        self.assertEqual((q.p.channel, q.p.pulse_ms), (2, 500))
+        self.assertEqual(q.event(apogee=True), FIRED)
+
+    def test_fired_slot_never_fires_again(self):
+        p = Pyro()
+        p.arm()
+        p.event(apogee=True)
+        self.assertEqual(p.after_reset().event(apogee=True), ALREADY_FIRED)
+        self.assertEqual(p.after_reset().after_reset().event(apogee=True), ALREADY_FIRED)
+
+    def test_brownout_by_the_drogue_leaves_the_main(self):
+        drogue, main = Pyro(channel=0), Pyro(channel=1)
+        drogue.arm()
+        main.arm()
+        drogue.event(apogee=True)
+        self.assertEqual(drogue.after_reset().event(apogee=True), ALREADY_FIRED)
+        self.assertEqual(main.after_reset().event_main(), FIRED)
+
+    def test_unarmed_stays_unarmed(self):
+        self.assertEqual(Pyro().after_reset().event(apogee=True), NOT_ARMED)
+        p = Pyro()
+        p.arm()
+        p.disarm()
+        self.assertEqual(p.after_reset().event(apogee=True), NOT_ARMED)
+
+    def test_not_after_a_long_outage(self):
+        p = Pyro()
+        p.arm()
+        self.assertEqual(p.after_reset(10.0).event(apogee=True), FIRED)
+        self.assertEqual(p.after_reset(10.5).event(apogee=True), NOT_ARMED)
+        self.assertEqual(p.after_reset(-1.0).event(apogee=True), NOT_ARMED)
+
+    def test_damaged_copy_is_not_armed(self):
+        p = Pyro()
+        p.arm(channel=7)
+        self.assertEqual(p.after_reset().event(apogee=True), NOT_ARMED)
+
+    def test_waits_for_a_fresh_height(self):
+        self.assertFalse(resume_may_fire(True, False, 500, 300.0))
+        self.assertTrue(resume_may_fire(True, True, 500, 300.0))
+
+    def test_not_on_the_ground(self):
+        self.assertFalse(resume_may_fire(True, True, 5000, 14.0))
+
+    def test_failed_barometer_does_not_cost_the_parachute(self):
+        self.assertFalse(resume_may_fire(False, False, 900, 0.0))
+        self.assertTrue(resume_may_fire(False, False, 1000, 0.0))
 
 
 class ArmCodeUse(unittest.TestCase):

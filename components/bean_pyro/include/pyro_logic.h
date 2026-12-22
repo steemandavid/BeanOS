@@ -45,8 +45,8 @@ typedef enum
     PYRO_NOT_CONFIRMED,    // SAF-03: the flight is not confirmed
     PYRO_NOT_APOGEE,       // SAF-03: the phase does not allow a fire
     PYRO_ALREADY_FIRED,    // SAF-04: this channel already fired in this session
-    PYRO_USB,              // SAF-02: powered from the connector
-    PYRO_PENDING,          // accepted, waiting for its delay and for a clear USB pin
+    PYRO_USB,              // SAF-02: powered from the connector, and no confirmed flight
+    PYRO_PENDING,          // accepted, waiting for its delay
     PYRO_BUSY,             // the fire queue was full, ask again
     PYRO_CANCELLED,        // disarmed or landed before the pulse
     PYRO_COUNT
@@ -54,7 +54,7 @@ typedef enum
 
 typedef struct
 {
-    bool armed;   // armed in this session; B20: RAM only, never written to flash
+    bool armed;   // armed in this session; survives a reset in flight, never a power loss
     bool fired;   // a fire has happened in this session; SAF-04: never fires twice
     int channel;  // the armed channel, 0..3; set by pyro_logic_arm
     int pulse_ms; // the armed pulse duration in ms; set by pyro_logic_arm
@@ -179,13 +179,16 @@ bool pyro_web_session_valid(const char *stored, const char *presented, int64_t n
 #define PYRO_DUAL_FL17_HOLD_MS 3000
 #define PYRO_DUAL_FL17_PERSIST_MS 300 // one wrong speed estimate must not fire the main
 
+// Without a barometer nobody knows the altitude. After this time under the drogue the main fires at any
+// height: a long drift is better than a landing at drogue speed (David, 2026-12-22).
+#define PYRO_DUAL_BARO_LOST_MS 3000
+
 // Fast logging around the main (FSD 5.1): the band above the set altitude covers 1 s of descent,
 // and never less than this.
 #define PYRO_DUAL_FAST_MIN_M 10.0f
 
 // The main-parachute decision of a dual deploy. Single-task only (the flight task feeds it every
-// run). B20: both latches are RAM only; a reboot during the flight can never fire a channel
-// that is not armed again.
+// run).
 typedef struct
 {
     bool drogue_fired;  // the drogue charge fired in this session; hard gate for the main
@@ -194,6 +197,8 @@ typedef struct
     bool main_ended;    // the executor gave a final answer, fired or not
     bool main_fired;    // the main parachute really fired in this session; B20: never fires again
     bool fast_descent;  // the last due decision came from FL-17, not from the altitude
+    bool baro_lost;     // the last due decision came from a failed barometer
+    uint32_t lost_us;   // continuous time without a barometer; saturates at PYRO_DUAL_BARO_LOST_MS
     uint32_t fast_us;   // continuous time faster than the FL-17 rate; saturates at 300 ms
     uint32_t below_us;  // continuous time below the set altitude; saturates at the 300 ms window
     uint64_t last_us;   // logical time of the last sample, so the dt comes from inside the state
@@ -205,17 +210,17 @@ typedef struct
 void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17);
 
 // Mark the drogue charge as fired. now_us is the moment of the pulse, not of the request (FL-09), and may
-// lie slightly after the next sample. Also called when the drogue was given up because of the USB pin: the
-// main then stays possible.
+// lie slightly after the next sample.
 void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us);
 
 // One sample per flight run, while the craft is descending after the drogue.
 // altitude_m is the estimated altitude in m; v_down_m_s is the descent speed in m/s, positive
 // while descending (the caller converts from the flight estimates, which are positive on ascent).
-// Returns true as long as the main parachute must fire (FL-08 plus FL-09, or FL-17) and nobody confirmed
+// baro_ok false: altitude and speed are only guesses and are not used.
+// Returns true as long as the main parachute must fire (FL-08 plus FL-09, FL-17, or no barometer) and nobody confirmed
 // the request with pyro_dual_main_requested().
 // Before the drogue fired it never returns true: the main parachute never fires without the drogue.
-bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s);
+bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s, bool baro_ok);
 
 void pyro_dual_main_requested(pyro_dual_t *d);
 void pyro_dual_main_result(pyro_dual_t *d, bool fired); // the final answer of the executor
@@ -257,25 +262,32 @@ pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx);
 // ctx->recovery_set must mean "dual deploy selected" and ctx->at_apogee is ignored.
 pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx);
 
-// A fire that waits for its delay and for a clear USB pin (SAF-02). The pin must read low
-// PYRO_USB_CLEAR_READS times in a row; one high reading only postpones the fire. When the pin is still
-// high PYRO_USB_RETRY_MS after the due time, the fire is given up.
-#define PYRO_USB_CLEAR_READS 3
-#define PYRO_USB_RETRY_MS 5000
+// A fire that waits for its delay
 typedef struct
 {
     uint32_t session;
     uint64_t due_us;
-    uint8_t clear; // low readings of the USB pin in a row
 } pyro_fire_t;
 
-// Checks every gate except USB, and latches nothing. PYRO_PENDING: accepted, step it until it ends.
+// Checks every gate, and latches nothing. PYRO_PENDING: accepted, step it until it ends.
 pyro_reason_t pyro_fire_request(pyro_fire_t *f, const pyro_logic_t *py, const pyro_context_t *ctx, bool main_slot,
                                 uint64_t now_us, uint32_t delay_ms);
 
-// One USB reading. PYRO_PENDING: call again. PYRO_FIRED: drive the pulse now; only this sets py->fired.
-// PYRO_CANCELLED: disarmed. PYRO_USB: given up.
-pyro_reason_t pyro_fire_step(pyro_fire_t *f, pyro_logic_t *py, bool usb_powered, uint64_t now_us);
+// PYRO_PENDING: call again. PYRO_FIRED: drive the pulse now; only this sets py->fired. PYRO_CANCELLED: disarmed.
+// USB does not count here: a request only exists in a confirmed flight. on_bench is for simulated flights with
+// real pins; it refuses with PYRO_USB.
+pyro_reason_t pyro_fire_step(pyro_fire_t *f, pyro_logic_t *py, bool on_bench, uint64_t now_us);
+
+// A reset in flight (FL-12, SAF-08): continue with the slot as it was kept. A slot that fired stays fired. After a
+// longer outage than this the rocket may be on the ground with people near it, so the slot is not armed again.
+#define PYRO_RESUME_MAX_OUTAGE_S 10.0f
+void pyro_logic_resume(pyro_logic_t *py, const pyro_logic_t *kept, float outage_s);
+
+// After such a reset, may a parachute fire now? First the barometer must have a fresh height, at most
+// PYRO_RESUME_SETTLE_MS. Below PYRO_RESUME_MIN_M (the confirmation height of FL-03) the rocket has probably landed.
+#define PYRO_RESUME_SETTLE_MS 1000
+#define PYRO_RESUME_MIN_M 15.0f
+bool pyro_resume_may_fire(bool baro_ok, bool baro_settled, uint64_t since_us, float altitude_m);
 
 pyro_state_t pyro_logic_state(const pyro_logic_t *py);
 

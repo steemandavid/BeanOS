@@ -366,7 +366,9 @@ void pyro_dual_reset(pyro_dual_t *d)
     d->main_ended = false;
     d->main_fired = false;
     d->fast_descent = false;
+    d->baro_lost = false;
     d->fast_us = 0;
+    d->lost_us = 0;
     d->below_us = 0;
     d->last_us = 0;
 }
@@ -381,6 +383,7 @@ void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us)
     d->drogue_us = now_us;
     d->below_us = 0;  // the 300 ms windows start at the fire
     d->fast_us = 0;
+    d->lost_us = 0;
     d->last_us = now_us;
 }
 
@@ -394,7 +397,7 @@ static uint32_t hold_time(uint32_t held_us, bool condition, uint64_t dt_us, uint
     return dt_us >= limit_us - held_us ? limit_us : held_us + (uint32_t)dt_us;
 }
 
-bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s)
+bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s, bool baro_ok)
 {
     if (d->main_requested || d->main_fired)
     {
@@ -409,8 +412,9 @@ bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v
     d->last_us = now_us;
     // FL-08 (FSD 256): 300 ms below the set altitude without interruption. FL-17: the same for the speed.
     const uint32_t below_limit = PYRO_DUAL_BELOW_MS * 1000U, fast_limit = PYRO_DUAL_FL17_PERSIST_MS * 1000U;
-    d->below_us = hold_time(d->below_us, altitude_m < d->main_alt_m, dt, below_limit);
-    d->fast_us  = hold_time(d->fast_us, v_down_m_s > PYRO_DUAL_FL17_RATE_M_S, dt, fast_limit);
+    d->below_us = hold_time(d->below_us, baro_ok && altitude_m < d->main_alt_m, dt, below_limit);
+    d->fast_us  = hold_time(d->fast_us, baro_ok && v_down_m_s > PYRO_DUAL_FL17_RATE_M_S, dt, fast_limit);
+    d->lost_us  = hold_time(d->lost_us, !baro_ok, dt, PYRO_DUAL_BARO_LOST_MS * 1000U);
 
     // The pulse can be slightly newer than this sample, so never let the difference wrap around
     uint64_t since_us = now_us > d->drogue_us ? now_us - d->drogue_us : 0;
@@ -420,8 +424,10 @@ bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v
     // FL-17 (FSD 265): 3 s after the drogue still faster than 50 m/s, so the drogue did not open.
     // The altitude condition is waived.
     bool fast_due   = d->fl17 && d->fast_us >= fast_limit && since_us >= PYRO_DUAL_FL17_HOLD_MS * 1000ULL;
+    bool lost_due   = d->lost_us >= PYRO_DUAL_BARO_LOST_MS * 1000U && since_us >= PYRO_DUAL_MAIN_DELAY_MS * 1000ULL;
     d->fast_descent = fast_due && !height_due;
-    return height_due || fast_due;
+    d->baro_lost    = lost_due;
+    return height_due || fast_due || lost_due;
 }
 
 void pyro_dual_main_requested(pyro_dual_t *d)
@@ -442,6 +448,10 @@ bool pyro_dual_log_fast(const pyro_dual_t *d, float altitude_m, float v_down_m_s
         return false;
     }
     float margin = v_down_m_s > PYRO_DUAL_FAST_MIN_M ? v_down_m_s : PYRO_DUAL_FAST_MIN_M; // 1 s of descent
+    if (d->lost_us > 0)
+    {
+        return true;
+    }
     // At free fall, 10 m/s below the FL-17 rate is also about 1 s before it
     return altitude_m < d->main_alt_m + margin || (d->fl17 && v_down_m_s > PYRO_DUAL_FL17_RATE_M_S - 10.0f);
 }
@@ -458,9 +468,10 @@ static pyro_reason_t check_gates(const pyro_logic_t *py, const pyro_context_t *c
     {
         return PYRO_NOT_ARMED;
     }
-    if (ctx->usb_powered)
+    if (ctx->usb_powered && !ctx->flight_confirmed)
     {
-        // SAF-02: on the connector nothing may fire, even when armed and confirmed.
+        // SAF-02: on the connector nothing may fire. In a confirmed flight the pin does not count: there is no
+        // cable, and a wrong reading must never cost a parachute (David, 2026-12-22).
         return PYRO_USB;
     }
     if (!py->armed)
@@ -524,44 +535,54 @@ pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx)
 pyro_reason_t pyro_fire_request(pyro_fire_t *f, const pyro_logic_t *py, const pyro_context_t *ctx, bool main_slot,
                                 uint64_t now_us, uint32_t delay_ms)
 {
-    pyro_context_t c     = *ctx;
-    c.usb_powered        = false; // checked by every pyro_fire_step()
-    pyro_reason_t reason = check_gates(py, &c, !main_slot);
+    pyro_reason_t reason = check_gates(py, ctx, !main_slot);
     if (reason != PYRO_FIRED)
     {
         return reason;
     }
     f->session = py->session;
     f->due_us  = now_us + delay_ms * 1000ULL;
-    f->clear   = 0;
     return PYRO_PENDING;
 }
 
-pyro_reason_t pyro_fire_step(pyro_fire_t *f, pyro_logic_t *py, bool usb_powered, uint64_t now_us)
+pyro_reason_t pyro_fire_step(pyro_fire_t *f, pyro_logic_t *py, bool on_bench, uint64_t now_us)
 {
     if (!py->armed || py->session != f->session)
     {
         return PYRO_CANCELLED;
     }
-    if (usb_powered)
-    {
-        f->clear = 0;
-    }
-    else if (f->clear < PYRO_USB_CLEAR_READS)
-    {
-        f->clear++;
-    }
     if (now_us < f->due_us)
     {
         return PYRO_PENDING;
     }
-    if (f->clear >= PYRO_USB_CLEAR_READS)
+    if (on_bench)
     {
-        // Recovery, confirmation and phase were checked by the request; a landing disarms
-        const pyro_context_t ctx = { .recovery_set = true, .flight_confirmed = true, .at_apogee = true };
-        return pyro_logic_event(py, &ctx);
+        return PYRO_USB;
     }
-    return now_us - f->due_us >= PYRO_USB_RETRY_MS * 1000ULL ? PYRO_USB : PYRO_PENDING;
+    // Recovery, confirmation and phase were checked by the request; a landing disarms
+    const pyro_context_t ctx = { .recovery_set = true, .flight_confirmed = true, .at_apogee = true };
+    return pyro_logic_event(py, &ctx);
+}
+
+void pyro_logic_resume(pyro_logic_t *py, const pyro_logic_t *kept, float outage_s)
+{
+    pyro_logic_init(py);
+    py->fired = kept->fired;
+    if (pyro_config_ok(kept->channel, kept->pulse_ms))
+    {
+        py->channel  = kept->channel;
+        py->pulse_ms = kept->pulse_ms;
+        py->armed    = kept->armed && outage_s >= 0.0f && outage_s <= PYRO_RESUME_MAX_OUTAGE_S;
+    }
+}
+
+bool pyro_resume_may_fire(bool baro_ok, bool baro_settled, uint64_t since_us, float altitude_m)
+{
+    if (!baro_settled)
+    { // No fresh height. A failed barometer must not cost the parachute
+        return since_us >= PYRO_RESUME_SETTLE_MS * 1000ULL;
+    }
+    return !baro_ok || altitude_m > PYRO_RESUME_MIN_M;
 }
 
 pyro_state_t pyro_logic_state(const pyro_logic_t *py)
