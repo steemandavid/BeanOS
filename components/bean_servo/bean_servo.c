@@ -13,14 +13,20 @@
 
 #include "bean_servo.h"
 #include "servo_logic.h"
+#include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 const static char *TAG = "bean_servo";
 
 // One state and one config per servo (S0 = slot 0, S1 = slot 1).
 static servo_cfg_t    cfg[SERVO_CHANNELS];
 static servo_state_t  state[SERVO_CHANNELS];
-static bool           fresh_boot = true; // assume a real prelaunch until told otherwise
+static servo_boot_ctx_t boot; // not fresh until bean_servo_init() says so
+static esp_timer_handle_t test_timer[SERVO_CHANNELS]; // ends a test (ACT-07)
+static SemaphoreHandle_t lock; // decision and movement together: a test must not end after a free action
 static bool           servo_ready = false;
 static bool           servo_drive_enabled = false; // FSD 703 / O2 / O15: OFF by default
 
@@ -31,29 +37,53 @@ static uint16_t  sim_last_us = SERVO_NO_DRIVE;
 static int       sim_drive_count = 0;
 #endif
 
-esp_err_t bean_servo_init(void)
+static void servo_would_drive(int slot, uint16_t us);
+
+static void test_done(void *arg)
 {
+    int slot = (int)(intptr_t)arg;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    servo_would_drive(slot, servo_test_position(&cfg[slot], &state[slot], UINT32_MAX));
+    xSemaphoreGive(lock);
+}
+
+esp_err_t bean_servo_init(bool fresh)
+{
+    if (lock == NULL)
+        lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(lock != NULL, ESP_ERR_NO_MEM, TAG, "No memory for the lock");
+
     for (int i = 0; i < SERVO_CHANNELS; i++)
     {
+        const esp_timer_create_args_t args = { .callback = test_done, .arg = (void *)(intptr_t)i, .name = "servo_test" };
+        if (test_timer[i] == NULL)
+            ESP_RETURN_ON_ERROR(esp_timer_create(&args, &test_timer[i]), TAG, "Timer failed");
         cfg[i].rest_us = SERVO_REST_DEFAULT_US;
         cfg[i].active_us = SERVO_ACTIVE_DEFAULT_US;
         cfg[i].motion_ms = SERVO_MOTION_DEFAULT_MS;
-        servo_session_init(&state[i]); // ACT-06: rest before start
+        servo_session_init(&state[i]);
     }
-    fresh_boot = true;
+    boot.fresh_boot = fresh;
     servo_drive_enabled = false; // OFF until O2/O15 are measured and it is enabled
     servo_ready = true;
     ESP_LOGI(TAG, "Servo wrapper ready: drive GATED OFF (FSD 703, O2/O15 pending)");
+    // ACT-06: rest before start. After a restart in flight servo_position() gives SERVO_NO_DRIVE
+    for (int i = 0; i < SERVO_CHANNELS; i++)
+        servo_would_drive(i, servo_position(&cfg[i], &state[i], &boot));
     return ESP_OK;
 }
 
-void bean_servo_set_cfg(int slot, uint16_t rest_us, uint16_t active_us, uint32_t motion_ms)
+void bean_servo_set_cfg(int slot, int32_t rest_us, int32_t active_us, uint32_t motion_ms)
 {
     if (!servo_ready || slot < 0 || slot >= SERVO_CHANNELS)
         return;
+    if (!servo_pulse_in_range(rest_us) || !servo_pulse_in_range(active_us))
+        ESP_LOGW(TAG, "Servo %d position outside %d to %d us, limited", slot, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US);
+    xSemaphoreTake(lock, portMAX_DELAY);
     cfg[slot].rest_us = servo_clamp_pulse(rest_us);
     cfg[slot].active_us = servo_clamp_pulse(active_us);
     cfg[slot].motion_ms = servo_clamp_motion_ms(motion_ms);
+    xSemaphoreGive(lock);
 }
 
 void bean_servo_get_cfg(int slot, servo_cfg_t *out)
@@ -96,34 +126,39 @@ bool bean_servo_test(int slot, servo_phase_t phase)
         ESP_LOGW(TAG, "Servo %d test refused: not PRELAUNCH (ACT-07)", slot);
         return false;
     }
-    // A test slews the servo to its active position and back; the would-drive target is
-    // the active endpoint. (Rest-before-start is re-established by the next session.)
-    servo_would_drive(slot, servo_clamp_pulse(cfg[slot].active_us));
-    return true;
+    // To the active position now; test_done() brings it back to rest after the motion time
+    xSemaphoreTake(lock, portMAX_DELAY);
+    esp_timer_stop(test_timer[slot]); // an error only means that no test was running
+    bool started = esp_timer_start_once(test_timer[slot], cfg[slot].motion_ms * 1000ULL) == ESP_OK;
+    if (started) // without the timer it would never return
+        servo_would_drive(slot, servo_test_position(&cfg[slot], &state[slot], 0));
+    xSemaphoreGive(lock);
+    return started;
 }
 
 bool bean_servo_free_action(int slot, servo_phase_t phase)
 {
     if (!servo_ready || slot < 0 || slot >= SERVO_CHANNELS)
         return false;
-    // ACT-03: confirmed flight, at most once; after landing. The latch is set only when
-    // the move is actually allowed, so a refused attempt never latches.
-    if (!servo_move_allowed(phase, &state[slot]))
+    // ACT-03: confirmed flight, at most once, not after a restart in flight; or after landing.
+    // The latch is set only when the move is actually allowed, so a refused attempt never latches.
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool allowed = servo_move_allowed(phase, &state[slot], &boot);
+    if (allowed)
     {
-        ESP_LOGW(TAG, "Servo %d free action refused in this phase (ACT-03)", slot);
-        return false;
+        servo_mark_moved(&state[slot]); // ACT-06: now latched, will not return
+        servo_would_drive(slot, servo_clamp_pulse(cfg[slot].active_us));
     }
-    servo_mark_moved(&state[slot]); // ACT-06: now latched, will not return
-    servo_would_drive(slot, servo_clamp_pulse(cfg[slot].active_us));
-    return true;
+    xSemaphoreGive(lock);
+    if (!allowed)
+        ESP_LOGW(TAG, "Servo %d free action refused (ACT-03)", slot);
+    return allowed;
 }
 
 uint16_t bean_servo_position(int slot)
 {
     if (!servo_ready || slot < 0 || slot >= SERVO_CHANNELS)
         return SERVO_NO_DRIVE;
-    servo_boot_ctx_t boot;
-    boot.fresh_boot = fresh_boot;
     return servo_position(&cfg[slot], &state[slot], &boot);
 }
 
@@ -138,18 +173,16 @@ void bean_servo_session_init(void)
 {
     if (!servo_ready)
         return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    servo_session_begin(state, SERVO_CHANNELS, &boot);
     for (int i = 0; i < SERVO_CHANNELS; i++)
-        servo_session_init(&state[i]); // ACT-06: rest before a real prelaunch
-}
-
-void bean_servo_set_fresh_boot(bool fresh)
-{
-    fresh_boot = fresh;
+        servo_would_drive(i, servo_position(&cfg[i], &state[i], &boot)); // ACT-06: rest before start
+    xSemaphoreGive(lock);
 }
 
 bool bean_servo_fresh_boot(void)
 {
-    return fresh_boot;
+    return boot.fresh_boot;
 }
 
 void bean_servo_set_drive_enabled(bool enabled)

@@ -19,6 +19,9 @@
  */
 esp_err_t bean_imu_init();
 
+// Before deep sleep: suspends both sensors. bean_imu_read_raw() fails until the next init
+esp_err_t bean_imu_sleep(void);
+
 /**
  * @brief Sets the output data rate (ODR) for the accelerometer.
  *

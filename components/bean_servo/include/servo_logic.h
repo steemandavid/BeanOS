@@ -74,7 +74,11 @@ typedef struct
 } servo_boot_ctx_t;
 
 // ACT-05: clamp a pulse width (us) to the 500..2500 hardware window.
-uint16_t servo_clamp_pulse(uint16_t us);
+// Takes the value as it was typed in: converting to 16 bits first would turn 66536 into a valid 1000.
+uint16_t servo_clamp_pulse(int32_t us);
+
+// ACT-05 / ACT-08: check a setting with this before it is converted to the 16 bits of servo_cfg_t.
+bool servo_pulse_in_range(int32_t us);
 
 // ACT-05: clamp the motion time (ms) to the 50..10000 window.
 uint16_t servo_clamp_motion_ms(uint32_t ms);
@@ -88,6 +92,10 @@ bool servo_config_in_range(const servo_cfg_t *cfg);
 // at rest. Clears the "moved" latch.
 void servo_session_init(servo_state_t *s);
 
+// ACT-06: a new session on the ground, for all servos. Also ends the effect of a restart in flight,
+// so servo_position() gives the rest position again.
+void servo_session_begin(servo_state_t *states, size_t count, servo_boot_ctx_t *boot);
+
 // ACT-07: a web-UI test of the servo is allowed only in PRELAUNCH. Any other phase
 // gives an error.
 bool servo_test_allowed(servo_phase_t phase);
@@ -96,7 +104,9 @@ bool servo_test_allowed(servo_phase_t phase);
 // a confirmed flight, at most once per session; after landing the servo may move again
 // (the latch bounds the in-flight action, it is not a permanent block). PRELAUNCH is
 // refused: a free action needs a confirmed flight, not the ground or a false start.
-bool servo_move_allowed(servo_phase_t phase, const servo_state_t *s);
+// After a restart in flight (fresh_boot == false, or boot NULL) it is refused until landing: the
+// latch is lost, so a second movement in the same flight could not be ruled out.
+bool servo_move_allowed(servo_phase_t phase, const servo_state_t *s, const servo_boot_ctx_t *boot);
 
 // Record that the servo has moved (call after servo_move_allowed() and the drive), so
 // the ACT-03 "at most once" latch and ACT-06 no-return rule both hold.
@@ -113,3 +123,7 @@ bool servo_has_moved(const servo_state_t *s);
 //   * a fresh prelaunch boot commands the rest position (before start, ACT-06).
 // A NULL cfg falls back to the ACT-05 defaults; a NULL state reads as un-moved.
 uint16_t servo_position(const servo_cfg_t *cfg, const servo_state_t *s, const servo_boot_ctx_t *boot);
+
+// ACT-07: the position during a test that started elapsed_ms ago: active for the motion time, then
+// back to rest. After a free action (s->moved) it stays at the active position.
+uint16_t servo_test_position(const servo_cfg_t *cfg, const servo_state_t *s, uint32_t elapsed_ms);

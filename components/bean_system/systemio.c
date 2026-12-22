@@ -32,7 +32,49 @@ esp_err_t io_lock_pyros(void)
             result = err;
         }
     }
+    // Only matters in deep sleep, and this boot is past that. After the pins are latched one by one above
+    gpio_deep_sleep_hold_dis();
     return result;
+}
+
+esp_err_t io_servos_low(void)
+{
+    const gpio_num_t pins[] = { PIN_SERVO1, PIN_SERVO2 };
+    esp_err_t result        = ESP_OK;
+    for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); i++)
+    {
+        gpio_config_t config = {
+            .pin_bit_mask = 1ULL << pins[i],
+            .mode         = GPIO_MODE_OUTPUT,
+            .pull_up_en   = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_ENABLE,
+            .intr_type    = GPIO_INTR_DISABLE,
+        };
+        esp_err_t err = gpio_set_level(pins[i], 0);
+        err           = (err != ESP_OK) ? err : gpio_config(&config);
+        err           = (err != ESP_OK) ? err : gpio_hold_dis(pins[i]); // held if we come out of deep sleep
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(tag, "Servo pin %d could not be set low: %s", (int)pins[i], esp_err_to_name(err));
+            result = err;
+        }
+    }
+    return result;
+}
+
+esp_err_t io_prepare_deep_sleep(void)
+{
+    esp_err_t result = io_lock_pyros();
+    esp_err_t servos = io_servos_low();
+    if (servos == ESP_OK)
+    {
+        servos = gpio_hold_en(PIN_SERVO1);
+        esp_err_t err = gpio_hold_en(PIN_SERVO2);
+        servos        = (servos != ESP_OK) ? servos : err;
+    }
+    // P0, P1 and S1 are digital pads: on the S3 their own hold does not work in deep sleep without this
+    gpio_deep_sleep_hold_en();
+    return (result != ESP_OK) ? result : servos;
 }
 
 esp_err_t io_init()
@@ -52,7 +94,10 @@ esp_err_t io_init()
     };
 
     ESP_RETURN_ON_ERROR(i2c_new_master_bus(&conf, &s_i2c_bus), tag, "Failed to initialize I2C master bus");
-    return io_reset_i2c_bus();
+    // A bus that stays stuck only costs the sensors, so it must not stop the rest
+    if (io_reset_i2c_bus() != ESP_OK)
+        ESP_LOGE(tag, "I2C bus is stuck, continuing");
+    return ESP_OK;
 }
 
 esp_err_t io_reset_i2c_bus(void)

@@ -28,29 +28,30 @@ extern "C"
 // Two servos, S0 (PIN_SERVO1, GPIO21) and S1 (PIN_SERVO2, GPIO36). Slot 0 is S0.
 #define SERVO_CHANNELS 2
 
-// Start the wrapper. Pure-C: no task, no queue, no pin (the drive is gated off by
-// default, so there is no dedicated task to create yet). Call once from app_main.
-// Always succeeds in the gated build; it returns ESP_FAIL only on a bad argument.
-esp_err_t bean_servo_init(void);
+// Start the wrapper: a lock and two timers, no task and no pin (the drive is gated off by
+// default). Call once from app_main, before anything else here.
+// fresh_boot: false after a restart in flight, so pass !bean_flight_interrupted(). Then no
+// position is commanded and free actions are refused until landing (ACT-03, ACT-06).
+esp_err_t bean_servo_init(bool fresh_boot);
 
 // Store (and clamp) the ACT-05 config for one servo: rest and active positions in
 // 500..2500 us, motion time in 50..10000 ms. Out-of-range slots are clamped, never
 // rejected, so a bad value still yields a safe in-range position. Allowed at any time;
 // it only affects what WOULD be commanded.
-void bean_servo_set_cfg(int slot, uint16_t rest_us, uint16_t active_us, uint32_t motion_ms);
+void bean_servo_set_cfg(int slot, int32_t rest_us, int32_t active_us, uint32_t motion_ms);
 
 // Read back the clamped ACT-05 config for one servo.
 void bean_servo_get_cfg(int slot, servo_cfg_t *out);
 
 // ACT-07: a web-UI test of one servo. Returns true only in PRELAUNCH (servo_test_allowed);
 // every other phase is an error and returns false without touching anything. When it is
-// allowed and the drive is enabled it would slew the servo; with the drive gated off
-// (the default) it only reports the decision and, in sim, records the would-drive.
+// allowed the servo goes to the active position and, after the motion time, back to rest.
+// With the drive gated off (the default) both steps are only logged and, in sim, recorded.
 bool bean_servo_test(int slot, servo_phase_t phase);
 
 // ACT-03: a free action (automatic move to the active position) of one servo. Returns
 // true exactly when servo_move_allowed(phase, state) allows it (confirmed flight, at
-// most once; or after landing) and then sets the ACT-06 "moved" latch. The drive is
+// most once, not after a restart in flight; or after landing) and then sets the ACT-06 "moved" latch. The drive is
 // gated off by default, so this reports the decision rather than moving hardware.
 bool bean_servo_free_action(int slot, servo_phase_t phase);
 
@@ -61,15 +62,11 @@ uint16_t bean_servo_position(int slot);
 // True once the ACT-06 "moved" latch is set for a servo.
 bool bean_servo_has_moved(int slot);
 
-// ACT-06 before start: a real prelaunch reboot clears every latch, so the servos sit
-// at rest. (A mid-flight reboot is NOT a session init — it goes through
-// bean_servo_set_fresh_boot(false) instead.)
+// ACT-06 before start: a new session in PRELAUNCH. Clears every latch and the effect of an earlier
+// restart in flight, and commands the rest position. Never call it during a flight.
 void bean_servo_session_init(void);
 
-// ACT-06: tell the wrapper whether this boot is a real prelaunch or a restart that
-// happened in flight. On a non-fresh boot the safe default (servo_position) is
-// SERVO_NO_DRIVE: never command a return to a servo that may already have moved.
-void bean_servo_set_fresh_boot(bool fresh);
+// False after a restart in flight, until the next session.
 bool bean_servo_fresh_boot(void);
 
 // FSD 703 / O2 / O15 gating: the pin drive is OFF by default. When OFF the wrapper

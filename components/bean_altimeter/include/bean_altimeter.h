@@ -19,6 +19,8 @@ typedef enum
 altimeter_state_t bean_altimeter_get_state(void);
 esp_err_t bean_altimeter_init(void);
 esp_err_t bean_altimeter_update(void);
+esp_err_t bean_altimeter_sleep(void); // before deep sleep. bean_altimeter_update() fails until the next init or wake
+esp_err_t bean_altimeter_wake(void);
 double bean_altimeter_get_pressure(void);
 double bean_altimeter_get_temperature(void);
 esp_err_t setTemperatureOversampling(uint8_t oversample);

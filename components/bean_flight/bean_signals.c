@@ -27,23 +27,50 @@ static bool still_landed(void)
     return s.state == FLIGHT_STATE_LANDED;
 }
 
+// False as soon as the height signal has to stop: new flight state, or a critical battery (BAT-08)
+static bool height_wait(int ms)
+{
+    for (; ms > 0; ms -= STEP_MS)
+    {
+        if (!still_landed() || bean_battery_get_state() == BATTERY_CRITICAL)
+        {
+            return false;
+        }
+        pause_ms(ms < STEP_MS ? ms : STEP_MS);
+    }
+    return true;
+}
+
+static bool height_beep(int ms)
+{
+    bean_beep_tone(NOTE_E7, true);
+    bool go_on = height_wait(ms);
+    bean_beep_tone(NOTE_E7, false);
+    return go_on;
+}
+
 // 305 m: 3 beeps, one long beep for zero, 5 beeps
 static void beep_height(float height)
 {
     char digits[12];
     snprintf(digits, sizeof(digits), "%d", height > 0 ? (int)(height + 0.5f) : 0);
-    for (const char *d = digits; *d != '\0' && still_landed(); d++)
+    for (const char *d = digits; *d != '\0'; d++)
     {
-        if (*d == '0')
+        if (*d == '0' && !height_beep(700))
         {
-            bean_beep_sound(NOTE_E7, 700);
+            return;
         }
         for (int i = 0; i < *d - '0'; i++)
         {
-            bean_beep_sound(NOTE_E7, 120);
-            pause_ms(180);
+            if (!height_beep(120) || !height_wait(180))
+            {
+                return;
+            }
         }
-        pause_ms(900);
+        if (!height_wait(900))
+        {
+            return;
+        }
     }
 }
 
@@ -125,14 +152,8 @@ static void signals_task(void *arg)
         // BAT-08 priority: battery critical > fault > battery low > phase signals
         if (critical)
         {
-            if (!in_flight)
-            {
-                bean_beep_tone(NOTE_C7, true); // BAT-02 continuous sharp tone
-            }
-            else
-            {
-                bean_beep_tone(NOTE_C7, false); // O18: silent while armed or in flight
-            }
+            // BAT-02: sharp tone, 0.1 s on and 0.1 s off, in step with L2. O18: silent while armed or in flight
+            bean_beep_tone(NOTE_C7, !in_flight && ms % 200 < 100);
         }
         else
         {

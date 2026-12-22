@@ -27,7 +27,9 @@ static struct bmi08_sensor_data_f *accel_data_f;
 static struct bmi08_sensor_data_f *gyro_data_f;
 static i2c_master_dev_handle_t accel_i2c_dev;
 static i2c_master_dev_handle_t gyro_i2c_dev;
-const uint8_t *config_file_ptr;
+static volatile bool shut_down; // set by bean_imu_sleep(): no more readings
+static bool check_restart; // the two values below could be read after init
+static uint8_t accel_ctrl, gyro_bw; // registers that lose their value when a sensor restarts
 
 uint8_t accel_range = 0;
 uint16_t gyro_range = 0;
@@ -96,12 +98,18 @@ esp_err_t bean_imu_init()
           i2c_master_bus_add_device(i2c_bus, &gyro_cfg, &gyro_i2c_dev), TAG, "Failed to add gyro I2C device");
     }
 
-    sensor          = (struct bmi08_dev *)malloc(sizeof(struct bmi08_dev));
-    config_file_ptr = (uint8_t *)malloc(sizeof(uint8_t));
-    accel_data      = (struct bmi08_sensor_data *)malloc(sizeof(struct bmi08_sensor_data));
-    gyro_data       = (struct bmi08_sensor_data *)malloc(sizeof(struct bmi08_sensor_data));
-    accel_data_f    = (struct bmi08_sensor_data_f *)malloc(sizeof(struct bmi08_sensor_data_f));
-    gyro_data_f     = (struct bmi08_sensor_data_f *)malloc(sizeof(struct bmi08_sensor_data_f));
+    if (sensor == NULL) // init is tried again after a failure: keep the first allocation
+    {
+        accel_data   = (struct bmi08_sensor_data *)calloc(1, sizeof(struct bmi08_sensor_data));
+        gyro_data    = (struct bmi08_sensor_data *)calloc(1, sizeof(struct bmi08_sensor_data));
+        accel_data_f = (struct bmi08_sensor_data_f *)calloc(1, sizeof(struct bmi08_sensor_data_f));
+        gyro_data_f  = (struct bmi08_sensor_data_f *)calloc(1, sizeof(struct bmi08_sensor_data_f));
+        sensor       = (struct bmi08_dev *)calloc(1, sizeof(struct bmi08_dev));
+        if (accel_data == NULL || gyro_data == NULL || accel_data_f == NULL || gyro_data_f == NULL || sensor == NULL)
+            return ESP_ERR_NO_MEM;
+    }
+    shut_down     = false;
+    check_restart = false;
 
     sensor->intf_ptr_accel = (void *)accel_i2c_dev;
     sensor->intf_ptr_gyro  = (void *)gyro_i2c_dev;
@@ -110,8 +118,6 @@ esp_err_t bean_imu_init()
     sensor->dummy_byte     = UINT8_C(0x00);
     sensor->accel_chip_id  = BMI088_ACCEL_CHIP_ID;
     sensor->intf_rslt      = BMI08_INTF_RET_SUCCESS;
-
-    sensor->config_file_ptr = config_file_ptr;
 
     sensor->read_write_len = 46; //default 46
 
@@ -203,8 +209,48 @@ esp_err_t bean_imu_init()
     }
 
     vTaskDelay(pdMS_TO_TICKS(20)); // until the first real sample at the new rate
+    check_restart = bmi08a_get_regs(BMI08_REG_ACCEL_PWR_CTRL, &accel_ctrl, 1, sensor) == BMI08_OK &&
+                    bmi08g_get_regs(BMI08_REG_GYRO_BANDWIDTH, &gyro_bw, 1, sensor) == BMI08_OK &&
+                    accel_ctrl == BMI08_ACCEL_POWER_ENABLE;
     ESP_LOGI(TAG, "BMI088 init success!");
     return ESP_OK;
+}
+
+esp_err_t bean_imu_sleep(void)
+{
+    if (sensor == NULL)
+        return ESP_ERR_INVALID_STATE;
+    shut_down = true;
+    vTaskDelay(pdMS_TO_TICKS(50)); // a reading that already started can finish first
+    // Try both, also when the first fails. Not the gyro's deep suspend: init could not read its chip ID then
+    sensor->accel_cfg.power = BMI08_ACCEL_PM_SUSPEND;
+    int8_t accel            = bmi08a_set_power_mode(sensor);
+    sensor->gyro_cfg.power  = BMI08_GYRO_PM_SUSPEND;
+    int8_t gyro             = bmi08g_set_power_mode(sensor);
+    return accel == BMI08_OK && gyro == BMI08_OK ? ESP_OK : ESP_FAIL;
+}
+
+// A sensor that restarted (supply dip) has lost its settings: the accelerometer is off, the gyro runs at
+// another bandwidth. Setting them again takes up to 60 ms, so it is only tried a few times.
+static bool restarted(void)
+{
+    static int attempts = 0;
+    uint8_t ctrl, bw;
+    if (!check_restart || bmi08a_get_regs(BMI08_REG_ACCEL_PWR_CTRL, &ctrl, 1, sensor) != BMI08_OK ||
+        bmi08g_get_regs(BMI08_REG_GYRO_BANDWIDTH, &bw, 1, sensor) != BMI08_OK)
+        return false; // a bus error shows up in the reading itself
+    if (ctrl == accel_ctrl && bw == gyro_bw)
+        return false;
+    if (attempts < 5)
+    {
+        attempts++;
+        ESP_LOGW(TAG, "IMU has restarted, configuring it again");
+        if (ctrl != accel_ctrl && bmi08a_set_power_mode(sensor) == BMI08_OK)
+            bmi088_mma_set_meas_conf(sensor);
+        if (bw != gyro_bw)
+            bmi08g_set_meas_conf(sensor);
+    }
+    return true;
 }
 
 esp_err_t set_accel_odr(uint8_t odr)
@@ -450,8 +496,18 @@ float get_z_gyro_data()
 
 esp_err_t bean_imu_read_raw(int16_t accel[3], int16_t gyro[3])
 {
+    static uint32_t reads = 0;
     struct bmi08_sensor_data a, g;
+    if (shut_down)
+    {
+        return ESP_FAIL;
+    }
     if (bmi088_mma_get_data(&a, sensor) != BMI08_OK || bmi08g_get_data(&g, sensor) != BMI08_OK)
+    {
+        return ESP_FAIL;
+    }
+    // All zero is what a switched off accelerometer may give; otherwise look 10 times per second
+    if ((++reads % 40 == 0 || (a.x == 0 && a.y == 0 && a.z == 0)) && restarted())
     {
         return ESP_FAIL;
     }

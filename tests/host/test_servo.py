@@ -158,5 +158,57 @@ class Act03MoveWindow(unittest.TestCase):
         self.assertTrue(s.move_allowed(LANDED))
 
 
+class RestartInFlight(unittest.TestCase):
+    """N4 to N6: the latch is lost in a restart, so nothing moves until landing or a new session."""
+
+    def test_free_action_refused_until_landing(self):
+        s = ServoCtl()
+        self.assertFalse(s.move_allowed(INFLIGHT, fresh_boot=False))
+        self.assertTrue(s.move_allowed(LANDED, fresh_boot=False))
+        self.assertFalse(s.move_allowed(PRELAUNCH, fresh_boot=False))
+
+    def test_unknown_restart_flag_is_refused(self):
+        s = ServoCtl()
+        self.assertFalse(s.L.servo_move_allowed(INFLIGHT, s.state, None))
+
+    def test_new_session_ends_the_restart(self):
+        s = ServoCtl()
+        s.mark_moved()
+        fresh = s.new_session(fresh_boot=False)
+        self.assertTrue(fresh)
+        self.assertFalse(s.has_moved)
+        self.assertEqual(s.position(fresh), REST_DEFAULT)
+        self.assertTrue(s.move_allowed(INFLIGHT, fresh))
+
+
+class Act07TestReturns(unittest.TestCase):
+    """N7: a test goes to the active position and back to rest."""
+
+    def test_active_then_rest(self):
+        s = ServoCtl(rest_us=800, active_us=1700, motion_ms=300)
+        self.assertEqual(s.test_position(0), 1700)
+        self.assertEqual(s.test_position(299), 1700)
+        self.assertEqual(s.test_position(300), 800)
+        self.assertEqual(s.test_position(0xFFFFFFFF), 800)
+
+    def test_free_action_during_test_wins(self):
+        s = ServoCtl(rest_us=800, active_us=1700, motion_ms=300)
+        s.mark_moved()
+        self.assertEqual(s.test_position(0xFFFFFFFF), 1700)
+
+
+class Act05Before16Bits(unittest.TestCase):
+    """I4: values that would become valid when cut to 16 bits."""
+
+    def test_wrapping_values(self):
+        s = ServoCtl()
+        self.assertEqual(s.clamp_pulse(65536 + 1000), PULSE_MAX)
+        self.assertEqual(s.clamp_pulse(-64536), PULSE_MIN)
+        for us in (65536 + 1000, -64536, 499, 2501):
+            self.assertFalse(s.pulse_in_range(us))
+        for us in (500, 2500):
+            self.assertTrue(s.pulse_in_range(us))
+
+
 if __name__ == "__main__":
     unittest.main()

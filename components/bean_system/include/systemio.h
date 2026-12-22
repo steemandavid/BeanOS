@@ -10,6 +10,13 @@
 // While latched, a later gpio_set_level() on a pyro pin has no effect. V1 and V2 never release the latch.
 esp_err_t io_lock_pyros(void);
 
+// S0 and S1 as outputs at a low level, so a connected servo gets no pulses. Nothing drives them yet.
+esp_err_t io_servos_low(void);
+
+// Last step before deep sleep: pyro and servo pins low, and held low while asleep (SAF-01).
+// io_lock_pyros() and io_servos_low() at the next boot take the pins over again without a gap.
+esp_err_t io_prepare_deep_sleep(void);
+
 esp_err_t io_init();
 esp_err_t io_get_i2c_bus(i2c_master_bus_handle_t *out_bus);
 

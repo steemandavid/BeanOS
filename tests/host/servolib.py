@@ -66,16 +66,34 @@ def build():
         ]
     )
     L = ctypes.CDLL(so)
-    L.servo_clamp_pulse.argtypes = [ctypes.c_uint16]
+    L.servo_pulse_in_range.argtypes = [ctypes.c_int32]
+    L.servo_pulse_in_range.restype = ctypes.c_bool
+    L.servo_clamp_pulse.argtypes = [ctypes.c_int32]
     L.servo_clamp_pulse.restype = ctypes.c_uint16
     L.servo_clamp_motion_ms.argtypes = [ctypes.c_uint32]
     L.servo_clamp_motion_ms.restype = ctypes.c_uint16
     L.servo_config_in_range.argtypes = [ctypes.POINTER(Cfg)]
     L.servo_config_in_range.restype = ctypes.c_bool
     L.servo_session_init.argtypes = [ctypes.POINTER(State)]
+    L.servo_session_begin.argtypes = [
+        ctypes.POINTER(State),
+        ctypes.c_size_t,
+        ctypes.POINTER(Boot),
+    ]
+    L.servo_session_begin.restype = None
+    L.servo_test_position.argtypes = [
+        ctypes.POINTER(Cfg),
+        ctypes.POINTER(State),
+        ctypes.c_uint32,
+    ]
+    L.servo_test_position.restype = ctypes.c_uint16
     L.servo_test_allowed.argtypes = [ctypes.c_int]
     L.servo_test_allowed.restype = ctypes.c_bool
-    L.servo_move_allowed.argtypes = [ctypes.c_int, ctypes.POINTER(State)]
+    L.servo_move_allowed.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(State),
+        ctypes.POINTER(Boot),
+    ]
     L.servo_move_allowed.restype = ctypes.c_bool
     L.servo_mark_moved.argtypes = [ctypes.POINTER(State)]
     L.servo_has_moved.argtypes = [ctypes.POINTER(State)]
@@ -102,7 +120,11 @@ class ServoCtl:
 
     def clamp_pulse(s, us):
         """ACT-05: clamp a pulse width (us) to 500..2500."""
-        return s.L.servo_clamp_pulse(us & 0xFFFF)
+        return s.L.servo_clamp_pulse(us)
+
+    def pulse_in_range(s, us):
+        """ACT-05/ACT-08: check a setting before it becomes a 16-bit value."""
+        return bool(s.L.servo_pulse_in_range(us))
 
     def clamp_motion_ms(s, ms):
         """ACT-05: clamp the motion time (ms) to 50..10000."""
@@ -116,10 +138,10 @@ class ServoCtl:
         """ACT-07: a web-UI servo test is allowed only in PRELAUNCH."""
         return bool(s.L.servo_test_allowed(phase))
 
-    def move_allowed(s, phase=INFLIGHT):
+    def move_allowed(s, phase=INFLIGHT, fresh_boot=True):
         """ACT-03: a free action is allowed only in a confirmed flight, at most once;
         after landing the servo may move again."""
-        return bool(s.L.servo_move_allowed(phase, s.state))
+        return bool(s.L.servo_move_allowed(phase, s.state, Boot(bool(fresh_boot))))
 
     def mark_moved(s):
         """Record that the servo moved (the ACT-03 / ACT-06 latch)."""
@@ -134,3 +156,13 @@ class ServoCtl:
         fresh_boot=False models a mid-flight restart (the ACT-06 no-return safe default)."""
         boot = Boot(bool(fresh_boot))
         return s.L.servo_position(s.cfg, s.state, boot)
+
+    def new_session(s, fresh_boot=True):
+        """A new session on the ground; returns the restart flag after it."""
+        boot = Boot(bool(fresh_boot))
+        s.L.servo_session_begin(s.state, 1, boot)
+        return bool(boot.fresh_boot)
+
+    def test_position(s, elapsed_ms):
+        """ACT-07: the position during a test that started elapsed_ms ago."""
+        return s.L.servo_test_position(s.cfg, s.state, elapsed_ms)
