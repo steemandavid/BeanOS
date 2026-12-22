@@ -68,10 +68,18 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 ### 2.2 Arm / disarm the logger
 * **Endpoints:** `POST /api/arm`, `POST /api/disarm`
-* **Body:** none.
+* **Body:** none, or `{"code": N}` for a pyro arm (see SAF-12 below).
 * **Success Response (200 OK):** the full status object (§2.1) reflecting the new state.
 * **Errors:** `409` `{"error":"reason"}` when arming is refused or not possible in this state.
 * `disarm` also works after a launch that is not confirmed yet. After a landing it makes the device ready for the next flight. In a confirmed flight it is refused.
+
+**SAF-12 — 4-digit arm code for pyros (FSD 486):** arming the pyros is a two-step action. A `POST /api/arm` with no code is refused with `409 {"error":"arm code required"}`. The operator then fetches a fresh code, reads it on the craft, and posts it back:
+
+1. `GET /api/armcode` → `200 {"code": N, "valid_ms": 60000}` — displays a fresh 4-digit code (1000..9999). A new request supersedes the old code.
+2. `POST /api/arm` with `{"code": N}` → `200` status on success, or `409 {"error":"arm code wrong or expired"}` when the code is wrong, out of range, or past its 60 s window.
+
+* **Logger flights** (no pyros): a `POST /api/arm` with no code already succeeds, so this stays one-click.
+* **Disarm is always one-click** — no code, no second step (SAF-05).
 
 ### 2.3 List flight logs
 * **Endpoint:** `GET /api/logs`

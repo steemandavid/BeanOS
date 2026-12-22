@@ -15,6 +15,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_rom_crc.h"
 #include "esp_rtc_time.h"
 #include "esp_system.h"
@@ -104,6 +105,7 @@ static saved_t resume_copy;
 static bool pyro_arm_auto;
 static pyro_auto_arm_t pyro_hold; // the 30 s still-and-upright hold; only the flight task touches it
 static pyro_disarm_hold_t pyro_disarm; // SAF-10: the 5 s laid-down still hold; only the flight task touches it
+static pyro_arm_code_t arm_code;       // SAF-12: the pending 4-digit arm code the craft displays
 static uint32_t save_count;
 static uint64_t descent_us;
 
@@ -806,6 +808,34 @@ esp_err_t bean_flight_disarm(const char *who)
     return send_request(REQUEST_DISARM, FLIGHT_STATE_PRELAUNCH);
 }
 
+// SAF-12 (FSD 486): display a fresh 4-digit arm code. The ground shows it to the operator,
+// who types it back with the arm command. The 60 s window and the one-click disarm (SAF-05)
+// are the contract; the pyro-vs-logger decision lives in bean_flight_arm_code_ok.
+void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms)
+{
+    taskENTER_CRITICAL(&lock);
+    pyro_arm_code_request(&arm_code, esp_timer_get_time() / 1000);
+    taskEXIT_CRITICAL(&lock);
+    if (code)
+    {
+        *code = arm_code.code;
+    }
+    if (valid_ms)
+    {
+        *valid_ms = PYRO_ARM_CODE_TTL_MS;
+    }
+}
+
+// SAF-12: a manual (ground) arm of a pyro flight needs the displayed, unexpired code.
+// A logger flight (recovery_single false) has no pyros, so it always passes.
+bool bean_flight_arm_code_ok(uint16_t code)
+{
+    taskENTER_CRITICAL(&lock);
+    bool ok = !settings.recovery_single || pyro_arm_code_ok(&arm_code, code, esp_timer_get_time() / 1000);
+    taskEXIT_CRITICAL(&lock);
+    return ok;
+}
+
 // Slow checks and automatic arming
 static void service_task(void *arg)
 {
@@ -864,6 +894,7 @@ esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok)
     pyro_arm_auto   = false; // start on the manual path: no stale auto-arm hold in RAM (B20)
     pyro_auto_arm_reset(&pyro_hold);
     pyro_disarm_hold_reset(&pyro_disarm); // SAF-10: no stale laid-down hold in RAM either
+    pyro_arm_code_seed(esp_random());     // SAF-12: fresh code stream each boot
     status.problems = BEAN_FAULT_GROUND;
     if (recorder_init(interrupted) != ESP_OK)
     {

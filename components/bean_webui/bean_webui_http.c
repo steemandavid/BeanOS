@@ -120,8 +120,50 @@ static esp_err_t send_conflict(httpd_req_t *req, const char *text)
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
+// SAF-12: read an optional {"code": N} body. Returns true when a numeric code was present.
+static bool read_arm_code(httpd_req_t *req, uint16_t *code)
+{
+    if (req->content_len == 0 || req->content_len > 63)
+    {
+        return false;
+    }
+    char body[64];
+    size_t received = 0;
+    while (received < req->content_len)
+    {
+        int ret = httpd_req_recv(req, body + received, req->content_len - received);
+        if (ret <= 0)
+        {
+            return false;
+        }
+        received += ret;
+    }
+    body[received] = '\0';
+    cJSON *root = cJSON_Parse(body);
+    bool have = false;
+    if (root != NULL)
+    {
+        cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
+        if (cJSON_IsNumber(c))
+        {
+            *code = (uint16_t)(c->valueint & 0xFFFF);
+            have = true;
+        }
+        cJSON_Delete(root);
+    }
+    return have;
+}
+
 static esp_err_t h_arm(httpd_req_t *req)
 {
+    // SAF-12 (FSD 486): a pyro arm needs the displayed, unexpired code. A logger flight has no
+    // pyros, so bean_flight_arm_code_ok passes with no code and this stays one-click.
+    uint16_t code    = 0;
+    bool have_code   = read_arm_code(req, &code);
+    if (!bean_flight_arm_code_ok(code))
+    {
+        return send_conflict(req, have_code ? "arm code wrong or expired" : "arm code required");
+    }
     esp_err_t err = bean_flight_arm("web");
     if (err == ESP_OK)
         return send_status_json(req);
@@ -138,6 +180,21 @@ static esp_err_t h_disarm(httpd_req_t *req)
     if (bean_flight_disarm("web") != ESP_OK)
         return send_conflict(req, "not possible in this flight state");
     return send_status_json(req);
+}
+
+// SAF-12 (FSD 486): display a fresh 4-digit arm code. The UI prompts the operator to type it
+// back, then posts it with /api/arm. valid_ms is the 60 s window before it expires.
+static esp_err_t h_armcode(httpd_req_t *req)
+{
+    uint16_t code     = 0;
+    int64_t valid_ms  = 0;
+    bean_flight_arm_code_request(&code, &valid_ms);
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL)
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    cJSON_AddNumberToObject(root, "code", code);
+    cJSON_AddNumberToObject(root, "valid_ms", valid_ms);
+    return send_json(req, root, false);
 }
 
 static bool on_ground(void)
@@ -527,6 +584,7 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
         { .uri = "/", .method = HTTP_GET, .handler = h_index },
         { .uri = "/api/status", .method = HTTP_GET, .handler = h_status },
         { .uri = "/api/arm", .method = HTTP_POST, .handler = h_arm },
+        { .uri = "/api/armcode", .method = HTTP_GET, .handler = h_armcode },
         { .uri = "/api/disarm", .method = HTTP_POST, .handler = h_disarm },
         { .uri = "/api/logs", .method = HTTP_GET, .handler = h_logs_list },
         { .uri = "/api/logs/download", .method = HTTP_GET, .handler = h_log_download },

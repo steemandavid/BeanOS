@@ -96,6 +96,54 @@ bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg)
     return recovery_single && tilt_deg > PYRO_ARM_MAX_TILT_DEG;
 }
 
+static uint32_t arm_code_rng;
+
+void pyro_arm_code_seed(uint32_t seed)
+{
+    // SAF-12: a zero seed (the PC tests) gives a fixed, deterministic stream.
+    arm_code_rng = seed ? seed : 0x9E3779B9u;
+}
+
+static uint32_t arm_code_next(void)
+{
+    // 31-bit xorshift: a small, dependency-free PRNG good enough for a one-time display code.
+    uint32_t x = arm_code_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    if (x == 0)
+    {
+        x = 0x9E3779B9u; // never sit in the all-zero fixed point
+    }
+    arm_code_rng = x;
+    return x;
+}
+
+void pyro_arm_code_request(pyro_arm_code_t *s, int64_t now_ms)
+{
+    s->code      = (uint16_t)(PYRO_ARM_CODE_MIN + (int32_t)(arm_code_next() % PYRO_ARM_CODE_RANGE));
+    s->issued_ms = now_ms;
+    s->have      = true;
+}
+
+bool pyro_arm_code_ok(const pyro_arm_code_t *s, uint16_t entered, int64_t now_ms)
+{
+    // SAF-12 (FSD 486): the entered code must be the displayed one and still within the 60 s window.
+    if (!s->have)
+    {
+        return false; // nothing displayed yet
+    }
+    if (entered < PYRO_ARM_CODE_MIN || entered >= PYRO_ARM_CODE_MIN + PYRO_ARM_CODE_RANGE)
+    {
+        return false; // not a 4-digit code
+    }
+    if (now_ms - s->issued_ms >= PYRO_ARM_CODE_TTL_MS)
+    {
+        return false; // expired after 60 s (a clock step back is treated as still valid)
+    }
+    return s->code == entered;
+}
+
 pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
 {
     if (ctx == NULL)

@@ -18,6 +18,9 @@ HOLD_MS = 30000  # SAF-06: still-and-upright hold before the pyro auto-arms (FSD
 DISARM_HOLD_MS = 5000  # SAF-10: laid-down still hold before a pyro-armed craft self-disarms (FSD 484)
 MAX_ARM_TILT_DEG = 20.0  # FL-16: a pyro flight may only arm within this of vertical (FSD 264)
 DISARM_TILT_DEG = 45.0  # SAF-10: laid down means more than this from vertical (FSD 484)
+ARM_CODE_TTL_MS = 60000  # SAF-12: a displayed arm code is valid for 60 s (FSD 486)
+ARM_CODE_MIN = 1000  # SAF-12: 4-digit codes are 1000..9999
+ARM_CODE_RANGE = 9000
 
 _lib = None
 
@@ -49,6 +52,14 @@ class AutoArm(ctypes.Structure):
 class DisarmHoldT(ctypes.Structure):
     _fields_ = [
         ("tilted_us", ctypes.c_uint32),
+    ]
+
+
+class ArmCode(ctypes.Structure):
+    _fields_ = [
+        ("have", ctypes.c_bool),
+        ("code", ctypes.c_uint16),
+        ("issued_ms", ctypes.c_int64),
     ]
 
 
@@ -95,6 +106,10 @@ def build():
     L.pyro_disarm_hold_sample.restype = ctypes.c_bool
     L.pyro_arm_tilt_refused.argtypes = [ctypes.c_bool, ctypes.c_float]
     L.pyro_arm_tilt_refused.restype = ctypes.c_bool
+    L.pyro_arm_code_seed.argtypes = [ctypes.c_uint32]
+    L.pyro_arm_code_request.argtypes = [ctypes.POINTER(ArmCode), ctypes.c_int64]
+    L.pyro_arm_code_ok.argtypes = [ctypes.POINTER(ArmCode), ctypes.c_uint16, ctypes.c_int64]
+    L.pyro_arm_code_ok.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -171,3 +186,27 @@ def arm_tilt_refused(recovery_single, tilt_deg):
     """FL-16 (FSD 264): is arming refused for tilt? Pyro flights yes beyond 20 deg; loggers never."""
     L = build()
     return bool(L.pyro_arm_tilt_refused(bool(recovery_single), tilt_deg))
+
+
+class ArmCodeCtl:
+    """SAF-12 (FSD 486): the displayed 4-digit arm code and its 60 s window.
+
+    Name kept distinct from the ArmCode ctypes.Structure (a later definition of the
+    same name would shadow the struct and break its storage info)."""
+
+    def __init__(s, seed=0):
+        s.L = build()
+        s.L.pyro_arm_code_seed(seed)
+        s.p = ArmCode()
+
+    def request(s, now_ms=0):
+        """Display a fresh code; returns it (supersedes any pending code)."""
+        s.L.pyro_arm_code_request(s.p, now_ms)
+        return s.p.code
+
+    def ok(s, entered, now_ms=0):
+        return bool(s.L.pyro_arm_code_ok(s.p, entered, now_ms))
+
+    @property
+    def have(s):
+        return bool(s.p.have)

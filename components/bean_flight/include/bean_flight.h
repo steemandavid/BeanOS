@@ -46,6 +46,11 @@ esp_err_t bean_flight_arm(const char *who);
 // Also ends LANDED, so the device is ready for the next flight
 esp_err_t bean_flight_disarm(const char *who);
 
+// SAF-12 (FSD 486): the 4-digit arm code the craft displays for a ground arm of the pyros.
+// Request shows a fresh code (valid_ms = its 60 s window); Ok checks an entered code against it.
+void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms);
+bool bean_flight_arm_code_ok(uint16_t code);
+
 void bean_flight_get_status(bean_flight_status_t *status);
 bool bean_flight_in_flight(flight_state_t state); // flight confirmed and not landed
 void bean_flight_problem_text(uint32_t problems, char *text, size_t size);

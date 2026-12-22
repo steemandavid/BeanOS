@@ -298,18 +298,62 @@ async function refreshStatus() {
 }
 
 $('arm-btn').addEventListener('click', async () => {
-  if (armed && !confirm('Disarm the logger?')) return;
-  const path = state === 'PRELAUNCH' ? '/api/arm' : '/api/disarm';
-  $('arm-btn').disabled = true;
+  const btn = $('arm-btn');
+  btn.disabled = true;
   try {
-    const res = await fetch(api(path), { method: 'POST' });
-    const body = await res.json();
-    if (!res.ok) { alert(body.error); refreshStatus(); return; }
-    applyStatus(body);
+    if (state !== 'PRELAUNCH') {
+      // SAF-05: disarm stays one-click.
+      if (armed && !confirm('Disarm the logger?')) { btn.disabled = false; return; }
+      const { res, body } = await postJson('/api/disarm', null);
+      if (!res.ok) { alert(body.error); refreshStatus(); return; }
+      applyStatus(body);
+      return;
+    }
+    // SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays. A logger
+    // flight has no pyros, so the first post already succeeds and we are done.
+    const first = await postJson('/api/arm', null);
+    if (first.res.ok) { applyStatus(first.body); return; }
+    if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
+    const code = await askArmCode();
+    if (code === null) { btn.disabled = false; return; }
+    const second = await postJson('/api/arm', { code });
+    if (!second.res.ok) { alert(second.body.error); refreshStatus(); return; }
+    applyStatus(second.body);
   } catch (e) {
     refreshStatus();
   }
 });
+
+// SAF-12: POST a JSON body (or none) and return {res, body}, body always parsed to an object.
+async function postJson(path, obj) {
+  const res = await fetch(api(path), {
+    method: 'POST',
+    headers: obj ? { 'Content-Type': 'application/json' } : {},
+    body: obj ? JSON.stringify(obj) : null
+  });
+  let body;
+  try { body = await res.json(); } catch (e) { body = {}; }
+  return { res, body };
+}
+
+// SAF-12 (FSD 486): fetch the code the craft displays and have the operator type it back.
+async function askArmCode() {
+  let code;
+  try {
+    code = (await (await fetch(api('/api/armcode'))).json()).code;
+  } catch (e) {
+    alert('Could not read the arm code from the craft.');
+    return null;
+  }
+  const typed = prompt('Type the 4-digit arm code shown by the craft:\n' + code);
+  if (typed === null) return null;
+  const n = Number(String(typed).trim());
+  if (!Number.isInteger(n) || n < 1000 || n > 9999) {
+    alert('That is not a 4-digit code. Ask for a fresh one.');
+    return askArmCode();
+  }
+  return n;
+}
 
 /* ---------- live data over websocket ---------- */
 

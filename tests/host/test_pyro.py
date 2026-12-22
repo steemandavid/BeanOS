@@ -288,5 +288,54 @@ class Fl16ArmTiltRefused(unittest.TestCase):
         self.assertTrue(arm_tilt_refused(True, MAX_ARM_TILT_DEG + 0.1))
 
 
+class Saaf12ArmCode(unittest.TestCase):
+    """SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays, valid 60 s.
+    "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05)."""
+
+    def test_fresh_needs_a_code(self):
+        # No code has been displayed, so no entered code can be accepted.
+        c = ArmCodeCtl()
+        self.assertFalse(c.ok(1234, 0))
+
+    def test_valid_code_accepted_within_window(self):
+        c = ArmCodeCtl()
+        code = c.request(now_ms=0)
+        self.assertTrue(ARM_CODE_MIN <= code <= ARM_CODE_MIN + ARM_CODE_RANGE - 1)
+        self.assertTrue(c.ok(code, 0))
+        self.assertTrue(c.ok(code, ARM_CODE_TTL_MS - 1))
+
+    def test_code_expires_at_60_s(self):
+        # Still valid at 59.999 s; expired at exactly 60 s.
+        c = ArmCodeCtl()
+        code = c.request(now_ms=0)
+        self.assertTrue(c.ok(code, ARM_CODE_TTL_MS - 1))
+        self.assertFalse(c.ok(code, ARM_CODE_TTL_MS))
+
+    def test_wrong_code_refused(self):
+        c = ArmCodeCtl()
+        code = c.request(now_ms=0)
+        # A code one off, still in the 4-digit range, must be refused.
+        near = code - 1 if code > ARM_CODE_MIN else code + 1
+        self.assertTrue(ARM_CODE_MIN <= near <= ARM_CODE_MIN + ARM_CODE_RANGE - 1)
+        self.assertNotEqual(near, code)
+        self.assertFalse(c.ok(near, 0))
+
+    def test_new_request_supersedes(self):
+        c = ArmCodeCtl()
+        first = c.request(now_ms=0)
+        second = c.request(now_ms=100)
+        # The old code is no longer valid; the fresh one is.
+        self.assertFalse(c.ok(first, 100))
+        self.assertTrue(c.ok(second, 100))
+        # The fresh code also expires on its own 60 s window, not the first's.
+        self.assertFalse(c.ok(second, 100 + ARM_CODE_TTL_MS))
+
+    def test_out_of_range_refused(self):
+        c = ArmCodeCtl()
+        c.request(now_ms=0)
+        self.assertFalse(c.ok(ARM_CODE_MIN - 1, 0))   # 999: only 3 digits
+        self.assertFalse(c.ok(ARM_CODE_MIN + ARM_CODE_RANGE, 0))  # 10000: 5 digits
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

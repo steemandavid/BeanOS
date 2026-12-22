@@ -96,6 +96,29 @@ bool pyro_disarm_hold_sample(pyro_disarm_hold_t *s, bool tilted_still, uint32_t 
 #define PYRO_ARM_MAX_TILT_DEG 20.0f
 bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg);
 
+// SAF-12 (FSD 486): arming the pyros from the ground needs a 4-digit code the craft displays,
+// valid for 60 s. "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05).
+#define PYRO_ARM_CODE_TTL_MS 60000
+#define PYRO_ARM_CODE_MIN 1000 // 4-digit code: 1000..9999
+#define PYRO_ARM_CODE_RANGE 9000
+
+// The pending arm code of SAF-12. Single-task only (the flight service task serves requests).
+typedef struct
+{
+    bool have;        // a code is displayed and pending
+    uint16_t code;    // the displayed 4-digit code (1000..9999)
+    int64_t issued_ms; // logical time it was displayed
+} pyro_arm_code_t;
+
+// Seed the code generator. A zero seed gives a fixed, deterministic stream (the PC tests).
+void pyro_arm_code_seed(uint32_t seed);
+
+// Display a fresh 4-digit code, superseding the pending one. now_ms is the logical time.
+void pyro_arm_code_request(pyro_arm_code_t *s, int64_t now_ms);
+
+// Accept an entered code: it must be the displayed one and not expired (60 s).
+bool pyro_arm_code_ok(const pyro_arm_code_t *s, uint16_t entered, int64_t now_ms);
+
 void pyro_logic_init(pyro_logic_t *py);
 
 // Arm the pyro for this session with channel (0..3) and pulse_ms (SAF-04).
