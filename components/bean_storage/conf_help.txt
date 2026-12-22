@@ -23,6 +23,9 @@ flight
                       50 to 500. Default 150
   main_channel        With "dual": channel for the second parachute, P0 to P3, a different
                       number than apogee_channel. Default P1
+  fl17                With "dual": true or false. Fallback for a second parachute that does
+                      not open: fire it when falling faster than 50 m/s, 3 s after the first.
+                      Default false
   pulse_ms            How long the channel stays high, in ms. 100 to 2000. Default 1000
   auto_arm_pyros      true or false. Arm the parachutes by itself after 30 s still and upright.
                       Only with recovery "single" or "dual". Default false

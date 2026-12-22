@@ -46,6 +46,13 @@ class Rules(unittest.TestCase):
         s.assertEqual(paths(update({**V, "flight": {"recovery": "dual", "apogee_channel": 2, "main_channel": 2}})), ["flight.main_channel"])
         u = update({"flight": {"recovery": "dual", "apogee_channel": 1, "main_channel": 1}}, fix=True)
         s.assertTrue(u["ok"]); s.assertEqual(u["config"]["flight"], {**DEFAULTS["flight"], "recovery": "dual"})
+    def test_fl17_fallback(s):                                           # FSD 265, CFG-05
+        s.assertFalse(DEFAULTS["flight"]["fl17"])                        # default off
+        s.assertTrue(update({**V, "flight": {"fl17": True}})["ok"])
+        s.assertTrue(update({**V, "flight": {"recovery": "dual", "fl17": True}})["ok"])
+        for bad in (0, 1, "true", None, "false"):
+            s.assertEqual(paths(update({**V, "flight": {"fl17": bad}})), ["flight.fl17"], bad)
+        s.assertFalse(update({**V, "flight": {"fl17": True}})["restart"])    # no restart needed
     def test_bad_text(s):                                                # CFG-03
         for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
         s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})

@@ -22,6 +22,11 @@
 
 #define G          9.80665f
 #define SIM_FLYING 0x51F11E5Au
+// V4 (FSD 256-265): parachute drag. The terminal speed of a chute is sqrt(G / k):
+#define SIM_K_FREE   0.0009f // coast, or a drogue that did not open (FL-17): ~104 m/s
+#define SIM_K_SINGLE 0.15f   // V3 single chute: ~8.1 m/s
+#define SIM_K_DROGUE 0.098f  // V4 drogue open: ~10 m/s
+#define SIM_K_MAIN   0.80f   // V4 main open: ~3.5 m/s
 
 // In RTC memory: the calculated rocket keeps flying while the device restarts
 RTC_NOINIT_ATTR static struct
@@ -31,6 +36,7 @@ RTC_NOINIT_ATTR static struct
     float h, v, burn_s, thrust, ground;
 } sim;
 RTC_NOINIT_ATTR static uint32_t power_loss;
+RTC_NOINIT_ATTR static uint32_t drogue_dead; // V4 (FL-17, FSD 265): the drogue did not open, the craft free-falls
 static float specific = G;
 
 bool flight_sim_power_loss(void)
@@ -40,20 +46,45 @@ bool flight_sim_power_loss(void)
     return result;
 }
 
+// V4 (FSD 256-265): which chute is open follows the flight state the real logic has
+// decided (the controller is the master; the sim only feeds plausible physics). The
+// coefficient k gives a terminal speed of sqrt(G / k). Called once per 100 Hz sample,
+// before the sub-stepping; safe because it runs in the flight task with the status
+// spinlock not held.
+static float chute_k(void)
+{
+    bean_flight_status_t st;
+    bean_flight_get_status(&st);
+    if (st.state == FLIGHT_STATE_MAIN)
+    {
+        return SIM_K_MAIN;
+    }
+    if (st.state == FLIGHT_STATE_DROGUE)
+    {
+        return drogue_dead == 0 ? SIM_K_DROGUE : SIM_K_FREE; // open, or dead (FL-17)
+    }
+    if (st.state == FLIGHT_STATE_DESCENT)
+    {
+        return SIM_K_SINGLE; // V3 single chute
+    }
+    return SIM_K_FREE; // coast after apogee, before a chute is up
+}
+
 static void step(void)
 {
     uint64_t now = esp_rtc_get_time_us();
+    float k = chute_k();
     while (sim.rtc_us + 2500 <= now)
     {
         sim.rtc_us += 2500;
-        float t = (sim.rtc_us - sim.start_rtc_us) / 1e6f, drag = 0.0009f * sim.v * fabsf(sim.v);
+        float t = (sim.rtc_us - sim.start_rtc_us) / 1e6f;
         if (t < sim.burn_s)
         {
-            specific = sim.thrust - drag;
+            specific = sim.thrust - SIM_K_FREE * sim.v * fabsf(sim.v); // thrust, with air drag
         }
         else
-        { // parachute from shortly after apogee
-            specific = sim.v < -4.0f ? -0.15f * sim.v * fabsf(sim.v) + 0.0f : -drag;
+        {
+            specific = -k * sim.v * fabsf(sim.v); // chute (or free-fall) drag
         }
         float a = specific - G;
         sim.v += a * 0.0025f;
@@ -109,6 +140,7 @@ static void start(float thrust, float burn_s)
     sim.h = sim.v    = 0;
     sim.start_rtc_us = sim.rtc_us = esp_rtc_get_time_us();
     sim.magic                     = SIM_FLYING;
+    drogue_dead                   = 0; // a fresh flight starts with the drogue assumed open (FL-17: press D)
 }
 
 static void dump(char *args)
@@ -173,6 +205,10 @@ static void run(char *c)
         sim.magic = 0;
         specific  = G;
         printf("\n@A %s\n", esp_err_to_name(bean_flight_disarm("serial")));
+        break;
+    case 'D': // V4 (FL-17, FSD 265): toggle the dead-drogue scenario, "the drogue did not open"
+        drogue_dead ^= 1;
+        printf("\n@D drogue_dead=%d (1: the drogue did not open, the craft free-falls for FL-17)\n", (int)drogue_dead);
         break;
     case 's': // "s thrust burn": flight, "s 60 0.3" is a false launch
     {
@@ -266,7 +302,7 @@ static void run(char *c)
         bean_flight_get_status(&s);
         recorder_get_stats(&r);
         printf("\n@? %s h=%.1f v=%.1f max=%.1f tilt=%.1f problems=%lx free=%lu gap=%lu missed=%lu dropped=%lu fill=%lu "
-               "write=%lu failed=%d sim=%.1f heap=%lu slow=%d minheap=%lu main=%u httpd=%u\n",
+               "write=%lu failed=%d sim=%.1f dead=%d heap=%lu slow=%d minheap=%lu main=%u httpd=%u\n",
                flight_logic_state_name(s.state),
                s.height,
                s.velocity,
@@ -281,6 +317,7 @@ static void run(char *c)
                (unsigned long)r.longest_write_ms,
                r.write_failed,
                sim.magic == SIM_FLYING ? sim.h : 0.0f,
+               (int)drogue_dead,
                (unsigned long)esp_get_free_heap_size(),
                s.slow_only,
                (unsigned long)esp_get_minimum_free_heap_size(),

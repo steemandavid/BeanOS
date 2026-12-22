@@ -49,6 +49,7 @@
 #define STABLE_SECONDS 3
 #define STABLE_PA      12.0f // 1 m
 #define DEG            0.0174532925f
+#define MAIN_FAST_MARGIN_M 10.0f // V4 (FSD 295): the "1 s before" band above the main altitude; ~1 s at a ~10 m/s drogue descent
 
 static const char TAG[] = "BEAN_FLIGHT";
 
@@ -64,6 +65,7 @@ typedef struct
     bool recovery_dual;     // true when flight.recovery is "dual" (drogue + main)
     float main_altitude_m;  // 50..500, the main parachute altitude (FL-08)
     int main_channel;       // 0..3, the configured main parachute channel
+    bool fl17;              // FL-17 (FSD 265): fire the main on fast descent 3 s after the drogue; default off
     int pulse_ms;           // 100..2000, the configured pulse
     int apogee_lock_s;      // 0..30, min seconds since launch before the pyro may fire
     int apogee_delay_s;     // 0..5, seconds to wait after apogee before the pyro fires
@@ -231,6 +233,7 @@ void bean_flight_load_settings(void)
     {
         s.main_channel = item->valueint;
     }
+    s.fl17 = cJSON_IsTrue(cJSON_GetObjectItem(section, "fl17")); // FL-17 (FSD 265): default off
     item = cJSON_GetObjectItem(section, "pulse_ms");
     if (cJSON_IsNumber(item) && item->valueint >= PYRO_PULSE_MIN_MS && item->valueint <= PYRO_PULSE_MAX_MS)
     {
@@ -478,7 +481,7 @@ static void handle_request(uint64_t now)
         slow_only = r == REQUEST_ARM_SLOW;
         // V4: the decision layer follows the config of THIS session (a resumed flight keeps its own).
         fl.dual = active.recovery_dual;
-        pyro_dual_init(&dual, active.main_altitude_m, false); // FL-17 default OFF (FSD 305)
+        pyro_dual_init(&dual, active.main_altitude_m, active.fl17); // FL-17 (FSD 265): on when flight.fl17 is set
         event          = flight_logic_arm(&fl);
     }
     if (event)
@@ -501,8 +504,14 @@ static bool log_fast(uint64_t now)
     case FLIGHT_STATE_ASCENT:
         return !slow_only && now - fl.launch_us < FAST_LIMIT_US;
     case FLIGHT_STATE_DESCENT:
-    case FLIGHT_STATE_DROGUE: // V4: the drogue is the descent of a dual deploy (LOG: 3 s fast)
         return !slow_only && now - descent_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
+    case FLIGHT_STATE_DROGUE:
+        // V4 (FSD 295): the drogue is the descent of a dual deploy. Fast for 3 s after it opens,
+        // and again while approaching the main: the exact firing moment is unknown until it
+        // happens, so the altitude band is how the buffer supplies "the second before" (FSD 295).
+        return !slow_only && now - fl.launch_us < FAST_LIMIT_US &&
+               (now - descent_us < FAST_AFTER_US ||
+                (fl.h > active.main_altitude_m && fl.h < active.main_altitude_m + MAIN_FAST_MARGIN_M));
     case FLIGHT_STATE_MAIN: // V4 (FSD 295): fast again around the main, 1 s before to 3 s after.
         return !slow_only && now - main_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
     default:

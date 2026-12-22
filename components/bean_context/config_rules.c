@@ -39,6 +39,7 @@ static const rule_t rules[] = {
     { "flight.apogee_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
     { "flight.main_altitude_m", RULE_NUMBER, .whole = true, .min = 50, .max = 500 }, // FL-08, FSD 256-265
     { "flight.main_channel", RULE_NUMBER, .whole = true, .min = 0, .max = 3 },
+    { "flight.fl17", RULE_BOOL, .restart = false }, // FL-17 (FSD 265): fire the main on fast descent; default off
     { "flight.pulse_ms", RULE_NUMBER, .whole = true, .min = 100, .max = 2000 },
     { "flight.auto_arm_pyros", RULE_BOOL, .restart = false },
     { "flight.apogee_lock_s", RULE_NUMBER, .whole = true, .min = 0, .max = 30 },

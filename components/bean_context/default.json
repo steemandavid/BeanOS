@@ -9,6 +9,7 @@
         "apogee_channel": 0,
         "main_altitude_m": 150,
         "main_channel": 1,
+        "fl17": false,
         "pulse_ms": 1000,
         "auto_arm_pyros": false,
         "apogee_lock_s": 0,
