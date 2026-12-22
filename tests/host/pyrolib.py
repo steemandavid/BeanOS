@@ -22,6 +22,13 @@ ARM_CODE_TTL_MS = 60000  # SAF-12: a displayed arm code is valid for 60 s (FSD 4
 ARM_CODE_MIN = 1000  # SAF-12: 4-digit codes are 1000..9999
 ARM_CODE_RANGE = 9000
 AP_PASSWORD_DEFAULT = "skybean123"  # SAF-07: the factory AP password that must be changed (FSD 481)
+DUAL_MAIN_ALT_MIN = 50.0  # FSD 461: main parachute altitude range
+DUAL_MAIN_ALT_MAX = 500.0
+DUAL_MAIN_ALT_DEFAULT = 150.0
+DUAL_MAIN_DELAY_MS = 2000  # FL-09 (FSD 257): the main follows >= 2 s after the drogue
+DUAL_BELOW_MS = 300  # FL-08 (FSD 256): below the set altitude for 300 ms
+DUAL_FL17_RATE = 50.0  # FL-17 (FSD 265): descending faster than this
+DUAL_FL17_HOLD_MS = 3000  # FL-17 (FSD 265): 3 s after the drogue
 
 _lib = None
 
@@ -61,6 +68,18 @@ class ArmCode(ctypes.Structure):
         ("have", ctypes.c_bool),
         ("code", ctypes.c_uint16),
         ("issued_ms", ctypes.c_int64),
+    ]
+
+
+class Dual(ctypes.Structure):
+    _fields_ = [
+        ("drogue_fired", ctypes.c_bool),
+        ("drogue_us", ctypes.c_uint64),
+        ("main_fired", ctypes.c_bool),
+        ("below_us", ctypes.c_uint32),
+        ("last_us", ctypes.c_uint64),
+        ("main_alt_m", ctypes.c_float),
+        ("fl17", ctypes.c_bool),
     ]
 
 
@@ -119,6 +138,18 @@ def build():
     L.pyro_web_origin_allowed.restype = ctypes.c_bool
     L.pyro_web_session_valid.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
     L.pyro_web_session_valid.restype = ctypes.c_bool
+    L.pyro_dual_init.argtypes = [ctypes.POINTER(Dual), ctypes.c_float, ctypes.c_bool]
+    L.pyro_dual_drogue_fired.argtypes = [ctypes.POINTER(Dual), ctypes.c_uint64]
+    L.pyro_dual_sample.argtypes = [
+        ctypes.POINTER(Dual),
+        ctypes.c_uint64,
+        ctypes.c_float,
+        ctypes.c_float,
+    ]
+    L.pyro_dual_sample.restype = ctypes.c_bool
+    L.pyro_dual_main_fired.argtypes = [ctypes.POINTER(Dual)]
+    L.pyro_dual_main_fired.restype = ctypes.c_bool
+    L.pyro_dual_reset.argtypes = [ctypes.POINTER(Dual)]
     _lib = L
     return L
 
@@ -253,3 +284,33 @@ class ArmCodeCtl:
     @property
     def have(s):
         return bool(s.p.have)
+
+
+class DualCtl:
+    """V4 dual deploy (FSD 256-265): the main parachute decision after the drogue fired.
+
+    Name kept distinct from the Dual ctypes.Structure (a later definition of the
+    same name would shadow the struct and break its storage info).
+
+    Feed sample() once per flight run while descending after the drogue. It returns True
+    exactly once, when the main parachute must fire."""
+
+    def __init__(s, main_alt_m=DUAL_MAIN_ALT_DEFAULT, fl17=False):
+        s.L = build()
+        s.p = Dual()
+        s.L.pyro_dual_init(s.p, float(main_alt_m), bool(fl17))
+
+    def drogue_fired(s, now_us=0):
+        """Mark the drogue charge as fired; starts the FL-09 / FL-17 clocks."""
+        s.L.pyro_dual_drogue_fired(s.p, int(now_us))
+
+    def sample(s, now_us, altitude_m, v_down_m_s):
+        """One sample: altitude_m in m, v_down_m_s positive while descending."""
+        return bool(s.L.pyro_dual_sample(s.p, int(now_us), float(altitude_m), float(v_down_m_s)))
+
+    @property
+    def main_fired(s):
+        return bool(s.L.pyro_dual_main_fired(s.p))
+
+    def reset(s):
+        s.L.pyro_dual_reset(s.p)

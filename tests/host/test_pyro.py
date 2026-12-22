@@ -458,5 +458,112 @@ class Saaf11Session(unittest.TestCase):
         self.assertFalse(web_session_valid("abc123", None, now_ms=0, expiry_ms=1000))
 
 
+class DualDeployV4(unittest.TestCase):
+    """V4 dual deploy (FSD 256-265): the main parachute fires 300 ms below the set altitude
+    (FL-08), always at least 2 s after the drogue (FL-09), and FL-17 (default off) fires it
+    immediately when 3 s after the drogue the craft still falls faster than 50 m/s."""
+
+    MS = 1000
+
+    def test_never_fires_without_the_drogue(self):
+        # Hard gate (FSD 257): even far below the set altitude and fast, the main needs the drogue.
+        d = DualCtl(main_alt_m=150, fl17=True)
+        self.assertFalse(d.sample(100 * 1000 * self.MS, 10.0, 80.0))
+        self.assertFalse(d.main_fired)
+
+    def test_fl09_fires_at_least_2_s_after_the_drogue(self):
+        # Apogee below the set altitude: the craft is already under 150 m when the drogue fires,
+        # but the main must still wait the 2 s (FSD 257).
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(300 * self.MS, 100.0, 10.0))
+        self.assertFalse(d.sample(1999 * self.MS, 100.0, 10.0))
+        self.assertTrue(d.sample(2000 * self.MS, 100.0, 10.0))
+
+    def test_fl08_needs_300_ms_continuously_below(self):
+        # The 300 ms below-window only completes after 2 s of drogue flight: without an
+        # interruption the first sample at 2 s is already due (the window saturated long before).
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(1900 * self.MS, 100.0, 10.0))
+        self.assertTrue(d.sample(2000 * self.MS, 100.0, 10.0))
+
+    def test_fl08_reset_when_back_above(self):
+        # Climbing back above the set altitude restarts the 300 ms window: the fire is delayed
+        # past the moment it would have happened without the interruption (FSD 256).
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(1900 * self.MS, 100.0, 10.0))  # window full, but 2 s not reached
+        self.assertFalse(d.sample(2000 * self.MS, 200.0, 10.0))  # back above: window restarts
+        self.assertFalse(d.sample(2100 * self.MS, 100.0, 10.0))  # 100 ms below
+        self.assertFalse(d.sample(2200 * self.MS, 100.0, 10.0))  # 200 ms below
+        self.assertTrue(d.sample(2300 * self.MS, 100.0, 10.0))   # 300 ms below again: due
+
+    def test_fl17_off_by_default(self):
+        # FSD 265: FL-17 is a default-off choice. Above the set altitude, falling at 60 m/s
+        # 4 s after the drogue, nothing fires unless fl17 is enabled.
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(4000 * self.MS, 400.0, 60.0))
+        self.assertFalse(d.main_fired)
+
+    def test_fl17_ignites_below_50_m_s(self):
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(4000 * self.MS, 400.0, 50.0))  # not "faster than 50 m/s"
+        self.assertFalse(d.main_fired)
+
+    def test_fl17_before_3_s_after_drogue(self):
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(2900 * self.MS, 400.0, 80.0))
+        self.assertFalse(d.main_fired)
+
+    def test_fl17_fires_above_the_set_altitude(self):
+        # A drogue that never opens (FSD 265 "Done: sim met drogue die niet opent"): the main
+        # fires on speed alone, even well above the set altitude.
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(2900 * self.MS, 400.0, 80.0))
+        self.assertTrue(d.sample(3000 * self.MS, 400.0, 80.0))
+        self.assertTrue(d.main_fired)
+
+    def test_fl17_waived_below_altitude_after_delay(self):
+        # With FL-17 on, the normal FL-08+FL-09 path still works (a slow descent).
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(1900 * self.MS, 100.0, 5.0))
+        self.assertTrue(d.sample(2000 * self.MS, 100.0, 5.0))
+
+    def test_fires_exactly_once(self):
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertFalse(d.sample(1900 * self.MS, 100.0, 10.0))
+        self.assertTrue(d.sample(2000 * self.MS, 100.0, 10.0))
+        # B20: the latch holds; later samples never fire again.
+        self.assertFalse(d.sample(3000 * self.MS, 10.0, 60.0))
+        self.assertTrue(d.main_fired)
+
+    def test_reset_clears_the_latches(self):
+        d = DualCtl(main_alt_m=150)
+        d.drogue_fired(0)
+        self.assertTrue(d.sample(2000 * self.MS, 100.0, 10.0))
+        d.reset()
+        self.assertFalse(d.main_fired)
+        # Without a fresh drogue fire the main stays refused (the drogue latch is the gate).
+        self.assertFalse(d.sample(2100 * self.MS, 10.0, 60.0))
+        # A new session arms again and fires once more.
+        d.drogue_fired(2100 * self.MS)
+        self.assertTrue(d.sample(4200 * self.MS, 10.0, 60.0))
+
+    def test_altitude_is_clamped_to_the_fsd_range(self):
+        self.assertEqual(DualCtl(main_alt_m=1.0).p.main_alt_m, DUAL_MAIN_ALT_MIN)
+        self.assertEqual(DualCtl(main_alt_m=9000.0).p.main_alt_m, DUAL_MAIN_ALT_MAX)
+        self.assertEqual(DualCtl().p.main_alt_m, DUAL_MAIN_ALT_DEFAULT)
+        self.assertEqual(DUAL_MAIN_ALT_MIN, 50.0)
+        self.assertEqual(DUAL_MAIN_ALT_MAX, 500.0)
+        self.assertEqual(DUAL_MAIN_ALT_DEFAULT, 150.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

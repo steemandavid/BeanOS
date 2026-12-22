@@ -145,6 +145,61 @@ bool pyro_web_origin_allowed(const char *origin, const char *host);
 // now_ms and expiry_ms are logical times in ms.
 bool pyro_web_session_valid(const char *stored, const char *presented, int64_t now_ms, int64_t expiry_ms);
 
+// V4 dual deploy (FSD 256-265): the main parachute fires below the set altitude, always after
+// the drogue, and a failed drogue (FL-17) is the fallback. The drogue itself fires at apogee
+// exactly like the single deploy; this state tracks only the main parachute.
+//
+// FSD 461: main parachute altitude 50..500 m, 150 m default.
+#define PYRO_DUAL_MAIN_ALT_MIN_M 50.0f
+#define PYRO_DUAL_MAIN_ALT_MAX_M 500.0f
+#define PYRO_DUAL_MAIN_ALT_DEFAULT_M 150.0f
+
+// FL-09 (FSD 257): the main parachute follows at least 2 s after the drogue, even when the
+// apogee was below the set altitude. This also lets the pressure pulse from the drogue charge
+// settle before a decision (FSD 282).
+#define PYRO_DUAL_MAIN_DELAY_MS 2000
+
+// FL-08 (FSD 256): the main parachute fires when the estimated altitude has been below the set
+// altitude for 300 ms. Leaving the altitude below again restarts the window.
+#define PYRO_DUAL_BELOW_MS 300
+
+// FL-17 (FSD 265): descending faster than 50 m/s for the 3 s after the drogue means the drogue
+// did not open; fire the main parachute immediately. Default OFF.
+#define PYRO_DUAL_FL17_RATE_M_S 50.0f
+#define PYRO_DUAL_FL17_HOLD_MS 3000
+
+// The main-parachute decision of a dual deploy. Single-task only (the flight task feeds it every
+// run). B20: both latches are RAM only; a reboot during the flight can never fire a channel
+// that is not armed again.
+typedef struct
+{
+    bool drogue_fired;  // the drogue charge fired in this session; hard gate for the main
+    uint64_t drogue_us; // logical time the drogue fired; start of the 2 s / 3 s clocks
+    bool main_fired;    // the main parachute fired in this session; B20: never fires again
+    uint32_t below_us;  // continuous time below the set altitude; saturates at the 300 ms window
+    uint64_t last_us;   // logical time of the last sample, so the dt comes from inside the state
+    float main_alt_m;   // the set main parachute altitude, clamped to the FSD range
+    bool fl17;          // FL-17 fallback enabled (FSD 265: default off)
+} pyro_dual_t;
+
+// Set the altitude (clamped to 50..500 m) and the FL-17 flag; resets the latches.
+void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17);
+
+// Mark the drogue charge as fired (called once, when it fired). Starts the FL-09 / FL-17 clocks.
+void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us);
+
+// One sample per flight run, while the craft is descending after the drogue.
+// altitude_m is the estimated altitude in m; v_down_m_s is the descent speed in m/s, positive
+// while descending (the caller converts from the flight estimates, which are positive on ascent).
+// Returns true exactly once, when the main parachute must fire (FL-08 plus FL-09, or FL-17).
+// Before the drogue fired it never returns true: the main parachute never fires without the drogue.
+bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s);
+
+bool pyro_dual_main_fired(const pyro_dual_t *d);
+
+// Clear the latches (a new session, e.g. a disarm); keeps altitude and the FL-17 flag.
+void pyro_dual_reset(pyro_dual_t *d);
+
 void pyro_logic_init(pyro_logic_t *py);
 
 // Arm the pyro for this session with channel (0..3) and pulse_ms (SAF-04).

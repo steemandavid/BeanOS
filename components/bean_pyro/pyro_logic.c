@@ -308,6 +308,101 @@ bool pyro_web_session_valid(const char *stored, const char *presented, int64_t n
     return diff == 0u;
 }
 
+void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17)
+{
+    // FSD 461: the set altitude is clamped to 50..500 m; 150 m is the default the config layer uses.
+    if (main_alt_m < PYRO_DUAL_MAIN_ALT_MIN_M)
+    {
+        main_alt_m = PYRO_DUAL_MAIN_ALT_MIN_M;
+    }
+    if (main_alt_m > PYRO_DUAL_MAIN_ALT_MAX_M)
+    {
+        main_alt_m = PYRO_DUAL_MAIN_ALT_MAX_M;
+    }
+    d->main_alt_m = main_alt_m;
+    d->fl17 = fl17; // FSD 265: FL-17 is an explicit choice, default off
+    pyro_dual_reset(d);
+}
+
+void pyro_dual_reset(pyro_dual_t *d)
+{
+    // B20: fresh session, nothing fired, no time accumulated.
+    d->drogue_fired = false;
+    d->drogue_us = 0;
+    d->main_fired = false;
+    d->below_us = 0;
+    d->last_us = 0;
+}
+
+void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us)
+{
+    if (d->drogue_fired)
+    {
+        return; // the first fire is the reference time (SAF-04: one fire per channel)
+    }
+    d->drogue_fired = true;
+    d->drogue_us = now_us;
+    d->below_us = 0;  // the 300 ms window starts at the fire
+    d->last_us = now_us;
+}
+
+bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s)
+{
+    if (d->main_fired)
+    {
+        return false; // B20: fired in this session, never fires again
+    }
+    if (!d->drogue_fired)
+    {
+        // Hard gate: the main parachute never fires without the drogue (FSD 257, FL-09).
+        return false;
+    }
+    uint64_t dt = now_us >= d->last_us ? now_us - d->last_us : 0;
+    d->last_us = now_us;
+    uint32_t limit_us = PYRO_DUAL_BELOW_MS * 1000U;
+    if (altitude_m < d->main_alt_m)
+    {
+        // FL-08 (FSD 256): accumulate the continuous time below the set altitude.
+        if (d->below_us < limit_us)
+        {
+            uint32_t add = dt;
+            if (add > limit_us - d->below_us)
+            {
+                add = limit_us - d->below_us; // saturate at the window
+            }
+            d->below_us += add;
+        }
+    }
+    else
+    {
+        d->below_us = 0; // climbed back above: the 300 ms window restarts (FSD 256)
+    }
+    uint64_t since_us = now_us - d->drogue_us;
+    bool due = false;
+    if (d->fl17 && since_us >= PYRO_DUAL_FL17_HOLD_MS * 1000ULL && v_down_m_s > PYRO_DUAL_FL17_RATE_M_S)
+    {
+        // FL-17 (FSD 265): 3 s after the drogue still descending faster than 50 m/s, the drogue
+        // did not open. Fire the main parachute immediately; the altitude condition is waived.
+        due = true;
+    }
+    if (!due && d->below_us >= limit_us && since_us >= PYRO_DUAL_MAIN_DELAY_MS * 1000ULL)
+    {
+        // FL-08 + FL-09 (FSD 256/257): 300 ms below the set altitude, and at least 2 s after the
+        // drogue (which also lets the ejection pressure pulse settle, FSD 282).
+        due = true;
+    }
+    if (due)
+    {
+        d->main_fired = true;
+    }
+    return due;
+}
+
+bool pyro_dual_main_fired(const pyro_dual_t *d)
+{
+    return d->main_fired;
+}
+
 pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
 {
     if (ctx == NULL)
