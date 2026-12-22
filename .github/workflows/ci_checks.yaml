@@ -28,7 +28,7 @@ jobs:
         pip install playwright && playwright install --with-deps chromium-headless-shell
     - name: Flights, log, storage, settings and web page
       working-directory: tests/host
-      run: python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_page
+      run: python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_battery test_pyro test_servo test_act test_page
   build:
     runs-on: ubuntu-latest
     container: 

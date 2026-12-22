@@ -1,0 +1,320 @@
+"""The per-channel decisions of FSD 13.1 (V5 part 2) on the PC.
+
+Runs the same C code the device runs (components/bean_act/act_logic.c), so the
+acceptance rows are checked on the exact logic:
+
+  ACT-01  every channel gets a function; every valid combination works in a simulation
+  ACT-02  a free action starts on one of six events, delay 0..60 s, minimum altitude
+  ACT-03  a free action only in a confirmed flight and at most once; a servo may move again after landing
+  ACT-04  recovery always wins over a free action
+  ACT-09  there is no "motor" function (V8); out-of-range values are rejected
+
+Run with: python3 -m unittest test_act
+"""
+
+import itertools
+import unittest
+from actlib import *
+
+
+def cfg6(*fns):
+    """Six channel configs (P0..P3, S0/S1) from one function number each."""
+    assert len(fns) == 6
+    return [mkcfg(fn=fn) for fn in fns]
+
+
+def sim_flight(c):
+    """Drive one standard confirmed flight (ascent, burnout, apogee, descent,
+    landing) and return the actions the act layer listed, in order."""
+    actions = []
+
+    def step(**kw):
+        acts = c.step(**kw)
+        actions.extend((a.ch, a.is_backup) for a in acts)
+        return acts
+
+    c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+    step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+    step(t_us=2_000_000, h=50, phase=PHASE_ASCENT, confirmed=True)
+    c.event(EV_BURNOUT, t_us=2_000_000, h=50, phase=PHASE_ASCENT, confirmed=True)
+    step(t_us=3_000_000, h=100, phase=PHASE_ASCENT, confirmed=True)
+    c.event(EV_APOGEE, t_us=4_000_000, h=150, phase=PHASE_ASCENT, confirmed=True)
+    step(t_us=5_000_000, h=120, phase=PHASE_DESCENT, confirmed=True)
+    step(t_us=6_000_000, h=30, phase=PHASE_DESCENT, confirmed=True)
+    step(t_us=7_000_000, h=5, phase=PHASE_DESCENT, confirmed=True)
+    c.event(EV_LANDED, t_us=8_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+    step(t_us=9_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+    return actions
+
+
+class Act01Functions(unittest.TestCase):
+    """ACT-01: every channel gets a function (off, drogue, main, backup, free);
+    ACT-09: no "motor" function. The recovery functions live only on P0..P3."""
+
+    def test_all_valid_combinations_are_accepted(self):
+        L = build()
+        n = 0
+        for p0, p1, p2, p3 in itertools.product(range(5), repeat=4):
+            for s0, s1 in itertools.product((FN_OFF, FN_FREE), repeat=2):
+                fns = (p0, p1, p2, p3, s0, s1)
+                self.assertTrue(L.act_cfgs_ok(macts(cfg6(*fns))), fns)
+                n += 1
+        self.assertEqual(n, 5**4 * 2**2)
+
+    def test_recovery_functions_need_a_pyro_charge(self):
+        L = build()
+        # A parachute needs a pyro charge: drogue/main/backup are rejected on a servo.
+        for ch in (CH_S0, CH_S1):
+            for fn in (FN_DROGUE, FN_MAIN, FN_BACKUP):
+                fns = [FN_OFF] * 6
+                fns[ch] = fn
+                self.assertFalse(L.act_channel_ok(ch, mkcfg(fn=fn)))
+        # And accepted on a pyro channel.
+        for ch in range(4):
+            for fn in (FN_DROGUE, FN_MAIN, FN_BACKUP):
+                self.assertTrue(L.act_channel_ok(ch, mkcfg(fn=fn)))
+
+    def test_every_valid_combination_works_in_a_simulation(self):
+        # ACT-01 acceptance: "Elke combinatie werkt in een simulatie" (5^4 x 2^2).
+        n = 0
+        for p0, p1, p2, p3 in itertools.product(range(5), repeat=4):
+            for s0, s1 in itertools.product((FN_OFF, FN_FREE), repeat=2):
+                fns = (p0, p1, p2, p3, s0, s1)
+                c = ActCtl(cfg6(*fns))
+                actions = sim_flight(c)
+                # Only free actions and a backup rescue may fire; the drogue and
+                # main are configuration facts (read with act_find), not act fires.
+                for ch, is_backup in actions:
+                    fn = fns[ch]
+                    self.assertTrue((not is_backup and fn == FN_FREE) or (is_backup and fn == FN_BACKUP), (fns, ch, is_backup))
+                n += 1
+        self.assertEqual(n, 5**4 * 2**2)
+
+    def test_out_of_range_function_is_rejected(self):
+        # ACT-09: there is no "motor" function (V8); the value is rejected, not guessed.
+        L = build()
+        self.assertFalse(L.act_cfg_ok(mkcfg(fn=5)))
+        self.assertFalse(L.act_cfg_ok(mkcfg(fn=-1)))
+        self.assertTrue(L.act_cfg_ok(mkcfg(fn=FN_FREE)))
+
+
+class Act02FreeAction(unittest.TestCase):
+    """ACT-02: a free action starts on one of six events, with a 0..60 s delay and
+    a minimum altitude."""
+
+    def _free(self, ch, trig, delay_ms=0, min_alt=0.0):
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[ch] = mkcfg(fn=FN_FREE, trig=trig, delay_ms=delay_ms, min_alt_m=min_alt)
+        return ActCtl(cfgs), ch
+
+    def test_start_trigger_fires(self):
+        c, ch = self._free(CH_P0, TRIG_START)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        acts = c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_burnout_trigger_fires(self):
+        c, ch = self._free(CH_P1, TRIG_BURNOUT)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        self.assertEqual(c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True), [])
+        c.event(EV_BURNOUT, t_us=2_000_000, h=50, phase=PHASE_ASCENT, confirmed=True)
+        acts = c.step(t_us=2_500_000, h=60, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_apogee_trigger_fires(self):
+        c, ch = self._free(CH_P2, TRIG_APOGEE)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.event(EV_BURNOUT, t_us=2_000_000, h=50, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual(c.step(t_us=3_000_000, h=100, phase=PHASE_ASCENT, confirmed=True), [])
+        c.event(EV_APOGEE, t_us=4_000_000, h=150, phase=PHASE_ASCENT, confirmed=True)
+        acts = c.step(t_us=4_500_000, h=140, phase=PHASE_DESCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_altitude_up_trigger_fires_at_the_crossing(self):
+        c, ch = self._free(CH_P3, TRIG_ALT_UP, min_alt=50.0)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        self.assertEqual(c.step(t_us=1_000_000, h=40, phase=PHASE_ASCENT, confirmed=True), [])
+        acts = c.step(t_us=2_000_000, h=55, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_altitude_down_trigger_fires_at_the_crossing(self):
+        c, ch = self._free(CH_P0, TRIG_ALT_DOWN, min_alt=30.0)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.event(EV_APOGEE, t_us=4_000_000, h=150, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual(c.step(t_us=5_000_000, h=120, phase=PHASE_DESCENT, confirmed=True), [])
+        acts = c.step(t_us=6_000_000, h=25, phase=PHASE_DESCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_landing_trigger_fires_at_landing(self):
+        c, ch = self._free(CH_P1, TRIG_LANDED)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.event(EV_LANDED, t_us=8_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+        acts = c.step(t_us=9_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_delay_zero_fires_at_once(self):
+        c, ch = self._free(CH_P0, TRIG_START, delay_ms=0)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        acts = c.step(t_us=0, h=5, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_delay_60s_waits_the_full_delay(self):
+        c, ch = self._free(CH_P1, TRIG_START, delay_ms=DELAY_MAX)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        # 59 s in: still running the delay.
+        self.assertEqual(c.step(t_us=59_000_000, h=5, phase=PHASE_ASCENT, confirmed=True), [])
+        # At 60 s: due.
+        acts = c.step(t_us=60_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_min_altitude_is_a_floor(self):
+        c, ch = self._free(CH_P2, TRIG_START, min_alt=100.0)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        # Below the floor: waits, still latched.
+        self.assertEqual(c.step(t_us=1_000_000, h=40, phase=PHASE_ASCENT, confirmed=True), [])
+        # At the floor: due.
+        acts = c.step(t_us=2_000_000, h=100, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(ch, False)])
+
+    def test_delay_bounds(self):
+        L = build()
+        self.assertTrue(L.act_delay_in_range(0))
+        self.assertTrue(L.act_delay_in_range(DELAY_MAX))
+        self.assertFalse(L.act_delay_in_range(DELAY_MAX + 1))
+
+    def test_min_altitude_bounds(self):
+        L = build()
+        self.assertTrue(L.act_min_alt_in_range(MIN_ALT_MIN))
+        self.assertTrue(L.act_min_alt_in_range(MIN_ALT_MAX))
+        self.assertFalse(L.act_min_alt_in_range(MIN_ALT_MAX + 0.1))
+
+
+class Act03ConfirmedOnce(unittest.TestCase):
+    """ACT-03: a free action only in a confirmed flight and at most once; a servo
+    may move again after landing."""
+
+    def test_no_action_without_confirmation(self):
+        c = ActCtl([mkcfg(fn=FN_FREE, trig=TRIG_START) if i == CH_P0 else mkcfg() for i in range(6)])
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        # Unconfirmed step: nothing fires.
+        self.assertEqual(c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=False), [])
+
+    def test_no_action_on_a_false_start(self):
+        c = ActCtl([mkcfg(fn=FN_FREE, trig=TRIG_START) if i == CH_P0 else mkcfg() for i in range(6)])
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        # A false launch voids the flight and clears the latch.
+        c.event(EV_FALSE_LAUNCH, t_us=5_000_000, h=2, phase=PHASE_GROUND)
+        self.assertEqual(c.status(CH_P0), ST_IDLE)
+        self.assertEqual(c.step(t_us=6_000_000, h=5, phase=PHASE_ASCENT, confirmed=True), [])
+
+    def test_fires_at_most_once(self):
+        c = ActCtl([mkcfg(fn=FN_FREE, trig=TRIG_START) if i == CH_P0 else mkcfg() for i in range(6)])
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        acts = c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, False)])
+        c.settled(CH_P0, True)  # fired once
+        # A repeat start event must not re-trigger a channel that already fired.
+        c.event(EV_START, t_us=2_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        self.assertEqual(c.step(t_us=2_500_000, h=5, phase=PHASE_ASCENT, confirmed=True), [])
+        self.assertEqual(c.status(CH_P0), ST_DONE)
+
+    def test_a_servo_may_move_again_after_landing(self):
+        # A servo free action latched in flight may still be carried out after landing.
+        c = ActCtl([mkcfg(fn=FN_FREE, trig=TRIG_START) if i == CH_S0 else mkcfg() for i in range(6)])
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.step(t_us=1_000_000, h=50, phase=PHASE_ASCENT, confirmed=True)  # latched, due
+        c.settled(CH_S0, False)  # the first try did not take; it stays due
+        # After landing it may move again (ACT-03 servo clause).
+        c.event(EV_LANDED, t_us=8_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+        acts = c.step(t_us=9_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_S0, False)])
+
+    def test_a_pyro_never_fires_on_the_ground(self):
+        # SAF-03: a pending pyro free action is consumed without firing at landing.
+        c = ActCtl([mkcfg(fn=FN_FREE, trig=TRIG_START, delay_ms=60_000) if i == CH_P0 else mkcfg() for i in range(6)])
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.step(t_us=1_000_000, h=50, phase=PHASE_ASCENT, confirmed=True)
+        # It is still running its delay when the flight ends.
+        c.event(EV_LANDED, t_us=8_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True)
+        self.assertEqual(c.status(CH_P0), ST_CANCELLED)
+        self.assertEqual(c.step(t_us=9_000_000, h=0.5, phase=PHASE_LANDED, confirmed=True), [])
+
+
+class Act04RecoveryWins(unittest.TestCase):
+    """ACT-04: recovery always wins over a free action; the backup is the
+    recovery itself and is listed first."""
+
+    def _backup_free(self):
+        # P0 = backup rescue, P1 = a free action that is also due.
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_P0] = mkcfg(fn=FN_BACKUP)
+        cfgs[CH_P1] = mkcfg(fn=FN_FREE, trig=TRIG_START)
+        return ActCtl(cfgs)
+
+    def test_free_action_waits_while_recovery_is_active(self):
+        c = self._backup_free()
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        # While the recovery fire is due, the free action waits but stays due.
+        acts = c.step(t_us=2_500_000, h=70, phase=PHASE_DESCENT, confirmed=True, recovery_active=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, True)])
+        self.assertEqual(c.status(CH_P1), ST_DUE)
+        # The recovery settles: the free action is listed again.
+        c.settled(CH_P0, True)
+        acts = c.step(t_us=3_000_000, h=60, phase=PHASE_DESCENT, confirmed=True, recovery_active=False)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P1, False)])
+
+    def test_backup_is_due_immediately_on_the_first_failure(self):
+        c = self._backup_free()
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        # No delay: the rescue is due the moment the recovery fails. It is listed
+        # first (ACT-04); the free action may still be listed in the same step.
+        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        acts = c.step(t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, True), (CH_P1, False)])
+
+    def test_recovery_ok_cancels_a_due_backup(self):
+        c = self._backup_free()
+        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        self.assertEqual(c.status(CH_P0), ST_DUE)
+        # The recovery succeeded after all: the unfired backup is consumed.
+        c.event(EV_RECOVERY_OK, t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
+        self.assertEqual(c.status(CH_P0), ST_CANCELLED)
+        self.assertEqual(c.step(t_us=4_000_000, h=60, phase=PHASE_DESCENT, confirmed=True), [])
+
+    def test_a_fired_backup_stays_spent(self):
+        # A pyro charge that has fired is spent: a later failure does not re-arm it.
+        c = self._backup_free()
+        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        c.settled(CH_P0, True)
+        self.assertEqual(c.status(CH_P0), ST_DONE)
+        c.event(EV_RECOVERY_OK, t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
+        c.event(EV_RECOVERY_FAIL, t_us=4_000_000, h=60, phase=PHASE_DESCENT, confirmed=True)
+        self.assertEqual(c.status(CH_P0), ST_DONE)
+        self.assertEqual(c.step(t_us=5_000_000, h=50, phase=PHASE_DESCENT, confirmed=True), [])
+
+
+class ActFindAndStatus(unittest.TestCase):
+    """The glue reads the drogue/main/backup channel with act_find instead of
+    separate config fields."""
+
+    def test_find_returns_the_first_channel_with_the_function(self):
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_P1] = mkcfg(fn=FN_DROGUE)
+        cfgs[CH_P3] = mkcfg(fn=FN_MAIN)
+        c = ActCtl(cfgs)
+        self.assertEqual(c.find(FN_DROGUE), CH_P1)
+        self.assertEqual(c.find(FN_MAIN), CH_P3)
+        self.assertEqual(c.find(FN_BACKUP), -1)
+        self.assertEqual(c.find(FN_FREE), -1)
+
+    def test_is_pyro(self):
+        L = build()
+        for ch in range(4):
+            self.assertTrue(L.act_is_pyro(ch))
+        for ch in (CH_S0, CH_S1):
+            self.assertFalse(L.act_is_pyro(ch))
+
+
+if __name__ == "__main__":
+    unittest.main()
