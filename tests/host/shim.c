@@ -48,6 +48,17 @@ int shim_arm(flight_logic_t *fl, int armed)
     return armed ? flight_logic_arm(fl) : flight_logic_disarm(fl);
 }
 
+int shim_dual(flight_logic_t *fl, int on)
+{
+    fl->dual = on != 0;
+    return 1;
+}
+
+int shim_enter_main(flight_logic_t *fl)
+{
+    return flight_logic_enter_main(fl);
+}
+
 // Same as a reset on the device: only the stored copy survives, and the clock restarts
 int shim_resume(flight_logic_t *fl, double now, double outage)
 {

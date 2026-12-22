@@ -52,7 +52,8 @@
 #define LAND_RANGE   4.0f
 #define LAND_TIMEOUT 900.0f
 
-static const char *const state_names[]  = { "PRELAUNCH", "ARMED", "LAUNCH", "ASCENT", "DESCENT", "LANDED" };
+static const char *const state_names[]  = { "PRELAUNCH", "ARMED", "LAUNCH", "ASCENT", "DESCENT", "DROGUE", "MAIN",
+                                            "LANDED" };
 static const char *const reason_names[] = {
     "none",         "user",         "accel",   "height",   "false_launch",
     "decel",        "time_limit",   "relight", "velocity", "velocity_unconfirmed",
@@ -89,7 +90,7 @@ static float seconds_since(uint64_t now, uint64_t then)
 
 static bool in_flight(const flight_logic_t *fl)
 {
-    return fl->state >= FLIGHT_STATE_LAUNCH && fl->state <= FLIGHT_STATE_DESCENT;
+    return fl->state >= FLIGHT_STATE_LAUNCH && fl->state <= FLIGHT_STATE_MAIN;
 }
 
 float flight_logic_tilt_deg(const flight_logic_t *fl)
@@ -406,6 +407,15 @@ static bool go(flight_logic_t *fl, flight_state_t to, flight_reason_t reason)
     return true;
 }
 
+bool flight_logic_enter_main(flight_logic_t *fl)
+{
+    if (fl->state != FLIGHT_STATE_DROGUE)
+    {
+        return false;
+    }
+    return go(fl, FLIGHT_STATE_MAIN, FLIGHT_REASON_HEIGHT);
+}
+
 static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool baro_ok, uint64_t now)
 {
     bool thrust        = accel_ok && net_accel > fl->config.launch_accel_g * G && fl->v > LAUNCH_SPEED;
@@ -584,8 +594,8 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
     {
         noise = fl->saturated && !fl->burnout ? ACCEL_NOISE_SATURATED : ACCEL_NOISE;
     }
-    if (fl->state == FLIGHT_STATE_DESCENT)
-    { // Swinging under a parachute: the barometer only
+    if (fl->state >= FLIGHT_STATE_DESCENT)
+    { // Swinging under a parachute (DROGUE and MAIN too): the barometer only
         a     = 0.0f;
         noise = ACCEL_NOISE_NONE;
     }
@@ -600,7 +610,7 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
         correct(fl, height);
         update_baro_velocity(fl, height);
     }
-    if (in_flight(fl) && fl->state != FLIGHT_STATE_DESCENT)
+    if (in_flight(fl) && fl->state < FLIGHT_STATE_DESCENT)
     {
         fl->max_height   = fmaxf(fl->max_height, fl->h);
         fl->max_velocity = fmaxf(fl->max_velocity, fl->v);
@@ -639,7 +649,7 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
         flight_reason_t reason = fl->burnout ? find_apogee(fl, accel_ok, baro_ok, flight_s) : FLIGHT_REASON_NONE;
         if (reason != FLIGHT_REASON_NONE)
         {
-            return go(fl, FLIGHT_STATE_DESCENT, reason);
+            return go(fl, fl->dual ? FLIGHT_STATE_DROGUE : FLIGHT_STATE_DESCENT, reason);
         }
         if (height_is_steady(fl, baro_ok) || flight_s > LAND_TIMEOUT)
         { // Apogee was missed. Never report DESCENT here: V3 would fire on the ground
@@ -650,6 +660,8 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
     }
 
     case FLIGHT_STATE_DESCENT:
+    case FLIGHT_STATE_DROGUE:
+    case FLIGHT_STATE_MAIN:
         if (height_is_steady(fl, baro_ok))
         {
             return go(fl, FLIGHT_STATE_LANDED, FLIGHT_REASON_STILL);

@@ -19,7 +19,9 @@ extern "C"
         FLIGHT_STATE_ARMED,
         FLIGHT_STATE_LAUNCH, // fast logging, flight not confirmed yet
         FLIGHT_STATE_ASCENT,
-        FLIGHT_STATE_DESCENT,
+        FLIGHT_STATE_DESCENT, // V3 single parachute
+        FLIGHT_STATE_DROGUE, // V4 dual: drogue open, waiting for the main
+        FLIGHT_STATE_MAIN, // V4 dual: main open
         FLIGHT_STATE_LANDED,
         FLIGHT_STATE_COUNT
     } flight_state_t;
@@ -92,6 +94,7 @@ extern "C"
     {
         flight_config_t config;
         flight_state_t state;
+        bool dual; // V4: two parachutes. Set by the caller before the flight (V3 leaves it false)
         uint64_t last_us, launch_us, burnout_us, accel_ok_us, baro_ok_us;
         bool started;
 
@@ -140,6 +143,9 @@ extern "C"
 
     // Returns true when fl->event holds a new event
     bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *sample);
+
+    // V4: the main parachute fired. Only from DROGUE (reason "height"). False otherwise, and only once.
+    bool flight_logic_enter_main(flight_logic_t *fl);
 
     // Continue after an unexpected reset with a stored copy of flight_logic_t (FL-12). now_us is the new clock,
     // outage_s the estimated time without data. Returns false when the stored state was not in flight.

@@ -3,7 +3,7 @@
 Usage: flightlog.py flight_001.bin [more.bin ...]      writes flight_001.csv next to each file and prints a summary"""
 import math, os, struct, sys
 SIZE = {ord("I"): 18, ord("B"): 12, ord("E"): 19, ord("V"): 25, ord("P"): 8, ord("D"): 10}
-STATES = ["PRELAUNCH", "ARMED", "LAUNCH", "ASCENT", "DESCENT", "LANDED"]
+STATES = ["PRELAUNCH", "ARMED", "LAUNCH", "ASCENT", "DESCENT", "DROGUE", "MAIN", "LANDED"]
 REASONS = ["none", "user", "accel", "height", "false_launch", "decel", "time_limit", "relight", "velocity", "velocity_unconfirmed",
            "baro_descent", "backup_timer", "still", "restart"]
 HEAD = "tijd_s,fase,druk_pa,temp_c,hoogte_m,ax_ms2,ay_ms2,az_ms2,gx_rads,gy_rads,gz_rads,batterij_v,begrensd\n"
@@ -63,7 +63,7 @@ def summary(b):
             if r[5] in (2, 3): thrust = r[5] == 3
             elif r[5] == 1:
                 state = STATES[r[7]]
-                if state == "DESCENT" and up: top = max(top, (struct.unpack_from("<i", r, 9)[0]/100, -dt)); apogee = dt//2500+1 if dt > 0 else None; thrust = False
+                if state in ("DESCENT", "DROGUE") and up: top = max(top, (struct.unpack_from("<i", r, 9)[0]/100, -dt)); apogee = dt//2500+1 if dt > 0 else None; thrust = False
     if STATES.index(state) < 2: return None
     s = dict(max_height_m=top[0], apogee_s=-top[1]/1e4, max_accel_ms2=math.sqrt(a2), accel_limited=limited, landed=False); end = max(blocks, default=0); z = {k: sum(v)/len(v) for k, v in blocks.items()}
     rest = [z[k] for k in range(end-32, end) if k in z]

@@ -199,4 +199,60 @@ class Faults(unittest.TestCase):                                         # FL-11
                     s.assertGreater(t, tap-.5, F.events); s.assertLess(t, tap+2, F.events); s.assertIsNotNone(F.at(LANDED)); s.assertEqual(sum(x[3] == DESCENT and x[2] != DESCENT for x in F.events if x[1] == STATE), 1)
     def test_no_resume_on_the_ground(s): F = Flight(1); s.assertFalse(F.resume(1, 1))
 
+class Dual(unittest.TestCase):
+    """V4: drogue + main. flight_logic only provides the DROGUE and MAIN states; when to enter MAIN is the glue's decision (pyro_dual_sample + enter_main)."""
+    def pad_and_arm(s, F, r):
+        for i in range(2000):
+            if i == 1000: F.arm(i*DT)
+            F.step(i*DT, press(0)+r.gauss(0, 3), (0, G, 0))
+    def test_dual_goes_to_drogue(s):
+        for n in ("F", "H"):
+            for seed in range(2):
+                tr, tap = fly(ROCKETS[n], 5); r = random.Random(seed); F = Flight(1); F.dual()
+                s.pad_and_arm(F, r)
+                for t, h, v, f, th, rate, M in tr:
+                    F.step(t, press(h)+r.gauss(0, 3), (0, f, 0))
+                    if F.at(LANDED): break
+                m = (n, seed, F.events)
+                s.assertEqual([e[3] for e in F.events if e[1] == STATE], [ARMED, LAUNCH, ASCENT, DROGUE, LANDED], m)
+                s.assertLess(abs(F.at(DROGUE)[0]-tap), .5, m); s.assertIsNotNone(F.at(LANDED), m)
+    def test_main_follows_drogue(s):
+        for n in ("F", "H"):
+            tr, tap = fly(ROCKETS[n], 5); r = random.Random(2); F = Flight(1); F.dual()
+            s.pad_and_arm(F, r); dropped = False
+            for t, h, v, f, th, rate, M in tr:
+                if not dropped and F.get()["state"] == DROGUE:
+                    dropped = True; s.assertTrue(F.enter_main(t), (n, F.events)); s.assertFalse(F.enter_main(t), n)
+                F.step(t, press(h)+r.gauss(0, 3), (0, f, 0))
+                if F.at(LANDED): break
+            m = (n, F.events)
+            s.assertTrue(dropped, m)
+            s.assertEqual([e[3] for e in F.events if e[1] == STATE], [ARMED, LAUNCH, ASCENT, DROGUE, MAIN, LANDED], m)
+            s.assertEqual((F.at(MAIN)[2], F.at(MAIN)[4]), (DROGUE, "height"), m)
+            s.assertGreater(F.at(LANDED)[0], F.at(MAIN)[0], m)
+    def test_main_only_from_drogue(s):
+        r = random.Random(7); F = Flight(1); F.dual()
+        s.assertFalse(F.enter_main(1)); s.pad_and_arm(F, r); s.assertFalse(F.enter_main(11)); s.assertEqual(F.get()["state"], ARMED)
+        F2 = Flight(1); r = random.Random(7); s.pad_and_arm(F2, r)
+        tr, _ = fly(ROCKETS["F"], 0); r = random.Random(2)
+        for t, h, v, f, th, rate, M in tr:
+            F2.step(20+t, press(h)+r.gauss(0, 3), (0, f, 0))
+            if F2.get()["state"] == DESCENT: s.assertFalse(F2.enter_main(t)); break
+        for t, h, v, f, th, rate, M in tr:
+            F.step(20+t, press(h)+r.gauss(0, 3), (0, f, 0))
+            if F.at(LANDED): break
+        s.assertFalse(F.enter_main(20+t)); s.assertEqual(F.get()["state"], LANDED)
+    def test_restart_under_drogue(s):
+        p = ROCKETS["H"]; tr, tap = fly(p, 5); r = random.Random(4); F = Flight(1); F.dual(); out = .8
+        s.pad_and_arm(F, r)
+        cut = 1.2*tap; done = False
+        for t, h, v, f, th, rate, M in tr:
+            if cut < t < cut+out: continue
+            if t >= cut+out and not done:
+                done = True; before = F.get()["state"]; s.assertTrue(F.resume(.5, out)); s.assertEqual(F.get()["state"], before)
+            F.step(20+t if not done else .5+t-cut-out, press(h)+r.gauss(0, 3), (0, f, 0))
+            if F.at(LANDED): break
+        s.assertEqual(before, DROGUE, (F.events, cut, tap))
+        s.assertIsNotNone(F.at(DROGUE)); s.assertIsNotNone(F.at(LANDED), F.events)
+
 if __name__ == "__main__": unittest.main()
