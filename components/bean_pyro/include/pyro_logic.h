@@ -8,9 +8,8 @@
 // Pure C: no RTOS, no hardware, no configuration access, so the PC tests run the exact same
 // code as the device (tests/host/test_pyro.py).
 //
-// B20: arming lives in RAM only. A reboot or a power loss during the flight starts this
-// module unarmed, so nothing can fire until it is armed again in the live session; a channel
-// that already fired in this session never fires again.
+// B20: a power loss leaves this module unarmed until it is armed again. After a reset in flight
+// pyro_logic_resume() continues with the kept state. A channel that already fired never fires again.
 
 // Pulse duration limits of FSD 7 (SAF-04): 100..2000 ms, 1000 ms default.
 #define PYRO_PULSE_MIN_MS 100

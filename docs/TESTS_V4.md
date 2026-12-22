@@ -12,9 +12,16 @@ no SkyBean is connected; the way to run them is at the end of this file.
 | FL-17 | Falling faster than 50 m/s, 3 s after the drogue, the main fires. Default off | PC: off by default; refused before 3 s and at exactly 50 m/s; fires at 80 m/s even above the set altitude (the drogue never opened) |
 | FL-17 | The `flight.fl17` setting | PC: default false, true accepted, 0 / 1 / "true" / null / "false" all refused, no restart. Known in the page, the defaults and the help |
 | 5.1 | Fast logging around the main, from 1 s before to 3 s after | Build only. The second before comes from the buffer, as V1 and V2 do for the drogue |
+| FL-12, B20 | The pyros continue after a reset in flight | PC: an armed slot fires after a reset, a fired slot never again, not after an outage of more than 10 s, not below 15 m. RTC memory and timing: not tested |
+| SAF-02, B21 | USB does not block a fire in a confirmed flight | PC: ignored when confirmed, refused otherwise |
+| FL-21, B22 | The main after 3 s without a barometer under the drogue | PC: fires after 3 s at any height, not on short dropouts, never without the drogue |
+| LOG-08, B23 | Fast logging around the main later than 60 s after launch | Build only |
+
+To test on the device, without charges: a reset and a real voltage dip in every flight phase, while
+measuring P0 to P3. No unexpected pulse, and never a second one on the same channel.
 
 Not tested yet, and why: the bench flights need a SkyBean over USB, and none is connected. The
-decision logic is on the PC (198 pass), and both builds are clean.
+decision logic is on the PC (281 pass, 15 page tests skipped), and both builds are clean.
 
 ## The bench simulation
 
