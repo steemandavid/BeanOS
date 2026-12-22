@@ -1,7 +1,7 @@
 # V4 test results
 
 Dual deploy (drogue + main), FSD 256 to 265. What is verified now: the two-parachute decision
-layer and the `flight.fl17` setting are PC tests (real C, 201 pass, 11 skipped), and the device
+layer and the `flight.fl17` setting are PC tests (real C, 198 pass, 11 skipped), and the device
 and the bench simulation both build clean. The bench flights themselves are not run yet, because
 no SkyBean is connected; the way to run them is at the end of this file.
 
@@ -14,7 +14,7 @@ no SkyBean is connected; the way to run them is at the end of this file.
 | 5.1 | Fast logging around the main, from 1 s before to 3 s after | Build only. The second before comes from the buffer, as V1 and V2 do for the drogue |
 
 Not tested yet, and why: the bench flights need a SkyBean over USB, and none is connected. The
-decision logic is on the PC (201 pass), and both builds are clean.
+decision logic is on the PC (198 pass), and both builds are clean.
 
 ## The bench simulation
 
