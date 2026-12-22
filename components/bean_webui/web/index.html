@@ -274,7 +274,7 @@ function applyStatus(st) {
   const btn = $('arm-btn');
   btn.textContent = landed ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
   btn.className = armed ? 'armed' : '';
-  btn.disabled = state === 'ASCENT' || state === 'DESCENT' || (ground && !st.ready);
+  btn.disabled = ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN'].includes(state) || (ground && !st.ready);
   const notes = [st.problems, st.config_warnings, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
   $('problems').textContent = notes.join('; ');
   $('problems').hidden = !notes.length;
