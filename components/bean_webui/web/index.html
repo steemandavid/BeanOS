@@ -314,9 +314,11 @@ $('arm-btn').addEventListener('click', async () => {
     const first = await postJson('/api/arm', null);
     if (first.res.ok) { applyStatus(first.body); return; }
     if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
+    // SAF-09 (FSD 483): before arming the pyros, confirm the mechanical safety switch is in place.
+    if (!confirmSwitchPresent()) { btn.disabled = false; return; }
     const code = await askArmCode();
     if (code === null) { btn.disabled = false; return; }
-    const second = await postJson('/api/arm', { code });
+    const second = await postJson('/api/arm', { code, switch_confirmed: true });
     if (!second.res.ok) { alert(second.body.error); refreshStatus(); return; }
     applyStatus(second.body);
   } catch (e) {
@@ -353,6 +355,12 @@ async function askArmCode() {
     return askArmCode();
   }
   return n;
+}
+
+// SAF-09 (FSD 483): the operator confirms the mechanical safety switch is in place. Software or
+// WiFi alone is not enough, so arming the pyros needs this confirmation.
+function confirmSwitchPresent() {
+  return confirm('Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.');
 }
 
 /* ---------- live data over websocket ---------- */

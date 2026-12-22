@@ -102,6 +102,12 @@ bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg);
 #define PYRO_AP_PASSWORD_DEFAULT "skybean123"
 bool pyro_web_arm_refused_password(const char *ap_password);
 
+// SAF-09 (FSD 483): arming the pyros over the web needs the operator to confirm the mechanical
+// safety switch (fire cut-off or battery disconnect) is in place; software or WiFi alone is not
+// enough. "Wapenen zonder bevestiging wordt geweigerd." Returns true when the web arm must be
+// refused because the confirmation is missing on a pyro flight.
+bool pyro_web_arm_refused_switch(bool recovery_single, bool switch_confirmed);
+
 // SAF-12 (FSD 486): arming the pyros from the ground needs a 4-digit code the craft displays,
 // valid for 60 s. "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05).
 #define PYRO_ARM_CODE_TTL_MS 60000

@@ -113,6 +113,8 @@ def build():
     L.pyro_arm_code_ok.restype = ctypes.c_bool
     L.pyro_web_arm_refused_password.argtypes = [ctypes.c_char_p]
     L.pyro_web_arm_refused_password.restype = ctypes.c_bool
+    L.pyro_web_arm_refused_switch.argtypes = [ctypes.c_bool, ctypes.c_bool]
+    L.pyro_web_arm_refused_switch.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -197,6 +199,13 @@ def web_arm_refused_password(ap_password):
     L = build()
     c_bytes = None if ap_password is None else ap_password.encode("utf-8")
     return bool(L.pyro_web_arm_refused_password(c_bytes))
+
+
+def web_arm_refused_switch(recovery_single, switch_confirmed):
+    """SAF-09 (FSD 483): is a web arm refused for a missing switch confirmation? A pyro flight
+    (recovery_single=True) without switch_confirmed is refused; a logger flight (False) never is."""
+    L = build()
+    return bool(L.pyro_web_arm_refused_switch(bool(recovery_single), bool(switch_confirmed)))
 
 
 class ArmCodeCtl:

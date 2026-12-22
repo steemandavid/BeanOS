@@ -846,6 +846,17 @@ bool bean_flight_web_arm_allowed(const char *ap_password)
     return ok;
 }
 
+// SAF-09 (FSD 483): a web arm of a pyro flight is refused without the operator's confirmation that
+// the mechanical safety switch is in place. "Wapenen zonder bevestiging wordt geweigerd". A logger
+// flight has no pyros, so it always passes.
+bool bean_flight_web_arm_allowed_switch(bool switch_confirmed)
+{
+    taskENTER_CRITICAL(&lock);
+    bool ok = !pyro_web_arm_refused_switch(settings.recovery_single, switch_confirmed);
+    taskEXIT_CRITICAL(&lock);
+    return ok;
+}
+
 // Slow checks and automatic arming
 static void service_task(void *arg)
 {

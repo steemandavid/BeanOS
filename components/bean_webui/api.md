@@ -68,12 +68,14 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 ### 2.2 Arm / disarm the logger
 * **Endpoints:** `POST /api/arm`, `POST /api/disarm`
-* **Body:** none, or `{"code": N}` for a pyro arm (see SAF-12 below).
+* **Body:** none, or `{"code": N, "switch_confirmed": true}` for a pyro arm (see SAF-12 and SAF-09 below).
 * **Success Response (200 OK):** the full status object (§2.1) reflecting the new state.
 * **Errors:** `409` `{"error":"reason"}` when arming is refused or not possible in this state.
 * `disarm` also works after a launch that is not confirmed yet. After a landing it makes the device ready for the next flight. In a confirmed flight it is refused.
 
 **SAF-07 — public WiFi password must be changed (FSD 481):** arming the pyros over the web is refused while the public SoftAP password is still the factory default `skybean123`, so anyone on the network cannot arm them. A `POST /api/arm` in that state is refused with `409 {"error":"change the public WiFi password before arming the pyros"}` — the SAF-12 arm-code step is not even reached. Change `bean_webui.wifi.ap.password` in the settings first (it must be 8 to 63 characters). This gate is checked before SAF-12.
+
+**SAF-09 — mechanical safety switch must be confirmed (FSD 483):** arming the pyros over the web needs the operator to confirm the mechanical safety switch (fire cut-off or battery disconnect) is in place; software or WiFi alone is not enough. A `POST /api/arm` for a pyro flight must include `{"switch_confirmed": true}` (alongside the SAF-12 `{"code": N}`); without it the arm is refused with `409 {"error":"confirm the mechanical safety switch is in place before arming the pyros"}`. A logger flight has no pyros, so the arm stays one-click. In code this gate is checked after SAF-12.
 
 **SAF-12 — 4-digit arm code for pyros (FSD 486):** arming the pyros is a two-step action. A `POST /api/arm` with no code is refused with `409 {"error":"arm code required"}`. The operator then fetches a fresh code, reads it on the craft, and posts it back:
 

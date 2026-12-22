@@ -120,38 +120,47 @@ static esp_err_t send_conflict(httpd_req_t *req, const char *text)
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
-// SAF-12: read an optional {"code": N} body. Returns true when a numeric code was present.
-static bool read_arm_code(httpd_req_t *req, uint16_t *code)
+// SAF-12 / SAF-09: read the optional {"code": N, "switch_confirmed": true} body once. The body
+// stream can only be read once, so both fields are pulled from the same parse. *have_code is set
+// when a numeric code was present; *switch_confirmed is set to the boolean value (false by default).
+static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, bool *switch_confirmed)
 {
-    if (req->content_len == 0 || req->content_len > 63)
+    *code             = 0;
+    *have_code        = false;
+    *switch_confirmed = false;
+    if (req->content_len == 0 || req->content_len > 255)
     {
-        return false;
+        return;
     }
-    char body[64];
+    char body[256];
     size_t received = 0;
     while (received < req->content_len)
     {
         int ret = httpd_req_recv(req, body + received, req->content_len - received);
         if (ret <= 0)
         {
-            return false;
+            return;
         }
         received += ret;
     }
     body[received] = '\0';
     cJSON *root = cJSON_Parse(body);
-    bool have = false;
-    if (root != NULL)
+    if (root == NULL)
     {
-        cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
-        if (cJSON_IsNumber(c))
-        {
-            *code = (uint16_t)(c->valueint & 0xFFFF);
-            have = true;
-        }
-        cJSON_Delete(root);
+        return;
     }
-    return have;
+    cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
+    if (cJSON_IsNumber(c))
+    {
+        *code      = (uint16_t)(c->valueint & 0xFFFF);
+        *have_code = true;
+    }
+    cJSON *s = cJSON_GetObjectItemCaseSensitive(root, "switch_confirmed");
+    if (cJSON_IsBool(s))
+    {
+        *switch_confirmed = cJSON_IsTrue(s);
+    }
+    cJSON_Delete(root);
 }
 
 static esp_err_t h_arm(httpd_req_t *req)
@@ -172,11 +181,21 @@ static esp_err_t h_arm(httpd_req_t *req)
 
     // SAF-12 (FSD 486): a pyro arm needs the displayed, unexpired code. A logger flight has no
     // pyros, so bean_flight_arm_code_ok passes with no code and this stays one-click.
-    uint16_t code    = 0;
-    bool have_code   = read_arm_code(req, &code);
+    // SAF-09 (FSD 483): the same body also carries the operator's switch confirmation.
+    uint16_t code           = 0;
+    bool have_code          = false;
+    bool switch_confirmed   = false;
+    read_arm_body(req, &code, &have_code, &switch_confirmed);
     if (!bean_flight_arm_code_ok(code))
     {
         return send_conflict(req, have_code ? "arm code wrong or expired" : "arm code required");
+    }
+    // SAF-09 (FSD 483): a web arm of the pyros needs the operator to confirm the mechanical safety
+    // switch is in place ("Wapenen zonder bevestiging wordt geweigerd"). A logger flight has no
+    // pyros, so bean_flight_web_arm_allowed_switch passes and the arm stays one-click.
+    if (!bean_flight_web_arm_allowed_switch(switch_confirmed))
+    {
+        return send_conflict(req, "confirm the mechanical safety switch is in place before arming the pyros");
     }
     esp_err_t err = bean_flight_arm("web");
     if (err == ESP_OK)

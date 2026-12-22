@@ -312,6 +312,24 @@ class Saaf07Password(unittest.TestCase):
         self.assertFalse(web_arm_refused_password("skybean124"))
 
 
+class Saaf09Switch(unittest.TestCase):
+    """SAF-09 (FSD 483): a web arm of the pyros needs the operator to confirm the mechanical
+    safety switch is in place. "Wapenen zonder bevestiging wordt geweigerd." A logger flight
+    never needs it."""
+
+    def test_pyro_flight_without_confirm_refused(self):
+        self.assertTrue(web_arm_refused_switch(True, False))
+
+    def test_pyro_flight_with_confirm_allowed(self):
+        self.assertFalse(web_arm_refused_switch(True, True))
+
+    def test_logger_flight_without_confirm_allowed(self):
+        self.assertFalse(web_arm_refused_switch(False, False))
+
+    def test_logger_flight_with_confirm_allowed(self):
+        self.assertFalse(web_arm_refused_switch(False, True))
+
+
 class Saaf12ArmCode(unittest.TestCase):
     """SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays, valid 60 s.
     "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05)."""

@@ -110,6 +110,14 @@ bool pyro_web_arm_refused_password(const char *ap_password)
     return strcmp(ap_password, PYRO_AP_PASSWORD_DEFAULT) == 0;
 }
 
+bool pyro_web_arm_refused_switch(bool recovery_single, bool switch_confirmed)
+{
+    // SAF-09 (FSD 483): a pyro flight must be armed with the operator's confirmation that the
+    // mechanical safety switch (fire cut-off or battery disconnect) is in place. "Wapenen zonder
+    // bevestiging wordt geweigerd." A logger flight has no pyros, so no confirmation is needed.
+    return recovery_single && !switch_confirmed;
+}
+
 static uint32_t arm_code_rng;
 
 void pyro_arm_code_seed(uint32_t seed)
