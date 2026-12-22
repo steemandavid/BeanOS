@@ -201,8 +201,9 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
         // Registering the same handler again replaces it, so a retry after half of this is safe
         ESP_RETURN_ON_ERROR(
           esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL), TAG, "event reg failed");
-        ESP_RETURN_ON_ERROR(
-          esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL), TAG, "event reg failed");
+        ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL),
+                            TAG,
+                            "event reg failed");
         handlers_ready = true;
     }
 

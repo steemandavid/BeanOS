@@ -68,7 +68,7 @@ esp_err_t io_prepare_deep_sleep(void)
     esp_err_t servos = io_servos_low();
     if (servos == ESP_OK)
     {
-        servos = gpio_hold_en(PIN_SERVO1);
+        servos        = gpio_hold_en(PIN_SERVO1);
         esp_err_t err = gpio_hold_en(PIN_SERVO2);
         servos        = (servos != ESP_OK) ? servos : err;
     }

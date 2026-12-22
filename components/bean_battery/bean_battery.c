@@ -36,8 +36,8 @@ static battery_logic_t logic;
 TaskHandle_t battery_monitor_task_handle;
 
 #ifdef BEAN_BATTERY_SIM
-static int sim_mv   = -1; // -1: real reading
-static int sim_usb  = -1; // -1: real pin level
+static int sim_mv  = -1; // -1: real reading
+static int sim_usb = -1; // -1: real pin level
 void bean_battery_sim_set_mv(int mv)
 {
     sim_mv = mv;
@@ -161,8 +161,8 @@ void vtask_battery_monitor(void *pvParameter)
         }
 
         // BAT-01..BAT-06: decide on the smoothed average
-        config_live_t live  = config_store_live();
-        bool in_flight      = (xEventGroupGetBits(ctx->system_event_group) & BEAN_SYSTEM_ARMED) != 0;
+        config_live_t live      = config_store_live();
+        bool in_flight          = (xEventGroupGetBits(ctx->system_event_group) & BEAN_SYSTEM_ARMED) != 0;
         battery_limits_t limits = {
             .low_mv      = live.low_mv,
             .critical_mv = live.critical_mv,

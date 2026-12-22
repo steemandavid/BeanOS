@@ -31,11 +31,11 @@
 #define FLIGHT_TASK_PRIORITY 20
 #define FLIGHT_TASK_CORE     1 // WiFi, lwip and the recorder run on core 0
 
-#define SAMPLE_HZ       400
-#define SAMPLES_PER_RUN 4 // the flight logic runs at 100 Hz
-#define BARO_SLOW_RUNS  5 // 20 Hz
-#define ESTIMATE_RUNS   10 // 10 Hz
-#define BATTERY_RUNS    100 // 1 Hz
+#define SAMPLE_HZ         400
+#define SAMPLES_PER_RUN   4 // the flight logic runs at 100 Hz
+#define BARO_SLOW_RUNS    5 // 20 Hz
+#define ESTIMATE_RUNS     10 // 10 Hz
+#define BATTERY_RUNS      100 // 1 Hz
 #define PYRO_HOLD_STEP_US 10000 // SAF-06: one flight-logic run = 10 ms, the dt fed to the auto-arm hold
 
 #define PRE_LAUNCH_US  3050000 // LOG-03
@@ -59,17 +59,17 @@ typedef struct
     int fast_hz, slow_hz;
     bool auto_arm;
     // pyro / recovery (V3): which channel fires, with which pulse, and when
-    bool recovery_single;   // true when flight.recovery is "single" (one parachute flies)
-    int apogee_channel;     // 0..3, the configured apogee channel
+    bool recovery_single; // true when flight.recovery is "single" (one parachute flies)
+    int apogee_channel; // 0..3, the configured apogee channel
     // pyro / recovery (V4): the dual deploy
-    bool recovery_dual;     // true when flight.recovery is "dual" (drogue + main)
-    float main_altitude_m;  // 50..500, the main parachute altitude (FL-08)
-    int main_channel;       // 0..3, the configured main parachute channel
-    bool fl17;              // FL-17 (FSD 265): fire the main on fast descent 3 s after the drogue; default off
-    int pulse_ms;           // 100..2000, the configured pulse
-    int apogee_lock_s;      // 0..30, min seconds since launch before the pyro may fire
-    int apogee_delay_s;     // 0..5, seconds to wait after apogee before the pyro fires
-    bool auto_arm_pyros;    // SAF-06: auto-arm the pyros after 30 s still and upright
+    bool recovery_dual; // true when flight.recovery is "dual" (drogue + main)
+    float main_altitude_m; // 50..500, the main parachute altitude (FL-08)
+    int main_channel; // 0..3, the configured main parachute channel
+    bool fl17; // FL-17 (FSD 265): fire the main on fast descent 3 s after the drogue; default off
+    int pulse_ms; // 100..2000, the configured pulse
+    int apogee_lock_s; // 0..30, min seconds since launch before the pyro may fire
+    int apogee_delay_s; // 0..5, seconds to wait after apogee before the pyro fires
+    bool auto_arm_pyros; // SAF-06: auto-arm the pyros after 30 s still and upright
 } settings_t;
 
 typedef enum
@@ -114,7 +114,7 @@ static saved_t resume_copy;
 static bool pyro_arm_auto;
 static pyro_auto_arm_t pyro_hold; // the 30 s still-and-upright hold; only the flight task touches it
 static pyro_disarm_hold_t pyro_disarm; // SAF-10: the 5 s laid-down still hold; only the flight task touches it
-static pyro_arm_code_t arm_code;       // SAF-12: the pending 4-digit arm code the craft displays
+static pyro_arm_code_t arm_code; // SAF-12: the pending 4-digit arm code the craft displays
 static uint32_t save_count;
 static uint64_t descent_us;
 static uint64_t apogee_us; // not changed by a restart, may then lie before the zero of the clock
@@ -157,16 +157,16 @@ static uint32_t saved_crc(const saved_t *s)
 
 static void save_state(void)
 {
-    saved_t *s     = &saved[++save_count & 1];
+    saved_t *s = &saved[++save_count & 1];
     memset(s, 0, sizeof(*s)); // padding too, for the CRC
-    s->count       = save_count;
-    s->rtc_us      = esp_rtc_get_time_us();
-    s->launch_tick = launch_tick;
-    s->slow_only   = slow_only;
+    s->count           = save_count;
+    s->rtc_us          = esp_rtc_get_time_us();
+    s->launch_tick     = launch_tick;
+    s->slow_only       = slow_only;
     s->since_apogee_us = esp_timer_get_time() - apogee_us;
     s->settings        = active;
     s->fl              = fl;
-    s->crc         = saved_crc(s);
+    s->crc             = saved_crc(s);
 }
 
 static void forget_state(void)
@@ -207,7 +207,9 @@ bool bean_flight_interrupted(void)
 
 void bean_flight_load_settings(void)
 {
-    settings_t s         = { .logic = flight_logic_default_config(), .fast_hz = 400, .slow_hz = 25, .pulse_ms = PYRO_PULSE_DEFAULT_MS };
+    settings_t s = {
+        .logic = flight_logic_default_config(), .fast_hz = 400, .slow_hz = 25, .pulse_ms = PYRO_PULSE_DEFAULT_MS
+    };
     const cJSON *section = cJSON_GetObjectItem(config_store_get(), "flight");
     const cJSON *item    = cJSON_GetObjectItem(section, "launch_accel_g");
     if (cJSON_IsNumber(item))
@@ -230,15 +232,16 @@ void bean_flight_load_settings(void)
     // somehow slips through can never drive an unknown pin or an out-of-range pulse.
     const cJSON *recovery = cJSON_GetObjectItem(section, "recovery");
     s.recovery_single     = cJSON_IsString(recovery) && strcmp(recovery->valuestring, "single") == 0;
-    item = cJSON_GetObjectItem(section, "apogee_channel");
+    item                  = cJSON_GetObjectItem(section, "apogee_channel");
     if (cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint < PYRO_CHANNELS)
     {
         s.apogee_channel = item->valueint;
     }
-    s.recovery_dual  = cJSON_IsString(recovery) && strcmp(recovery->valuestring, "dual") == 0;
+    s.recovery_dual   = cJSON_IsString(recovery) && strcmp(recovery->valuestring, "dual") == 0;
     s.main_altitude_m = PYRO_DUAL_MAIN_ALT_DEFAULT_M;
     item              = cJSON_GetObjectItem(section, "main_altitude_m");
-    if (cJSON_IsNumber(item) && item->valuedouble >= PYRO_DUAL_MAIN_ALT_MIN_M && item->valuedouble <= PYRO_DUAL_MAIN_ALT_MAX_M)
+    if (cJSON_IsNumber(item) && item->valuedouble >= PYRO_DUAL_MAIN_ALT_MIN_M &&
+        item->valuedouble <= PYRO_DUAL_MAIN_ALT_MAX_M)
     {
         s.main_altitude_m = (float)item->valuedouble;
     }
@@ -249,7 +252,7 @@ void bean_flight_load_settings(void)
         s.main_channel = item->valueint;
     }
     s.fl17 = cJSON_IsTrue(cJSON_GetObjectItem(section, "fl17")); // FL-17 (FSD 265): default off
-    item = cJSON_GetObjectItem(section, "pulse_ms");
+    item   = cJSON_GetObjectItem(section, "pulse_ms");
     if (cJSON_IsNumber(item) && item->valueint >= PYRO_PULSE_MIN_MS && item->valueint <= PYRO_PULSE_MAX_MS)
     {
         s.pulse_ms = item->valueint;
@@ -499,12 +502,12 @@ static void handle_event(uint64_t now)
         // use differences.
         uint64_t lock_us         = (uint64_t)active.apogee_lock_s * 1000000ULL;
         uint64_t since_launch_us = now - fl.launch_us, since_apogee_us = now - apogee_us;
-        uint64_t wait_lock_us    = (since_launch_us < lock_us) ? (lock_us - since_launch_us) : 0;
-        uint64_t delay_us        = (uint64_t)active.apogee_delay_s * 1000000ULL;
-        uint64_t wait_delay_us   = (since_apogee_us < delay_us) ? (delay_us - since_apogee_us) : 0;
-        uint64_t wait_us         = (wait_lock_us > wait_delay_us) ? wait_lock_us : wait_delay_us;
-        drogue_due_us = now + wait_us;
-        drogue_step   = FIRE_ASK;
+        uint64_t wait_lock_us  = (since_launch_us < lock_us) ? (lock_us - since_launch_us) : 0;
+        uint64_t delay_us      = (uint64_t)active.apogee_delay_s * 1000000ULL;
+        uint64_t wait_delay_us = (since_apogee_us < delay_us) ? (delay_us - since_apogee_us) : 0;
+        uint64_t wait_us       = (wait_lock_us > wait_delay_us) ? wait_lock_us : wait_delay_us;
+        drogue_due_us          = now + wait_us;
+        drogue_step            = FIRE_ASK;
         poll_drogue(now);
     }
     else if (e->to == FLIGHT_STATE_LANDED)
@@ -629,7 +632,7 @@ static void poll_main(uint64_t now)
     recorder_note("pyro main: %s", pyro_reason_name(r));
     if (r == PYRO_FIRED)
     {
-        main_us = at_us;
+        main_us             = at_us;
         flight_reason_t why = dual.baro_lost      ? FLIGHT_REASON_SENSOR_FAILED
                               : dual.fast_descent ? FLIGHT_REASON_FAST_DESCENT
                                                   : FLIGHT_REASON_HEIGHT;
@@ -654,9 +657,9 @@ static bool log_fast(uint64_t now)
     case FLIGHT_STATE_DROGUE:
         // V4 (FSD 295): fast for 3 s after the apogee, and again from 1 s before the main can fire
         // David, 2026-12-22: around a main that can really fire also later than the 60 s of LOG-08
-        return !slow_only && ((now - fl.launch_us < FAST_LIMIT_US && now - descent_us < FAST_AFTER_US) ||
-                              ((now - fl.launch_us < FAST_LIMIT_US || dual.drogue_fired) &&
-                               pyro_dual_log_fast(&dual, fl.h, -fl.v)));
+        return !slow_only &&
+               ((now - fl.launch_us < FAST_LIMIT_US && now - descent_us < FAST_AFTER_US) ||
+                ((now - fl.launch_us < FAST_LIMIT_US || dual.drogue_fired) && pyro_dual_log_fast(&dual, fl.h, -fl.v)));
     case FLIGHT_STATE_MAIN: // V4 (FSD 295): fast again around the main, 1 s before to 3 s after.
         return !slow_only && now - main_us < FAST_AFTER_US;
     default:
@@ -692,10 +695,10 @@ static void flight_task(void *arg)
     {
         uint64_t now   = (uint64_t)esp_timer_get_time();
         float outage_s = (esp_rtc_get_time_us() - resume_copy.rtc_us) / 1e6f;
-        fl           = resume_copy.fl;
-        slow_only    = resume_copy.slow_only;
-        save_count   = resume_copy.count;
-        descent_us   = now; // log fast again for a moment when the reset came after apogee
+        fl             = resume_copy.fl;
+        slow_only      = resume_copy.slow_only;
+        save_count     = resume_copy.count;
+        descent_us     = now; // log fast again for a moment when the reset came after apogee
         if (flight_logic_resume(&fl, now, outage_s))
         {
             active      = resume_copy.settings;
@@ -834,7 +837,8 @@ static void flight_task(void *arg)
             // still and upright (<=20 deg) for 30 s; any movement or tilt restarts the hold.
             // "Bewegen herstart de 30 s". The manual path armed already in the ARMED event.
             if (fl.state == FLIGHT_STATE_ARMED && pyro_arm_auto && active.auto_arm_pyros &&
-                (active.recovery_single || active.recovery_dual) && bean_pyro_state() == PYRO_STATE_SAFE && s.accel_valid)
+                (active.recovery_single || active.recovery_dual) && bean_pyro_state() == PYRO_STATE_SAFE &&
+                s.accel_valid)
             {
                 const bool still_upright = fl.pending_still && pad_tilt_deg(s.accel) <= TILT_WARN_DEG;
                 if (pyro_auto_arm_sample(&pyro_hold, still_upright, PYRO_HOLD_STEP_US))
@@ -1113,7 +1117,8 @@ void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms)
 bool bean_flight_arm_code_ok(uint16_t code)
 {
     taskENTER_CRITICAL(&lock);
-    bool ok = !(settings.recovery_single || settings.recovery_dual) || pyro_arm_code_use(&arm_code, code, esp_timer_get_time() / 1000);
+    bool ok = !(settings.recovery_single || settings.recovery_dual) ||
+              pyro_arm_code_use(&arm_code, code, esp_timer_get_time() / 1000);
     taskEXIT_CRITICAL(&lock);
     return ok;
 }
@@ -1197,7 +1202,8 @@ static void service_task(void *arg)
             low  = fminf(low, mean[i]);
             high = fmaxf(high, mean[i]);
         }
-        if (high - low < STABLE_PA && !(s.problems & BEAN_FAULT_GROUND) && arm("auto", BEAN_FAULT_SPACE, true) == ESP_OK)
+        if (high - low < STABLE_PA && !(s.problems & BEAN_FAULT_GROUND) &&
+            arm("auto", BEAN_FAULT_SPACE, true) == ESP_OK)
         {
             auto_arm = false;
         }
@@ -1208,11 +1214,11 @@ esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok)
 {
     context = ctx;
     bean_flight_load_settings();
-    active          = settings;
-    pyro_arm_auto   = false; // start on the manual path: no stale auto-arm hold in RAM (B20)
+    active        = settings;
+    pyro_arm_auto = false; // start on the manual path: no stale auto-arm hold in RAM (B20)
     pyro_auto_arm_reset(&pyro_hold);
     pyro_disarm_hold_reset(&pyro_disarm); // SAF-10: no stale laid-down hold in RAM either
-    pyro_arm_code_seed(esp_random());     // SAF-12: fresh code stream each boot
+    pyro_arm_code_seed(esp_random()); // SAF-12: fresh code stream each boot
     status.problems = BEAN_FAULT_GROUND;
     if (recorder_init(interrupted) != ESP_OK)
     {

@@ -28,13 +28,13 @@
 // Motion time (how long the PWM runs while the servo slews to a position) of ACT-05:
 // 50..10000 ms, 500 ms default. Slow enough that a low supply does not brown-out
 // mid-slew, fast enough to be useful in flight.
-#define SERVO_MOTION_MIN_MS 50
-#define SERVO_MOTION_MAX_MS 10000
+#define SERVO_MOTION_MIN_MS     50
+#define SERVO_MOTION_MAX_MS     10000
 #define SERVO_MOTION_DEFAULT_MS 500
 
 // Default endpoints (inside the ACT-05 window), so a missing config still yields a
 // sane, in-range position: rest dead-centre-ish, active one way of travel.
-#define SERVO_REST_DEFAULT_US 1000
+#define SERVO_REST_DEFAULT_US   1000
 #define SERVO_ACTIVE_DEFAULT_US 1500
 
 // Sentinel returned by servo_position() to mean "do not command the line at all".
@@ -46,16 +46,16 @@
 typedef enum
 {
     SERVO_PHASE_PRELAUNCH = 0, // on the ground, before a confirmed launch
-    SERVO_PHASE_INFLIGHT,      // a confirmed flight (the free-action window)
-    SERVO_PHASE_LANDED         // after landing; the servo may move again
+    SERVO_PHASE_INFLIGHT, // a confirmed flight (the free-action window)
+    SERVO_PHASE_LANDED // after landing; the servo may move again
 } servo_phase_t;
 
 // The three adjustable parameters of ACT-05.
 typedef struct
 {
-    uint16_t rest_us;    // rest position pulse width (SERVO_PULSE_MIN_US..MAX_US)
-    uint16_t active_us;  // active position pulse width (SERVO_PULSE_MIN_US..MAX_US)
-    uint16_t motion_ms;  // slew time (SERVO_MOTION_MIN_MS..MAX_MS)
+    uint16_t rest_us; // rest position pulse width (SERVO_PULSE_MIN_US..MAX_US)
+    uint16_t active_us; // active position pulse width (SERVO_PULSE_MIN_US..MAX_US)
+    uint16_t motion_ms; // slew time (SERVO_MOTION_MIN_MS..MAX_MS)
 } servo_cfg_t;
 
 // RAM-only session state of ACT-06. "moved" is the in-flight "at most once" latch;

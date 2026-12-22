@@ -1,6 +1,6 @@
 #include "battery_logic.h"
 
-#define BATTERY_HYSTERESIS_MV 50   // BAT-01 and BAT-05: a signal and the countdown end 0.05 V above the limit
+#define BATTERY_HYSTERESIS_MV 50 // BAT-01 and BAT-05: a signal and the countdown end 0.05 V above the limit
 #define BATTERY_LOW_HOLD_MS   5000 // BAT-01: the signal starts when the average has been below the limit for 5 s
 
 void battery_logic_init(battery_logic_t *logic)
@@ -10,7 +10,12 @@ void battery_logic_init(battery_logic_t *logic)
     logic->remaining_ms = -1;
 }
 
-int64_t battery_logic_step(battery_logic_t *logic, int mv, bool usb, bool in_flight, int64_t dt_ms, const battery_limits_t *limits)
+int64_t battery_logic_step(battery_logic_t *logic,
+                           int mv,
+                           bool usb,
+                           bool in_flight,
+                           int64_t dt_ms,
+                           const battery_limits_t *limits)
 {
     if (usb)
     {

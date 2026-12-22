@@ -38,9 +38,7 @@ const static char *TAG = "bean_pyro";
 // The four channels, low-to-high P0..P3. P0 is the V3 parachute channel.
 // Device-only: the sim build never touches a pin (it records the request).
 #ifndef BEAN_PYRO_SIM
-static const gpio_num_t pyro_pins[PYRO_CHANNELS] = {
-    PIN_PYRO_0, PIN_PYRO_1, PIN_PYRO_2, PIN_PYRO_3
-};
+static const gpio_num_t pyro_pins[PYRO_CHANNELS] = { PIN_PYRO_0, PIN_PYRO_1, PIN_PYRO_2, PIN_PYRO_3 };
 #endif
 
 // Two armed slots: the drogue (V3 path, fires at the apogee) and, for a dual deploy
@@ -49,10 +47,10 @@ static const gpio_num_t pyro_pins[PYRO_CHANNELS] = {
 static pyro_logic_t py;
 static pyro_logic_t py_main;
 static SemaphoreHandle_t fire_mutex; // one channel at a time (SAF-04)
-static QueueHandle_t   fire_queue;   // fire requests, depth PYRO_CHANNELS
-static TaskHandle_t    fire_task_handle;
-static portMUX_TYPE    slot_lock = portMUX_INITIALIZER_UNLOCKED; // both slots and their results
-static bool            pyro_ready = false; // false until init succeeded; SAFE if false
+static QueueHandle_t fire_queue; // fire requests, depth PYRO_CHANNELS
+static TaskHandle_t fire_task_handle;
+static portMUX_TYPE slot_lock = portMUX_INITIALIZER_UNLOCKED; // both slots and their results
+static bool pyro_ready        = false; // false until init succeeded; SAFE if false
 
 typedef struct
 {
@@ -198,8 +196,9 @@ esp_err_t bean_pyro_init(void)
         ESP_LOGE(TAG, "Mutex or queue create failed; pyro stays SAFE (SAF-02)");
         return ESP_FAIL;
     }
-    if (xTaskCreatePinnedToCore(fire_task, "pyro_fire", 2560, NULL, PYRO_FIRE_TASK_PRIORITY,
-                                &fire_task_handle, PYRO_FIRE_TASK_CORE) != pdPASS)
+    if (xTaskCreatePinnedToCore(
+          fire_task, "pyro_fire", 2560, NULL, PYRO_FIRE_TASK_PRIORITY, &fire_task_handle, PYRO_FIRE_TASK_CORE) !=
+        pdPASS)
     {
         ESP_LOGE(TAG, "Fire task create failed; pyro stays SAFE (SAF-02)");
         vQueueDelete(fire_queue);
@@ -269,8 +268,7 @@ bool bean_pyro_arm_flight(bool dual, int channel, int main_channel, int pulse_ms
         return false;
     taskENTER_CRITICAL(&slot_lock);
     bool ok = pyro_flight_can_arm(&py, &py_main, dual, channel, main_channel, pulse_ms) &&
-              pyro_logic_arm(&py, channel, pulse_ms) &&
-              (!dual || pyro_logic_arm(&py_main, main_channel, pulse_ms));
+              pyro_logic_arm(&py, channel, pulse_ms) && (!dual || pyro_logic_arm(&py_main, main_channel, pulse_ms));
     keep_slots();
     taskEXIT_CRITICAL(&slot_lock);
     return ok;

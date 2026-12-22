@@ -101,16 +101,16 @@ static void signals_task(void *arg)
         if (s.state != previous)
         {
             beep_at = error_at = low_at = height_at = ms;
-            previous                            = s.state;
+            previous                                = s.state;
         }
-        bool error      = s.refused || s.slow_only || (s.problems & (BEAN_FAULT_IMU | BEAN_FAULT_BARO | BEAN_FAULT_STORAGE));
+        bool error = s.refused || s.slow_only || (s.problems & (BEAN_FAULT_IMU | BEAN_FAULT_BARO | BEAN_FAULT_STORAGE));
         bool slow_blink = ms % 2000 < 1000;
         // FSD-387 (6.1): armed with pyros is a distinct, more urgent state: red/yellow
         // alternating on L1 and 3 fast beeps every 2 s.
-        bool pyro_armed = bean_pyro_state() == PYRO_STATE_ARMED;
-        battery_state_t bat    = bean_battery_get_state();
-        bool critical          = bat == BATTERY_CRITICAL;
-        bool low               = bat == BATTERY_LOW;
+        bool pyro_armed     = bean_pyro_state() == PYRO_STATE_ARMED;
+        battery_state_t bat = bean_battery_get_state();
+        bool critical       = bat == BATTERY_CRITICAL;
+        bool low            = bat == BATTERY_LOW;
 
         led_color_rgb_t l1 = OFF;
         bool quiet = false, phase = false;

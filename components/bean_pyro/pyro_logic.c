@@ -16,8 +16,7 @@ void pyro_logic_init(pyro_logic_t *py)
 static bool pyro_config_ok(int channel, int pulse_ms)
 {
     // SAF-03 and SAF-04: a channel or pulse outside the FSD range never fires.
-    return channel >= 0 && channel < PYRO_CHANNELS && pulse_ms >= PYRO_PULSE_MIN_MS &&
-           pulse_ms <= PYRO_PULSE_MAX_MS;
+    return channel >= 0 && channel < PYRO_CHANNELS && pulse_ms >= PYRO_PULSE_MIN_MS && pulse_ms <= PYRO_PULSE_MAX_MS;
 }
 
 bool pyro_logic_arm(pyro_logic_t *py, int channel, int pulse_ms)
@@ -46,8 +45,12 @@ bool pyro_logic_can_arm(const pyro_logic_t *py, int channel, int pulse_ms)
     return !py->fired && pyro_config_ok(channel, pulse_ms);
 }
 
-bool pyro_flight_can_arm(const pyro_logic_t *drogue, const pyro_logic_t *main_slot, bool dual, int channel,
-                         int main_channel, int pulse_ms)
+bool pyro_flight_can_arm(const pyro_logic_t *drogue,
+                         const pyro_logic_t *main_slot,
+                         bool dual,
+                         int channel,
+                         int main_channel,
+                         int pulse_ms)
 {
     if (!pyro_logic_can_arm(drogue, channel, pulse_ms))
     {
@@ -251,7 +254,7 @@ static bool authority_parse(const char *value, size_t *host_len_out, unsigned *p
     if (value[len] == ':')
     {
         char *end = NULL;
-        long p = strtol(value + len + 1, &end, 10);
+        long p    = strtol(value + len + 1, &end, 10);
         if (end == value + len + 1 || p <= 0 || p > 65535)
         {
             return false;
@@ -259,7 +262,7 @@ static bool authority_parse(const char *value, size_t *host_len_out, unsigned *p
         port = (unsigned)p;
     }
     *host_len_out = len;
-    *port_out = port;
+    *port_out     = port;
     return true;
 }
 
@@ -296,9 +299,9 @@ bool pyro_web_origin_allowed(const char *origin, const char *host)
         return false;
     }
     size_t a_host_len = 0;
-    unsigned a_port = 80;
+    unsigned a_port   = 80;
     size_t b_host_len = 0;
-    unsigned b_port = 80;
+    unsigned b_port   = 80;
     if (!authority_parse(auth, &a_host_len, &a_port))
     {
         return false;
@@ -329,10 +332,10 @@ bool pyro_web_session_valid(const char *stored, const char *presented, int64_t n
     {
         return false; // the session is over
     }
-    size_t stored_len = strlen(stored);
+    size_t stored_len    = strlen(stored);
     size_t presented_len = strlen(presented);
-    unsigned diff = 0;
-    size_t min_len = stored_len < presented_len ? stored_len : presented_len;
+    unsigned diff        = 0;
+    size_t min_len       = stored_len < presented_len ? stored_len : presented_len;
     for (size_t i = 0; i < min_len; i++)
     {
         diff |= (unsigned)(unsigned char)stored[i] ^ (unsigned)(unsigned char)presented[i];
@@ -353,24 +356,24 @@ void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17)
         main_alt_m = PYRO_DUAL_MAIN_ALT_MAX_M;
     }
     d->main_alt_m = main_alt_m;
-    d->fl17 = fl17; // FSD 265: FL-17 is an explicit choice, default off
+    d->fl17       = fl17; // FSD 265: FL-17 is an explicit choice, default off
     pyro_dual_reset(d);
 }
 
 void pyro_dual_reset(pyro_dual_t *d)
 {
     // B20: fresh session, nothing fired, no time accumulated.
-    d->drogue_fired = false;
-    d->drogue_us = 0;
+    d->drogue_fired   = false;
+    d->drogue_us      = 0;
     d->main_requested = false;
-    d->main_ended = false;
-    d->main_fired = false;
-    d->fast_descent = false;
-    d->baro_lost = false;
-    d->fast_us = 0;
-    d->lost_us = 0;
-    d->below_us = 0;
-    d->last_us = 0;
+    d->main_ended     = false;
+    d->main_fired     = false;
+    d->fast_descent   = false;
+    d->baro_lost      = false;
+    d->fast_us        = 0;
+    d->lost_us        = 0;
+    d->below_us       = 0;
+    d->last_us        = 0;
 }
 
 void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us)
@@ -380,11 +383,11 @@ void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us)
         return; // the first fire is the reference time (SAF-04: one fire per channel)
     }
     d->drogue_fired = true;
-    d->drogue_us = now_us;
-    d->below_us = 0;  // the 300 ms windows start at the fire
-    d->fast_us = 0;
-    d->lost_us = 0;
-    d->last_us = now_us;
+    d->drogue_us    = now_us;
+    d->below_us     = 0; // the 300 ms windows start at the fire
+    d->fast_us      = 0;
+    d->lost_us      = 0;
+    d->last_us      = now_us;
 }
 
 // Continuous time of a condition: saturates at the limit, restarts when the condition ends
@@ -409,7 +412,7 @@ bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v
         return false;
     }
     uint64_t dt = now_us >= d->last_us ? now_us - d->last_us : 0;
-    d->last_us = now_us;
+    d->last_us  = now_us;
     // FL-08 (FSD 256): 300 ms below the set altitude without interruption. FL-17: the same for the speed.
     const uint32_t below_limit = PYRO_DUAL_BELOW_MS * 1000U, fast_limit = PYRO_DUAL_FL17_PERSIST_MS * 1000U;
     d->below_us = hold_time(d->below_us, baro_ok && altitude_m < d->main_alt_m, dt, below_limit);
@@ -532,8 +535,12 @@ pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx)
     return pyro_logic_event_impl(py, ctx, false);
 }
 
-pyro_reason_t pyro_fire_request(pyro_fire_t *f, const pyro_logic_t *py, const pyro_context_t *ctx, bool main_slot,
-                                uint64_t now_us, uint32_t delay_ms)
+pyro_reason_t pyro_fire_request(pyro_fire_t *f,
+                                const pyro_logic_t *py,
+                                const pyro_context_t *ctx,
+                                bool main_slot,
+                                uint64_t now_us,
+                                uint32_t delay_ms)
 {
     pyro_reason_t reason = check_gates(py, ctx, !main_slot);
     if (reason != PYRO_FIRED)

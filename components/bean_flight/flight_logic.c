@@ -64,8 +64,8 @@
 #define LAND_RANGE   4.0f
 #define LAND_TIMEOUT 900.0f
 
-static const char *const state_names[]  = { "PRELAUNCH", "ARMED", "LAUNCH", "ASCENT", "DESCENT", "DROGUE", "MAIN",
-                                            "LANDED" };
+static const char *const state_names[]  = { "PRELAUNCH", "ARMED",  "LAUNCH", "ASCENT",
+                                            "DESCENT",   "DROGUE", "MAIN",   "LANDED" };
 static const char *const reason_names[] = {
     "none",         "user",         "accel",   "height",   "false_launch",
     "decel",        "time_limit",   "relight", "velocity", "velocity_unconfirmed",
@@ -113,9 +113,8 @@ float flight_logic_tilt_deg(const flight_logic_t *fl)
 
 flight_config_t flight_logic_default_config(void)
 {
-    return (flight_config_t){
-        .long_axis = 0, .launch_accel_g = 2.0f, .baro_stuck_samples = 8, .imu_stuck_samples = 50
-    };
+    return (
+      flight_config_t){ .long_axis = 0, .launch_accel_g = 2.0f, .baro_stuck_samples = 8, .imu_stuck_samples = 50 };
 }
 
 static void reset_estimate(flight_logic_t *fl)
@@ -131,7 +130,7 @@ static void reset_estimate(flight_logic_t *fl)
     fl->reverse_us                                   = 0;
     fl->n_up = fl->n_pad_unsaturated = fl->n_thrust = 0;
     fl->thrust_speed                                = 0.0f;
-    fl->pad_saturated = fl->thrust_seen             = false;
+    fl->pad_saturated = fl->thrust_seen = false;
     fl->axial = fl->vertical = 0.0f;
     fl->inertial_ok          = true;
     fl->backup_timer_s       = 0.0f;
@@ -451,11 +450,11 @@ static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool 
         fl->accel_unusable = true;
         accel_ok           = false;
     }
-    fl->launch_us   = now;
-    fl->vi          = fl->v;
-    fl->tilt_ok     = fl->attitude_ok;
-    fl->inertial_ok = accel_ok;
-    fl->saturated   = fl->pad_saturated;
+    fl->launch_us     = now;
+    fl->vi            = fl->v;
+    fl->tilt_ok       = fl->attitude_ok;
+    fl->inertial_ok   = accel_ok;
+    fl->saturated     = fl->pad_saturated;
     fl->pad_saturated = false;
     return go(
       fl, FLIGHT_STATE_LAUNCH, fl->n_launch_accel >= LAUNCH_SAMPLES ? FLIGHT_REASON_ACCEL : FLIGHT_REASON_HEIGHT);
@@ -628,9 +627,9 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
     {
         fl->accel_ok_us = s->time_us;
     }
-    bool baro_ok  = flight_logic_baro_ok(fl) && fl->ground_pressure > 0.0f;
-    bool accel_ok = !frozen && s->time_us - fl->accel_ok_us < SENSOR_TIMEOUT_US && fl->attitude_ok &&
-                    !fl->accel_unusable;
+    bool baro_ok = flight_logic_baro_ok(fl) && fl->ground_pressure > 0.0f;
+    bool accel_ok =
+      !frozen && s->time_us - fl->accel_ok_us < SENSOR_TIMEOUT_US && fl->attitude_ok && !fl->accel_unusable;
 
     if (fl->state == FLIGHT_STATE_ARMED && s->time_us - fl->baro_ok_us >= PAD_BARO_FAILED_US)
     { // Without a barometer the height drifts, and a knock could then look like a flight
@@ -688,8 +687,7 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
             // becomes a launch. A knock is forgotten after 50 ms
             bool push             = s->accel_saturated || fabsf(fl->vertical) > fl->config.launch_accel_g * G;
             fl->n_pad_unsaturated = push ? 0 : fl->n_pad_unsaturated + 1;
-            fl->pad_saturated =
-              s->accel_saturated || (fl->pad_saturated && fl->n_pad_unsaturated < LAUNCH_SAMPLES);
+            fl->pad_saturated     = s->accel_saturated || (fl->pad_saturated && fl->n_pad_unsaturated < LAUNCH_SAMPLES);
         }
         fl->axial = axial;
         if (fl->state == FLIGHT_STATE_ARMED || fl->state == FLIGHT_STATE_LAUNCH)
@@ -736,10 +734,9 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
             return true;
         }
         fl->thrust_seen |= fl->n_thrust >= THRUST_SAMPLES || fl->thrust_speed > THRUST_SPEED;
-        fl->n_confirm =
-          fl->h > CONFIRM_HEIGHT && (baro_ok ? fl->baro_height > CONFIRM_HEIGHT / 2 : fl->thrust_seen)
-            ? fl->n_confirm + 1
-            : 0;
+        fl->n_confirm = fl->h > CONFIRM_HEIGHT && (baro_ok ? fl->baro_height > CONFIRM_HEIGHT / 2 : fl->thrust_seen)
+                          ? fl->n_confirm + 1
+                          : 0;
         if (fl->n_confirm >= CONFIRM_SAMPLES)
         {
             return go(fl, FLIGHT_STATE_ASCENT, FLIGHT_REASON_HEIGHT);
@@ -801,8 +798,8 @@ bool flight_logic_resume(flight_logic_t *fl, uint64_t now_us, float outage_s)
     fl->baro_count = fl->baro_index = 0;
     fl->baro_velocity               = 0.0f;
     fl->same_pressure = fl->same_imu = fl->n_jump = fl->n_up = 0;
-    fl->good_pressure                             = 0.0f;
-    fl->resume_us                                 = now_us;
+    fl->good_pressure                                        = 0.0f;
+    fl->resume_us                                            = now_us;
     fl->n_down = fl->n_baro_down = fl->n_wait = fl->n_burnout = fl->n_relight = fl->n_confirm = 0;
     fl->land_count = fl->land_n = 0;
     fl->land_sum                = 0.0f;

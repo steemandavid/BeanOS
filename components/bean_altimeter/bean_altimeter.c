@@ -166,8 +166,8 @@ static int8_t configure(void)
 
     // Always write all of them: "off" is a value too, and the reset value of the oversampling register is not
     // "none" according to the datasheet
-    const uint16_t selection = BMP3_SEL_TEMP_EN | BMP3_SEL_PRESS_EN | BMP3_SEL_TEMP_OS | BMP3_SEL_PRESS_OS |
-                               BMP3_SEL_IIR_FILTER | BMP3_SEL_ODR;
+    const uint16_t selection =
+      BMP3_SEL_TEMP_EN | BMP3_SEL_PRESS_EN | BMP3_SEL_TEMP_OS | BMP3_SEL_PRESS_OS | BMP3_SEL_IIR_FILTER | BMP3_SEL_ODR;
     return bmp3_set_sensor_settings(selection, settings, sensor);
 }
 

@@ -15,10 +15,10 @@
 #define BEAN_FAULT_PYRO    (1u << 6) // a pyro this flight needs cannot be armed, usually because it fired: restart
 #define BEAN_FAULT_CONFIG  (1u << 7) // the settings were repaired or unreadable and not reviewed yet (CFG-03)
 // Warnings
-#define BEAN_WARN_SPACE (1u << 8) // less than 1.2 MB free: the longest flights do not fit
-#define BEAN_WARN_TILT  (1u << 9) // more than 20 degrees from vertical (FL-16)
+#define BEAN_WARN_SPACE     (1u << 8) // less than 1.2 MB free: the longest flights do not fit
+#define BEAN_WARN_TILT      (1u << 9) // more than 20 degrees from vertical (FL-16)
 #define BEAN_WARN_AUTO_PYRO (1u << 10) // auto_arm_on_boot without auto_arm_pyros: only automatic arming is refused
-#define BEAN_FAULT_MASK 0xFFu
+#define BEAN_FAULT_MASK     0xFFu
 
 typedef struct
 {

@@ -51,9 +51,12 @@ static bool too_soon(const uint8_t *record)
     {
         return false;
     }
-    uint32_t time = (uint32_t)record[1] | (uint32_t)record[2] << 8 | (uint32_t)record[3] << 16 | (uint32_t)record[4] << 24;
+    uint32_t time =
+      (uint32_t)record[1] | (uint32_t)record[2] << 8 | (uint32_t)record[3] << 16 | (uint32_t)record[4] << 24;
     uint32_t *last = record[0] == FLOG_IMU ? &last_imu : &last_baro;
-    uint32_t step  = record[0] == FLOG_BARO ? SLOW_BARO : 1000000 / FLOG_TICK_US / (next_header.slow_hz > 0 ? next_header.slow_hz : 25);
+    uint32_t step  = record[0] == FLOG_BARO
+                       ? SLOW_BARO
+                       : 1000000 / FLOG_TICK_US / (next_header.slow_hz > 0 ? next_header.slow_hz : 25);
     if (time - *last < step - step / 8) // some room for uneven sample times
     {
         return true;
@@ -207,8 +210,8 @@ static void write_notes(void)
     if (ok && reported != stats.lost_notes)
     {
         uint32_t lost = stats.lost_notes;
-        ok            = fprintf(f, "%lu earlier lines are missing here\n", (unsigned long)(lost - reported)) > 0 && fflush(f) == 0;
-        reported      = ok ? lost : reported;
+        ok = fprintf(f, "%lu earlier lines are missing here\n", (unsigned long)(lost - reported)) > 0 && fflush(f) == 0;
+        reported = ok ? lost : reported;
     }
     // A line leaves the queue only after it was written. With a full flash the queue fills up and counts the rest
     while (ok && xQueuePeek(notes, line, 0) == pdTRUE)
@@ -391,9 +394,9 @@ static void check_space(void)
 static esp_err_t append(const uint8_t *data, size_t length)
 {
     uint32_t skipped = log_file.skipped;
-    int64_t start = esp_timer_get_time();
-    esp_err_t err = storage_log_append(&log_file, data, length);
-    uint32_t ms   = (uint32_t)((esp_timer_get_time() - start) / 1000);
+    int64_t start    = esp_timer_get_time();
+    esp_err_t err    = storage_log_append(&log_file, data, length);
+    uint32_t ms      = (uint32_t)((esp_timer_get_time() - start) / 1000);
     taskENTER_CRITICAL(&lock);
     stats.longest_write_ms = ms > stats.longest_write_ms ? ms : stats.longest_write_ms;
     taskEXIT_CRITICAL(&lock);
@@ -484,7 +487,7 @@ static void recorder_task(void *arg)
             taskENTER_CRITICAL(&lock);
             got = flog_ring_get(&ring, session, chunk, CHUNK_SIZE);
             taskEXIT_CRITICAL(&lock);
-            last_write = esp_timer_get_time();
+            last_write       = esp_timer_get_time();
             uint32_t records = count_records(chunk, got, &rest);
             esp_err_t err    = got == 0 ? ESP_OK : (writable ? append(chunk, got) : ESP_FAIL);
             if (err != ESP_OK)

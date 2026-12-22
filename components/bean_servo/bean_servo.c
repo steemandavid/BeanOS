@@ -22,19 +22,19 @@
 const static char *TAG = "bean_servo";
 
 // One state and one config per servo (S0 = slot 0, S1 = slot 1).
-static servo_cfg_t    cfg[SERVO_CHANNELS];
-static servo_state_t  state[SERVO_CHANNELS];
+static servo_cfg_t cfg[SERVO_CHANNELS];
+static servo_state_t state[SERVO_CHANNELS];
 static servo_boot_ctx_t boot; // not fresh until bean_servo_init() says so
 static esp_timer_handle_t test_timer[SERVO_CHANNELS]; // ends a test (ACT-07)
 static SemaphoreHandle_t lock; // decision and movement together: a test must not end after a free action
-static bool           servo_ready = false;
-static bool           servo_drive_enabled = false; // FSD 703 / O2 / O15: OFF by default
+static bool servo_ready         = false;
+static bool servo_drive_enabled = false; // FSD 703 / O2 / O15: OFF by default
 
 #ifdef BEAN_SERVO_SIM
 // Instead of driving a pin, record what would have been driven.
-static int       sim_last_slot = -1; // -1 until a would-drive
-static uint16_t  sim_last_us = SERVO_NO_DRIVE;
-static int       sim_drive_count = 0;
+static int sim_last_slot    = -1; // -1 until a would-drive
+static uint16_t sim_last_us = SERVO_NO_DRIVE;
+static int sim_drive_count  = 0;
 #endif
 
 static void servo_would_drive(int slot, uint16_t us);
@@ -55,17 +55,19 @@ esp_err_t bean_servo_init(bool fresh)
 
     for (int i = 0; i < SERVO_CHANNELS; i++)
     {
-        const esp_timer_create_args_t args = { .callback = test_done, .arg = (void *)(intptr_t)i, .name = "servo_test" };
+        const esp_timer_create_args_t args = { .callback = test_done,
+                                               .arg      = (void *)(intptr_t)i,
+                                               .name     = "servo_test" };
         if (test_timer[i] == NULL)
             ESP_RETURN_ON_ERROR(esp_timer_create(&args, &test_timer[i]), TAG, "Timer failed");
-        cfg[i].rest_us = SERVO_REST_DEFAULT_US;
+        cfg[i].rest_us   = SERVO_REST_DEFAULT_US;
         cfg[i].active_us = SERVO_ACTIVE_DEFAULT_US;
         cfg[i].motion_ms = SERVO_MOTION_DEFAULT_MS;
         servo_session_init(&state[i]);
     }
-    boot.fresh_boot = fresh;
+    boot.fresh_boot     = fresh;
     servo_drive_enabled = false; // OFF until O2/O15 are measured and it is enabled
-    servo_ready = true;
+    servo_ready         = true;
     ESP_LOGI(TAG, "Servo wrapper ready: drive GATED OFF (FSD 703, O2/O15 pending)");
     // ACT-06: rest before start. After a restart in flight servo_position() gives SERVO_NO_DRIVE
     for (int i = 0; i < SERVO_CHANNELS; i++)
@@ -80,7 +82,7 @@ void bean_servo_set_cfg(int slot, int32_t rest_us, int32_t active_us, uint32_t m
     if (!servo_pulse_in_range(rest_us) || !servo_pulse_in_range(active_us))
         ESP_LOGW(TAG, "Servo %d position outside %d to %d us, limited", slot, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US);
     xSemaphoreTake(lock, portMAX_DELAY);
-    cfg[slot].rest_us = servo_clamp_pulse(rest_us);
+    cfg[slot].rest_us   = servo_clamp_pulse(rest_us);
     cfg[slot].active_us = servo_clamp_pulse(active_us);
     cfg[slot].motion_ms = servo_clamp_motion_ms(motion_ms);
     xSemaphoreGive(lock);
@@ -106,7 +108,7 @@ static void servo_would_drive(int slot, uint16_t us)
         ESP_LOGW(TAG, "Servo %d would drive %u us (gated OFF, O2/O15 pending)", slot, (unsigned)us);
 #ifdef BEAN_SERVO_SIM
         sim_last_slot = slot;
-        sim_last_us = us;
+        sim_last_us   = us;
         sim_drive_count++;
 #endif
         return;
@@ -198,8 +200,8 @@ bool bean_servo_drive_enabled(void)
 #ifdef BEAN_SERVO_SIM
 void bean_servo_sim_reset(void)
 {
-    sim_last_slot = -1;
-    sim_last_us = SERVO_NO_DRIVE;
+    sim_last_slot   = -1;
+    sim_last_us     = SERVO_NO_DRIVE;
     sim_drive_count = 0;
 }
 int bean_servo_sim_last_slot(void)

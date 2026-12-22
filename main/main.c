@@ -31,7 +31,8 @@
 static char TAG[] = "MAIN";
 
 static bool imu_ok, baro_ok;
-static bool webui_started = false, webui_radio = false; // file-scope so the battery shutdown can stop the radio (BAT-03/07)
+static bool webui_started           = false,
+            webui_radio             = false; // file-scope so the battery shutdown can stop the radio (BAT-03/07)
 static bean_context_t *bean_context = NULL; // The main bean context that is shared between components
 
 // Survives soft resets (not power cycles): set when USB MSC failed so the next

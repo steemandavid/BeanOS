@@ -10,14 +10,14 @@
 typedef enum
 {
     BATTERY_NORMAL = 0,
-    BATTERY_LOW,    // BAT-01: the average stayed below low_voltage_v for 5 s
+    BATTERY_LOW, // BAT-01: the average stayed below low_voltage_v for 5 s
     BATTERY_CRITICAL // BAT-02: below critical_voltage_v
 } battery_state_t;
 
 typedef struct
 {
-    int low_mv;         // low_voltage_v, in millivolts
-    int critical_mv;    // critical_voltage_v, in millivolts
+    int low_mv; // low_voltage_v, in millivolts
+    int critical_mv; // critical_voltage_v, in millivolts
     int64_t shutdown_ms; // shutdown_delay_s, in milliseconds (BAT-03); <= 0: no shutdown
 } battery_limits_t;
 
@@ -36,6 +36,11 @@ void battery_logic_init(battery_logic_t *logic);
 //   in_flight: armed or in flight; BAT-04: the countdown pauses, it does not reset
 //   dt_ms: elapsed time since the previous call
 // Returns the shutdown countdown in milliseconds: -1: no shutdown pending, 0: shut down now (BAT-03).
-int64_t battery_logic_step(battery_logic_t *logic, int mv, bool usb, bool in_flight, int64_t dt_ms, const battery_limits_t *limits);
+int64_t battery_logic_step(battery_logic_t *logic,
+                           int mv,
+                           bool usb,
+                           bool in_flight,
+                           int64_t dt_ms,
+                           const battery_limits_t *limits);
 
 const char *battery_state_name(battery_state_t state);

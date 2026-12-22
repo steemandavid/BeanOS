@@ -96,7 +96,7 @@ bool servo_has_moved(const servo_state_t *s)
 
 uint16_t servo_position(const servo_cfg_t *cfg, const servo_state_t *s, const servo_boot_ctx_t *boot)
 {
-    const uint16_t rest_us = (cfg != NULL) ? cfg->rest_us : SERVO_REST_DEFAULT_US;
+    const uint16_t rest_us   = (cfg != NULL) ? cfg->rest_us : SERVO_REST_DEFAULT_US;
     const uint16_t active_us = (cfg != NULL) ? cfg->active_us : SERVO_ACTIVE_DEFAULT_US;
 
     // ACT-06, the safe default: a restart in flight erases the "moved" latch (RAM only),

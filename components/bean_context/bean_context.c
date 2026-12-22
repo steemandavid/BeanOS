@@ -121,7 +121,7 @@ void config_store_replace(config_update_t *update)
     update->config = NULL;
     restart_needed |= update->restart;
     needs_review = false;
-    warnings[0] = '\0'; // the user has seen and checked the settings
+    warnings[0]  = '\0'; // the user has seen and checked the settings
     update_live();
 }
 

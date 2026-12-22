@@ -22,9 +22,9 @@
 #define WEBUI_MAX_LOG_NAME 32
 
 // SAF-11 (FSD 485): commands that change the craft need a login. One session in RAM, 5 minutes.
-#define WEBUI_SESSION_TTL_MS   300000
-#define WEBUI_SESSION_HEADER   "X-Bean-Session"
-#define WEBUI_SESSION_MAX_LEN  32
+#define WEBUI_SESSION_TTL_MS  300000
+#define WEBUI_SESSION_HEADER  "X-Bean-Session"
+#define WEBUI_SESSION_MAX_LEN 32
 
 // N10: after this many wrong passwords in a row the login is closed for a while. It answers at once (429)
 #define WEBUI_LOGIN_ATTEMPTS 5
@@ -37,7 +37,7 @@ static bean_context_t *bean_ctx;
 
 // The single active session: the token (NUL-terminated, 32 hex chars) and when it expires.
 // RAM only (B20 style): a reboot ends the login. One token at a time, so a new login replaces it.
-static char    g_session[WEBUI_SESSION_MAX_LEN + 1];
+static char g_session[WEBUI_SESSION_MAX_LEN + 1];
 static int64_t g_session_expiry_ms;
 
 extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
@@ -239,12 +239,12 @@ static esp_err_t h_login(httpd_req_t *req)
         received += ret;
     }
     body[received] = '\0';
-    cJSON *root = cJSON_Parse(body);
+    cJSON *root    = cJSON_Parse(body);
     if (root == NULL)
         return send_privilege_error(req, 400, "this is not a readable JSON body");
-    bool ok       = false;
+    bool ok         = false;
     const cJSON *ap = config_find(config_store_get(), "bean_webui.wifi.ap.password");
-    cJSON *pw      = cJSON_GetObjectItemCaseSensitive(root, "password");
+    cJSON *pw       = cJSON_GetObjectItemCaseSensitive(root, "password");
     // An empty password (an open access point) never gives a login
     if (cJSON_IsString(pw) && pw->valuestring != NULL && ap != NULL && cJSON_IsString(ap) && ap->valuestring != NULL &&
         ap->valuestring[0] != '\0')
@@ -256,7 +256,10 @@ static esp_err_t h_login(httpd_req_t *req)
         {
             wrong_passwords = 0;
             closed_until_ms = now_ms + WEBUI_LOGIN_LOCK_MS;
-            ESP_LOGW(TAG, "Web login closed for %d s after %d wrong passwords", WEBUI_LOGIN_LOCK_MS / 1000, WEBUI_LOGIN_ATTEMPTS);
+            ESP_LOGW(TAG,
+                     "Web login closed for %d s after %d wrong passwords",
+                     WEBUI_LOGIN_LOCK_MS / 1000,
+                     WEBUI_LOGIN_ATTEMPTS);
         }
         return send_privilege_error(req, 401, "wrong password");
     }
@@ -302,7 +305,7 @@ static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, boo
         received += ret;
     }
     body[received] = '\0';
-    cJSON *root = cJSON_Parse(body);
+    cJSON *root    = cJSON_Parse(body);
     if (root == NULL)
     {
         return;
@@ -375,8 +378,8 @@ static esp_err_t h_armcode(httpd_req_t *req)
 {
     if (!require_privilege(req))
         return ESP_OK;
-    uint16_t code     = 0;
-    int64_t valid_ms  = 0;
+    uint16_t code    = 0;
+    int64_t valid_ms = 0;
     bean_flight_arm_code_request(&code, &valid_ms);
     cJSON *root = cJSON_CreateObject();
     if (root == NULL)
@@ -742,8 +745,7 @@ static esp_err_t h_log_summary(httpd_req_t *req)
     if (!ground)
         return send_conflict(req, LOG_LOCKED_TEXT);
     if (!ok)
-        return send_error(
-          req, HTTPD_500_INTERNAL_SERVER_ERROR, memory ? "no flight in this file" : "out of memory");
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, memory ? "no flight in this file" : "out of memory");
 
     char json[256];
     int n =
@@ -784,13 +786,13 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
 {
     bean_ctx = ctx;
 
-    httpd_config_t config   = HTTPD_DEFAULT_CONFIG();
-    config.stack_size       = WEBUI_HTTPD_STACK;
-    config.max_open_sockets = 6;
-    config.max_uri_handlers = 20;
-    config.lru_purge_enable = true;
+    httpd_config_t config    = HTTPD_DEFAULT_CONFIG();
+    config.stack_size        = WEBUI_HTTPD_STACK;
+    config.max_open_sockets  = 6;
+    config.max_uri_handlers  = 20;
+    config.lru_purge_enable  = true;
     config.send_wait_timeout = 2; // s. A phone out of range must not hold up a disarm for long (S1)
-    config.uri_match_fn     = httpd_uri_match_wildcard; // exact URIs still match; needed for OPTIONS /api/*
+    config.uri_match_fn      = httpd_uri_match_wildcard; // exact URIs still match; needed for OPTIONS /api/*
 
     if (server != NULL)
         return ESP_OK; // a repeated start

@@ -454,14 +454,16 @@ static void check_together(work_t *w)
     // Arming the parachutes by itself only makes sense when one of them flies (SAF-06)
     static const char arm_pyros[] = "flight.auto_arm_pyros", recovery[] = "flight.recovery";
     cJSON *p = (cJSON *)config_find(w->out->config, arm_pyros), *r = (cJSON *)config_find(w->out->config, recovery);
-    bool pyro = r != NULL && cJSON_IsString(r) && (strcmp(r->valuestring, "single") == 0 || strcmp(r->valuestring, "dual") == 0);
+    bool pyro =
+      r != NULL && cJSON_IsString(r) && (strcmp(r->valuestring, "single") == 0 || strcmp(r->valuestring, "dual") == 0);
     if (p != NULL && cJSON_IsTrue(p) && !pyro)
     {
         add_error(w, arm_pyros, "needs recovery single or dual");
         if (w->fix)
         {
             set_value(w, p, config_find(w->defaults, arm_pyros));
-            if (r != NULL) set_value(w, r, config_find(w->defaults, recovery));
+            if (r != NULL)
+                set_value(w, r, config_find(w->defaults, recovery));
         }
     }
 
@@ -469,7 +471,8 @@ static void check_together(work_t *w)
     if (pyro && strcmp(r->valuestring, "dual") == 0)
     {
         static const char apogee_ch[] = "flight.apogee_channel", main_ch[] = "flight.main_channel";
-        cJSON *ch1 = (cJSON *)config_find(w->out->config, apogee_ch), *ch2 = (cJSON *)config_find(w->out->config, main_ch);
+        cJSON *ch1 = (cJSON *)config_find(w->out->config, apogee_ch),
+              *ch2 = (cJSON *)config_find(w->out->config, main_ch);
         if (ch1 != NULL && ch2 != NULL && ch1->valuedouble == ch2->valuedouble)
         {
             add_error(w, main_ch, "must be a different channel than apogee_channel");

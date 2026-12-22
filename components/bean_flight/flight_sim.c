@@ -24,9 +24,9 @@
 #define SIM_FLYING 0x51F11E5Au
 // V4 (FSD 256-265): parachute drag. The terminal speed of a chute is sqrt(G / k):
 #define SIM_K_FREE   0.0009f // coast, or a drogue that did not open (FL-17): ~104 m/s
-#define SIM_K_SINGLE 0.15f   // V3 single chute: ~8.1 m/s
-#define SIM_K_DROGUE 0.098f  // V4 drogue open: ~10 m/s
-#define SIM_K_MAIN   0.80f   // V4 main open: ~3.5 m/s
+#define SIM_K_SINGLE 0.15f // V3 single chute: ~8.1 m/s
+#define SIM_K_DROGUE 0.098f // V4 drogue open: ~10 m/s
+#define SIM_K_MAIN   0.80f // V4 main open: ~3.5 m/s
 
 // In RTC memory: the calculated rocket keeps flying while the device restarts
 RTC_NOINIT_ATTR static struct
@@ -73,7 +73,7 @@ static float chute_k(void)
 static void step(void)
 {
     uint64_t now = esp_rtc_get_time_us();
-    float k = chute_k();
+    float k      = chute_k();
     while (sim.rtc_us + 2500 <= now)
     {
         sim.rtc_us += 2500;
