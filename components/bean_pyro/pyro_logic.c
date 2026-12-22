@@ -10,6 +10,7 @@ void pyro_logic_init(pyro_logic_t *py)
     py->fired    = false;
     py->channel  = -1;
     py->pulse_ms = -1;
+    py->session  = 0;
 }
 
 static bool pyro_config_ok(int channel, int pulse_ms)
@@ -37,6 +38,22 @@ void pyro_logic_disarm(pyro_logic_t *py)
     // SAF-05: disarm blocks firing immediately and is always allowed, including in flight.
     // The fired latch is kept: a channel that already fired stays fired.
     py->armed = false;
+    py->session++;
+}
+
+bool pyro_logic_can_arm(const pyro_logic_t *py, int channel, int pulse_ms)
+{
+    return !py->fired && pyro_config_ok(channel, pulse_ms);
+}
+
+bool pyro_flight_can_arm(const pyro_logic_t *drogue, const pyro_logic_t *main_slot, bool dual, int channel,
+                         int main_channel, int pulse_ms)
+{
+    if (!pyro_logic_can_arm(drogue, channel, pulse_ms))
+    {
+        return false;
+    }
+    return !dual || (channel != main_channel && pyro_logic_can_arm(main_slot, main_channel, pulse_ms));
 }
 
 void pyro_auto_arm_reset(pyro_auto_arm_t *s)
@@ -148,6 +165,7 @@ void pyro_arm_code_request(pyro_arm_code_t *s, int64_t now_ms)
     s->code      = (uint16_t)(PYRO_ARM_CODE_MIN + (int32_t)(arm_code_next() % PYRO_ARM_CODE_RANGE));
     s->issued_ms = now_ms;
     s->have      = true;
+    s->wrong     = 0;
 }
 
 bool pyro_arm_code_ok(const pyro_arm_code_t *s, uint16_t entered, int64_t now_ms)
@@ -166,6 +184,21 @@ bool pyro_arm_code_ok(const pyro_arm_code_t *s, uint16_t entered, int64_t now_ms
         return false; // expired after 60 s (a clock step back is treated as still valid)
     }
     return s->code == entered;
+}
+
+bool pyro_arm_code_use(pyro_arm_code_t *s, uint16_t entered, int64_t now_ms)
+{
+    if (pyro_arm_code_ok(s, entered, now_ms))
+    {
+        s->have = false; // single use
+        return true;
+    }
+    bool guess = entered >= PYRO_ARM_CODE_MIN && entered < PYRO_ARM_CODE_MIN + PYRO_ARM_CODE_RANGE;
+    if (s->have && guess && ++s->wrong >= PYRO_ARM_CODE_MAX_WRONG)
+    {
+        s->have = false;
+    }
+    return false;
 }
 
 // SAF-11 (FSD 485): compare two host parts of the given lengths, case-insensitively, without
@@ -329,7 +362,11 @@ void pyro_dual_reset(pyro_dual_t *d)
     // B20: fresh session, nothing fired, no time accumulated.
     d->drogue_fired = false;
     d->drogue_us = 0;
+    d->main_requested = false;
+    d->main_ended = false;
     d->main_fired = false;
+    d->fast_descent = false;
+    d->fast_us = 0;
     d->below_us = 0;
     d->last_us = 0;
 }
@@ -342,15 +379,26 @@ void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us)
     }
     d->drogue_fired = true;
     d->drogue_us = now_us;
-    d->below_us = 0;  // the 300 ms window starts at the fire
+    d->below_us = 0;  // the 300 ms windows start at the fire
+    d->fast_us = 0;
     d->last_us = now_us;
+}
+
+// Continuous time of a condition: saturates at the limit, restarts when the condition ends
+static uint32_t hold_time(uint32_t held_us, bool condition, uint64_t dt_us, uint32_t limit_us)
+{
+    if (!condition)
+    {
+        return 0;
+    }
+    return dt_us >= limit_us - held_us ? limit_us : held_us + (uint32_t)dt_us;
 }
 
 bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v_down_m_s)
 {
-    if (d->main_fired)
+    if (d->main_requested || d->main_fired)
     {
-        return false; // B20: fired in this session, never fires again
+        return false; // already handed to the executor, or fired (B20)
     }
     if (!d->drogue_fired)
     {
@@ -359,43 +407,43 @@ bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v
     }
     uint64_t dt = now_us >= d->last_us ? now_us - d->last_us : 0;
     d->last_us = now_us;
-    uint32_t limit_us = PYRO_DUAL_BELOW_MS * 1000U;
-    if (altitude_m < d->main_alt_m)
+    // FL-08 (FSD 256): 300 ms below the set altitude without interruption. FL-17: the same for the speed.
+    const uint32_t below_limit = PYRO_DUAL_BELOW_MS * 1000U, fast_limit = PYRO_DUAL_FL17_PERSIST_MS * 1000U;
+    d->below_us = hold_time(d->below_us, altitude_m < d->main_alt_m, dt, below_limit);
+    d->fast_us  = hold_time(d->fast_us, v_down_m_s > PYRO_DUAL_FL17_RATE_M_S, dt, fast_limit);
+
+    // The pulse can be slightly newer than this sample, so never let the difference wrap around
+    uint64_t since_us = now_us > d->drogue_us ? now_us - d->drogue_us : 0;
+    // FL-08 + FL-09 (FSD 256/257): at least 2 s after the drogue, which also lets the ejection
+    // pressure pulse settle (FSD 282).
+    bool height_due = d->below_us >= below_limit && since_us >= PYRO_DUAL_MAIN_DELAY_MS * 1000ULL;
+    // FL-17 (FSD 265): 3 s after the drogue still faster than 50 m/s, so the drogue did not open.
+    // The altitude condition is waived.
+    bool fast_due   = d->fl17 && d->fast_us >= fast_limit && since_us >= PYRO_DUAL_FL17_HOLD_MS * 1000ULL;
+    d->fast_descent = fast_due && !height_due;
+    return height_due || fast_due;
+}
+
+void pyro_dual_main_requested(pyro_dual_t *d)
+{
+    d->main_requested = true;
+}
+
+void pyro_dual_main_result(pyro_dual_t *d, bool fired)
+{
+    d->main_ended = true;
+    d->main_fired = fired;
+}
+
+bool pyro_dual_log_fast(const pyro_dual_t *d, float altitude_m, float v_down_m_s)
+{
+    if (d->main_ended)
     {
-        // FL-08 (FSD 256): accumulate the continuous time below the set altitude.
-        if (d->below_us < limit_us)
-        {
-            uint32_t add = dt;
-            if (add > limit_us - d->below_us)
-            {
-                add = limit_us - d->below_us; // saturate at the window
-            }
-            d->below_us += add;
-        }
+        return false;
     }
-    else
-    {
-        d->below_us = 0; // climbed back above: the 300 ms window restarts (FSD 256)
-    }
-    uint64_t since_us = now_us - d->drogue_us;
-    bool due = false;
-    if (d->fl17 && since_us >= PYRO_DUAL_FL17_HOLD_MS * 1000ULL && v_down_m_s > PYRO_DUAL_FL17_RATE_M_S)
-    {
-        // FL-17 (FSD 265): 3 s after the drogue still descending faster than 50 m/s, the drogue
-        // did not open. Fire the main parachute immediately; the altitude condition is waived.
-        due = true;
-    }
-    if (!due && d->below_us >= limit_us && since_us >= PYRO_DUAL_MAIN_DELAY_MS * 1000ULL)
-    {
-        // FL-08 + FL-09 (FSD 256/257): 300 ms below the set altitude, and at least 2 s after the
-        // drogue (which also lets the ejection pressure pulse settle, FSD 282).
-        due = true;
-    }
-    if (due)
-    {
-        d->main_fired = true;
-    }
-    return due;
+    float margin = v_down_m_s > PYRO_DUAL_FAST_MIN_M ? v_down_m_s : PYRO_DUAL_FAST_MIN_M; // 1 s of descent
+    // At free fall, 10 m/s below the FL-17 rate is also about 1 s before it
+    return altitude_m < d->main_alt_m + margin || (d->fl17 && v_down_m_s > PYRO_DUAL_FL17_RATE_M_S - 10.0f);
 }
 
 bool pyro_dual_main_fired(const pyro_dual_t *d)
@@ -403,7 +451,8 @@ bool pyro_dual_main_fired(const pyro_dual_t *d)
     return d->main_fired;
 }
 
-static pyro_reason_t pyro_logic_event_impl(pyro_logic_t *py, const pyro_context_t *ctx, bool require_apogee)
+// Every gate, without latching anything
+static pyro_reason_t check_gates(const pyro_logic_t *py, const pyro_context_t *ctx, bool require_apogee)
 {
     if (ctx == NULL)
     {
@@ -444,8 +493,17 @@ static pyro_reason_t pyro_logic_event_impl(pyro_logic_t *py, const pyro_context_
         // SAF-04: this channel already fired in this session.
         return PYRO_ALREADY_FIRED;
     }
-    py->fired = true;
     return PYRO_FIRED;
+}
+
+static pyro_reason_t pyro_logic_event_impl(pyro_logic_t *py, const pyro_context_t *ctx, bool require_apogee)
+{
+    pyro_reason_t reason = check_gates(py, ctx, require_apogee);
+    if (reason == PYRO_FIRED)
+    {
+        py->fired = true;
+    }
+    return reason;
 }
 
 pyro_reason_t pyro_logic_event(pyro_logic_t *py, const pyro_context_t *ctx)
@@ -461,6 +519,49 @@ pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx)
     // and ctx->recovery_set must then mean "dual deploy selected" (a single deploy has no
     // main parachute and may never fire one).
     return pyro_logic_event_impl(py, ctx, false);
+}
+
+pyro_reason_t pyro_fire_request(pyro_fire_t *f, const pyro_logic_t *py, const pyro_context_t *ctx, bool main_slot,
+                                uint64_t now_us, uint32_t delay_ms)
+{
+    pyro_context_t c     = *ctx;
+    c.usb_powered        = false; // checked by every pyro_fire_step()
+    pyro_reason_t reason = check_gates(py, &c, !main_slot);
+    if (reason != PYRO_FIRED)
+    {
+        return reason;
+    }
+    f->session = py->session;
+    f->due_us  = now_us + delay_ms * 1000ULL;
+    f->clear   = 0;
+    return PYRO_PENDING;
+}
+
+pyro_reason_t pyro_fire_step(pyro_fire_t *f, pyro_logic_t *py, bool usb_powered, uint64_t now_us)
+{
+    if (!py->armed || py->session != f->session)
+    {
+        return PYRO_CANCELLED;
+    }
+    if (usb_powered)
+    {
+        f->clear = 0;
+    }
+    else if (f->clear < PYRO_USB_CLEAR_READS)
+    {
+        f->clear++;
+    }
+    if (now_us < f->due_us)
+    {
+        return PYRO_PENDING;
+    }
+    if (f->clear >= PYRO_USB_CLEAR_READS)
+    {
+        // Recovery, confirmation and phase were checked by the request; a landing disarms
+        const pyro_context_t ctx = { .recovery_set = true, .flight_confirmed = true, .at_apogee = true };
+        return pyro_logic_event(py, &ctx);
+    }
+    return now_us - f->due_us >= PYRO_USB_RETRY_MS * 1000ULL ? PYRO_USB : PYRO_PENDING;
 }
 
 pyro_state_t pyro_logic_state(const pyro_logic_t *py)
@@ -505,6 +606,12 @@ const char *pyro_reason_name(pyro_reason_t reason)
         return "ALREADY_FIRED";
     case PYRO_USB:
         return "USB";
+    case PYRO_PENDING:
+        return "PENDING";
+    case PYRO_BUSY:
+        return "BUSY";
+    case PYRO_CANCELLED:
+        return "CANCELLED";
     default:
         return "?";
     }

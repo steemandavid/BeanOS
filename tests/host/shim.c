@@ -5,12 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-flight_logic_t *shim_new(int axis, int stuck)
+flight_logic_t *shim_new(int axis, int stuck, int imu_stuck)
 {
     flight_logic_t *fl        = malloc(sizeof(*fl));
     flight_config_t config    = flight_logic_default_config();
     config.long_axis          = axis;
     config.baro_stuck_samples = stuck;
+    config.imu_stuck_samples  = imu_stuck;
     flight_logic_init(fl, &config);
     return fl;
 }
@@ -54,9 +55,14 @@ int shim_dual(flight_logic_t *fl, int on)
     return 1;
 }
 
-int shim_enter_main(flight_logic_t *fl)
+int shim_enter_main(flight_logic_t *fl, int reason)
 {
-    return flight_logic_enter_main(fl);
+    return flight_logic_enter_main(fl, (flight_reason_t)reason);
+}
+
+int shim_baro_ok(const flight_logic_t *fl)
+{
+    return flight_logic_baro_ok(fl);
 }
 
 // Same as a reset on the device: only the stored copy survives, and the clock restarts

@@ -42,6 +42,9 @@ extern "C"
         FLIGHT_REASON_BACKUP_TIMER, // apogee: timer computed at burnout
         FLIGHT_REASON_STILL, // landing: height no longer changes
         FLIGHT_REASON_RESTART, // resumed after an unexpected reset
+        // The numbers are stored in the logs: only add at the end, and also to tools/flightlog.py
+        FLIGHT_REASON_FAST_DESCENT, // main: falling too fast under the drogue (FL-17)
+        FLIGHT_REASON_SENSOR_FAILED, // disarmed: the barometer failed on the pad
         FLIGHT_REASON_COUNT
     } flight_reason_t;
 
@@ -76,6 +79,7 @@ extern "C"
         int long_axis; // sensor axis along the rocket: 0 = x, 1 = y, 2 = z. Its sign does not matter
         float launch_accel_g; // net, default 2
         int baro_stuck_samples; // identical readings before the barometer counts as failed, 0 = off
+        int imu_stuck_samples; // the same for all six IMU values together, 0 = off
     } flight_config_t;
 
     typedef struct
@@ -120,11 +124,19 @@ extern "C"
         float baro_velocity, baro_height;
         float last_pressure;
         int same_pressure;
+        float good_pressure; // last pressure that was used, 0 = none
+        int n_jump; // readings skipped in a row after a sudden jump
+        float last_imu[6];
+        int same_imu;
         float max_height, max_velocity;
 
         // Decisions
         int n_launch_accel, n_launch_height, n_confirm, n_burnout, n_relight, n_down, n_baro_down, n_wait, n_reverse;
-        uint64_t reverse_us;
+        int n_up, n_pad_unsaturated, n_thrust;
+        float thrust_speed; // speed gained during n_thrust
+        bool thrust_seen; // pushed longer or harder than any knock
+        bool pad_saturated; // saturation that may belong to a launch being detected
+        uint64_t reverse_us, resume_us;
         bool saturated, burnout, accel_unusable, inertial_ok;
         float backup_timer_s;
         float land_blocks[FLIGHT_LAND_BLOCKS];
@@ -144,8 +156,12 @@ extern "C"
     // Returns true when fl->event holds a new event
     bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *sample);
 
-    // V4: the main parachute fired. Only from DROGUE (reason "height"). False otherwise, and only once.
-    bool flight_logic_enter_main(flight_logic_t *fl);
+    // False when the barometer is stuck, out of range, timed out, or never gave a reading
+    bool flight_logic_baro_ok(const flight_logic_t *fl);
+
+    // V4: the main parachute fired. Only from DROGUE. False otherwise, and only once. The reason goes to the log:
+    // FLIGHT_REASON_HEIGHT (FL-08) or FLIGHT_REASON_FAST_DESCENT (FL-17)
+    bool flight_logic_enter_main(flight_logic_t *fl, flight_reason_t reason);
 
     // Continue after an unexpected reset with a stored copy of flight_logic_t (FL-12). now_us is the new clock,
     // outage_s the estimated time without data. Returns false when the stored state was not in flight.

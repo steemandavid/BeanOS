@@ -9,8 +9,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.path.join(HERE, "..", "..", "components", "bean_pyro")
 
 STATE_SAFE, STATE_ARMED, STATE_FIRED = 0, 1, 2
-FIRED, NOT_ARMED, BAD_CONFIG, NO_RECOVERY, NOT_CONFIRMED, NOT_APOGEE, ALREADY_FIRED, USB = (
-    0, 1, 2, 3, 4, 5, 6, 7)
+(FIRED, NOT_ARMED, BAD_CONFIG, NO_RECOVERY, NOT_CONFIRMED, NOT_APOGEE, ALREADY_FIRED, USB, PENDING, BUSY,
+ CANCELLED) = range(11)
 
 PULSE_MIN, PULSE_MAX, PULSE_DEFAULT = 100, 2000, 1000
 CHANNELS = 4
@@ -48,6 +48,15 @@ class Logic(ctypes.Structure):
         ("fired", ctypes.c_bool),
         ("channel", ctypes.c_int),
         ("pulse_ms", ctypes.c_int),
+        ("session", ctypes.c_uint32),
+    ]
+
+
+class FireT(ctypes.Structure):
+    _fields_ = [
+        ("session", ctypes.c_uint32),
+        ("due_us", ctypes.c_uint64),
+        ("clear", ctypes.c_uint8),
     ]
 
 
@@ -68,6 +77,7 @@ class ArmCode(ctypes.Structure):
         ("have", ctypes.c_bool),
         ("code", ctypes.c_uint16),
         ("issued_ms", ctypes.c_int64),
+        ("wrong", ctypes.c_uint8),
     ]
 
 
@@ -75,7 +85,11 @@ class Dual(ctypes.Structure):
     _fields_ = [
         ("drogue_fired", ctypes.c_bool),
         ("drogue_us", ctypes.c_uint64),
+        ("main_requested", ctypes.c_bool),
+        ("main_ended", ctypes.c_bool),
         ("main_fired", ctypes.c_bool),
+        ("fast_descent", ctypes.c_bool),
+        ("fast_us", ctypes.c_uint32),
         ("below_us", ctypes.c_uint32),
         ("last_us", ctypes.c_uint64),
         ("main_alt_m", ctypes.c_float),
@@ -152,6 +166,20 @@ def build():
     L.pyro_dual_main_fired.argtypes = [ctypes.POINTER(Dual)]
     L.pyro_dual_main_fired.restype = ctypes.c_bool
     L.pyro_dual_reset.argtypes = [ctypes.POINTER(Dual)]
+    L.pyro_dual_main_requested.argtypes = [ctypes.POINTER(Dual)]
+    L.pyro_dual_main_result.argtypes = [ctypes.POINTER(Dual), ctypes.c_bool]
+    L.pyro_dual_log_fast.argtypes = [ctypes.POINTER(Dual), ctypes.c_float, ctypes.c_float]
+    L.pyro_dual_log_fast.restype = ctypes.c_bool
+    L.pyro_arm_code_use.argtypes = [ctypes.POINTER(ArmCode), ctypes.c_uint16, ctypes.c_int64]
+    L.pyro_arm_code_use.restype = ctypes.c_bool
+    L.pyro_flight_can_arm.argtypes = [ctypes.POINTER(Logic), ctypes.POINTER(Logic), ctypes.c_bool,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    L.pyro_flight_can_arm.restype = ctypes.c_bool
+    L.pyro_fire_request.argtypes = [ctypes.POINTER(FireT), ctypes.POINTER(Logic), ctypes.POINTER(Context),
+                                    ctypes.c_bool, ctypes.c_uint64, ctypes.c_uint32]
+    L.pyro_fire_request.restype = ctypes.c_int
+    L.pyro_fire_step.argtypes = [ctypes.POINTER(FireT), ctypes.POINTER(Logic), ctypes.c_bool, ctypes.c_uint64]
+    L.pyro_fire_step.restype = ctypes.c_int
     _lib = L
     return L
 
@@ -188,6 +216,25 @@ class Pyro:
 
     def state(s):
         return s.L.pyro_logic_state(s.p)
+
+    def request(s, now_us=0, delay_ms=0, main=False, recovery=True):
+        """Ask for a fire like the device does; returns (reason, fire)."""
+        f = FireT()
+        ctx = Context(recovery, True, False, not main)
+        return s.L.pyro_fire_request(f, s.p, ctx, main, now_us, delay_ms), f
+
+    def step(s, f, now_us, usb=False):
+        return s.L.pyro_fire_step(f, s.p, usb, now_us)
+
+    def run(s, f, start_us, usb=lambda t: False, limit_us=60_000_000):
+        """Step every 10 ms until the fire ends; returns (reason, time)."""
+        t = start_us
+        while t < start_us + limit_us:
+            r = s.step(f, t, usb(t))
+            if r != PENDING:
+                return r, t
+            t += 10_000
+        return PENDING, t
 
     def state_name(s):
         return s.L.pyro_state_name(s.state()).decode()
@@ -228,6 +275,10 @@ class DisarmHold:
     @property
     def complete(s):
         return s.p.tilted_us >= DISARM_HOLD_MS * 1000
+
+
+def flight_can_arm(drogue, main, dual=True, channel=0, main_channel=1, pulse=PULSE_DEFAULT):
+    return bool(build().pyro_flight_can_arm(drogue.p, main.p, dual, channel, main_channel, pulse))
 
 
 def arm_tilt_refused(recovery_single, tilt_deg):
@@ -289,6 +340,9 @@ class ArmCodeCtl:
     def ok(s, entered, now_ms=0):
         return bool(s.L.pyro_arm_code_ok(s.p, entered, now_ms))
 
+    def use(s, entered, now_ms=0):
+        return bool(s.L.pyro_arm_code_use(s.p, entered, now_ms))
+
     @property
     def have(s):
         return bool(s.p.have)
@@ -301,7 +355,7 @@ class DualCtl:
     same name would shadow the struct and break its storage info).
 
     Feed sample() once per flight run while descending after the drogue. It returns True
-    exactly once, when the main parachute must fire."""
+    from the moment the main parachute must fire until requested()."""
 
     def __init__(s, main_alt_m=DUAL_MAIN_ALT_DEFAULT, fl17=False):
         s.L = build()
@@ -315,6 +369,15 @@ class DualCtl:
     def sample(s, now_us, altitude_m, v_down_m_s):
         """One sample: altitude_m in m, v_down_m_s positive while descending."""
         return bool(s.L.pyro_dual_sample(s.p, int(now_us), float(altitude_m), float(v_down_m_s)))
+
+    def requested(s):
+        s.L.pyro_dual_main_requested(s.p)
+
+    def result(s, fired):
+        s.L.pyro_dual_main_result(s.p, fired)
+
+    def log_fast(s, altitude_m, v_down_m_s):
+        return bool(s.L.pyro_dual_log_fast(s.p, altitude_m, v_down_m_s))
 
     @property
     def main_fired(s):

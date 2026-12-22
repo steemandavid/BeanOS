@@ -526,7 +526,7 @@ class DualDeployV4(unittest.TestCase):
         d.drogue_fired(0)
         self.assertFalse(d.sample(2900 * self.MS, 400.0, 80.0))
         self.assertTrue(d.sample(3000 * self.MS, 400.0, 80.0))
-        self.assertTrue(d.main_fired)
+        self.assertTrue(d.p.fast_descent)  # FL-20: logged as a fast descent, not as height
 
     def test_fl17_waived_below_altitude_after_delay(self):
         # With FL-17 on, the normal FL-08+FL-09 path still works (a slow descent).
@@ -540,6 +540,14 @@ class DualDeployV4(unittest.TestCase):
         d.drogue_fired(0)
         self.assertFalse(d.sample(1900 * self.MS, 100.0, 10.0))
         self.assertTrue(d.sample(2000 * self.MS, 100.0, 10.0))
+        self.assertFalse(d.p.fast_descent)
+        # M1: not accepted yet, so it stays due and is not reported as fired.
+        self.assertFalse(d.main_fired)
+        self.assertTrue(d.sample(2010 * self.MS, 100.0, 10.0))
+        d.requested()
+        self.assertFalse(d.sample(2020 * self.MS, 100.0, 10.0))
+        self.assertFalse(d.main_fired)
+        d.result(True)
         # B20: the latch holds; later samples never fire again.
         self.assertFalse(d.sample(3000 * self.MS, 10.0, 60.0))
         self.assertTrue(d.main_fired)
@@ -548,6 +556,8 @@ class DualDeployV4(unittest.TestCase):
         d = DualCtl(main_alt_m=150)
         d.drogue_fired(0)
         self.assertTrue(d.sample(2000 * self.MS, 100.0, 10.0))
+        d.requested()
+        d.result(True)
         d.reset()
         self.assertFalse(d.main_fired)
         # Without a fresh drogue fire the main stays refused (the drogue latch is the gate).
@@ -621,6 +631,175 @@ class DualMainEventV4(unittest.TestCase):
         p = Pyro()
         self.assertEqual(p.reason_name(FIRED), "FIRED")
         self.assertEqual(p.reason_name(ALREADY_FIRED), "ALREADY_FIRED")
+
+
+class SecondFlight(unittest.TestCase):
+    """C2: a flight whose pyros cannot fire must not be armed."""
+
+    def fire(s, p, main=False):
+        r, f = p.request(main=main)
+        s.assertEqual(r, PENDING)
+        s.assertEqual(p.run(f, 0)[0], FIRED)
+
+    def test_fresh_flight_can_arm(self):
+        self.assertTrue(flight_can_arm(Pyro(), Pyro()))
+
+    def test_fired_drogue_refuses_until_restart(self):
+        drogue, main = Pyro(), Pyro(channel=1)
+        drogue.arm()
+        self.fire(drogue)
+        drogue.disarm()
+        self.assertFalse(flight_can_arm(drogue, main))
+        self.assertFalse(flight_can_arm(drogue, main, dual=False))
+
+    def test_fired_main_refuses_dual_only(self):
+        drogue, main = Pyro(), Pyro(channel=1)
+        main.arm()
+        self.fire(main, main=True)
+        self.assertFalse(flight_can_arm(drogue, main))
+        self.assertTrue(flight_can_arm(drogue, main, dual=False))
+
+    def test_bad_settings_refuse(self):
+        self.assertFalse(flight_can_arm(Pyro(), Pyro(), main_channel=0))  # same channel twice
+        self.assertFalse(flight_can_arm(Pyro(), Pyro(), channel=4))
+        self.assertFalse(flight_can_arm(Pyro(), Pyro(), pulse=PULSE_MAX + 1))
+
+
+class WaitingFire(unittest.TestCase):
+    """M1, M2, M3: the fire that waits for its delay and for a clear USB pin."""
+
+    S = 1_000_000
+
+    def pending(self, **kw):
+        p = Pyro()
+        p.arm()
+        r, f = p.request(**kw)
+        self.assertEqual(r, PENDING)
+        self.assertFalse(p.p.fired)  # not latched before the pulse
+        return p, f
+
+    def test_fires_within_30_ms(self):
+        p, f = self.pending()
+        r, t = p.run(f, 0)
+        self.assertEqual(r, FIRED)
+        self.assertLessEqual(t, 30_000)
+        self.assertEqual(p.step(f, t + 10_000), ALREADY_FIRED)
+
+    def test_waits_for_the_delay(self):
+        p, f = self.pending(delay_ms=3000)
+        self.assertEqual(p.run(f, 0), (FIRED, 3 * self.S))
+
+    def test_one_high_reading_only_postpones(self):
+        p, f = self.pending(delay_ms=1000)
+        r, t = p.run(f, 0, usb=lambda t: t == self.S)
+        self.assertEqual(r, FIRED)
+        self.assertLess(t, self.S + 50_000)
+
+    def test_usb_never_fires_and_is_given_up(self):
+        p, f = self.pending()
+        self.assertEqual(p.run(f, 0, usb=lambda t: True), (USB, 5 * self.S))
+        self.assertFalse(p.p.fired)
+
+    def test_single_low_reading_on_usb_does_not_fire(self):
+        p, f = self.pending()
+        self.assertEqual(p.run(f, 0, usb=lambda t: t // 10_000 % 3 != 0)[0], USB)
+
+    def test_landing_cancels_a_delayed_fire(self):
+        p, f = self.pending(delay_ms=30_000)
+        self.assertEqual(p.step(f, self.S), PENDING)
+        p.disarm()
+        self.assertEqual(p.step(f, 2 * self.S), CANCELLED)
+
+    def test_rearming_does_not_revive_an_old_fire(self):
+        p, f = self.pending(delay_ms=30_000)
+        p.disarm()
+        self.assertTrue(p.arm())
+        self.assertEqual(p.step(f, 40 * self.S), CANCELLED)
+
+    def test_request_checks_the_gates(self):
+        self.assertEqual(Pyro().request()[0], NOT_ARMED)
+        p = Pyro()
+        p.arm()
+        self.assertEqual(p.request(recovery=False)[0], NO_RECOVERY)
+
+
+class DualClocks(unittest.TestCase):
+    MS = 1000
+
+    def test_clock_starts_at_the_pulse(self):
+        # M2: apogee at 0, drogue pulse 3 s later. The main waits until 5 s.
+        d = DualCtl(main_alt_m=150)
+        for ms in range(0, 3000, 10):
+            self.assertFalse(d.sample(ms * self.MS, 100.0, 10.0))
+        d.drogue_fired(3000 * self.MS)
+        due = next(ms for ms in range(3010, 9000, 10) if d.sample(ms * self.MS, 100.0, 10.0))
+        self.assertEqual(due, 5000)
+
+    def test_pulse_newer_than_the_sample_does_not_wrap(self):
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(3005 * self.MS)
+        self.assertFalse(d.sample(3000 * self.MS, 100.0, 80.0))
+        self.assertFalse(d.sample(3500 * self.MS, 100.0, 80.0))
+
+    def test_fl17_needs_300_ms(self):
+        # N9: one wrong estimate is not enough.
+        d = DualCtl(main_alt_m=150, fl17=True)
+        d.drogue_fired(0)
+        for ms in range(10, 4000, 10):
+            self.assertFalse(d.sample(ms * self.MS, 400.0, 20.0))
+        self.assertFalse(d.sample(4000 * self.MS, 400.0, 80.0))
+        self.assertFalse(d.sample(4010 * self.MS, 400.0, 20.0))
+        due = next(ms for ms in range(4020, 9000, 10) if d.sample(ms * self.MS, 400.0, 80.0))
+        self.assertEqual(due, 4310)
+
+    def test_fast_logging_band(self):
+        # M7: 1 s of descent above the set altitude, and on through the confirmation below it.
+        d = DualCtl(main_alt_m=150)
+        self.assertFalse(d.log_fast(180.0, 25.0))
+        self.assertTrue(d.log_fast(174.0, 25.0))
+        self.assertTrue(d.log_fast(159.0, 2.0))
+        self.assertTrue(d.log_fast(140.0, 25.0))
+        d.requested()
+        self.assertTrue(d.log_fast(140.0, 25.0))
+        d.result(False)
+        self.assertFalse(d.log_fast(140.0, 25.0))
+
+    def test_fast_logging_before_fl17(self):
+        self.assertTrue(DualCtl(fl17=True).log_fast(900.0, 45.0))
+        self.assertFalse(DualCtl(fl17=False).log_fast(900.0, 45.0))
+
+
+class ArmCodeUse(unittest.TestCase):
+    """M6: single use, and at most 5 wrong attempts."""
+
+    def test_single_use(self):
+        c = ArmCodeCtl()
+        code = c.request()
+        self.assertTrue(c.use(code))
+        self.assertFalse(c.use(code))
+
+    def test_five_wrong_attempts_end_the_code(self):
+        for wrong, accepted in ((4, True), (5, False)):
+            c = ArmCodeCtl()
+            code = c.request()
+            for _ in range(wrong):
+                self.assertFalse(c.use(code - 1 if code > ARM_CODE_MIN else code + 1))
+            self.assertEqual(c.use(code), accepted)
+
+    def test_missing_code_is_not_an_attempt(self):
+        c = ArmCodeCtl()
+        code = c.request()
+        for _ in range(9):
+            self.assertFalse(c.use(0))
+        self.assertTrue(c.use(code))
+
+    def test_new_code_starts_over(self):
+        c = ArmCodeCtl()
+        for _ in range(3):
+            code = c.request()
+            for _ in range(4):
+                c.use(code - 1 if code > ARM_CODE_MIN else code + 1)
+        self.assertTrue(c.use(code))
 
 
 if __name__ == "__main__":

@@ -31,44 +31,32 @@ extern "C"
 // Failing it leaves the pyros SAFE: arm() refuses and the fire refuses (SAF-02).
 esp_err_t bean_pyro_init(void);
 
-// Arm one channel for this session. RAM-only (B20): it never reaches flash and
-// a reboot leaves the pyro unarmed until it is armed again. Refused once a
-// channel has fired (SAF-04) and, in any case, never when the line is already
-// safe. Returns true when the pyro is now armed.
-//
-// V3 path: this arms the drogue slot (single deploy, or the drogue of a dual
-// deploy). The drogue slot fires at the confirmed apogee via bean_pyro_on_apogee().
-bool bean_pyro_arm(int channel, int pulse_ms);
+// Two slots: the drogue (or the only parachute), fired at the apogee, and the main parachute of a
+// dual deploy (V4), fired on its altitude decision. Arming is RAM-only (B20): a reboot leaves both
+// unarmed. A slot that fired can only be armed again after a restart (SAF-04).
 
-// Arm the main parachute of a dual deploy (V4, FSD 256-265) on its own channel.
-// Same session rules as bean_pyro_arm(), but a separate slot: its own armed
-// channel, its own fired latch (B20), fired on the altitude decision via
-// bean_pyro_on_main(). The flight picks two different channels for the two
-// slots; arming the same channel on both would be a config error (check_together).
-bool bean_pyro_arm_main(int channel, int pulse_ms);
+// Can every slot this flight needs still be armed? Ask before arming the flight itself.
+bool bean_pyro_can_arm(bool dual, int channel, int main_channel, int pulse_ms);
 
-// Disarm both slots immediately (SAF-05). Always allowed, including mid-flight.
+// Arm every slot this flight needs, or none. main_channel is ignored without dual.
+bool bean_pyro_arm_flight(bool dual, int channel, int main_channel, int pulse_ms);
+
+// Disarm both slots immediately (SAF-05). Always allowed, including mid-flight. A fire that still
+// waits is cancelled, also when a slot is armed again later.
 void bean_pyro_disarm(void);
 
-// Called by the flight exactly once, when it crosses into descent (apogee).
-// recovery_set is the operator/config choice (SAF-03); the USB check (SAF-02) is
-// enforced here, independently, so a caller cannot forget it. delay_ms is the
-// wait the fire task keeps before it actually drives the pin: the apogee lock
-// (apogee_lock_s, from launch) and the post-apogee delay (apogee_delay_s) folded
-// into one wait by the flight. 0 fires as soon as possible. On a FIRED decision
-// the pulse is queued for the fire task and the call returns straight away, so it
-// never stalls the flight. Returns the decision, for the flight log.
+// Called by the flight once, at the apogee. recovery_set is the config choice (SAF-03). delay_ms is
+// the apogee lock and the post-apogee delay folded into one wait. PYRO_PENDING: accepted; the fire
+// task waits, checks USB (SAF-02) and fires. Anything else: refused. Never blocks.
 pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms);
 
-// Called by the flight when the main parachute's altitude decision (pyro_dual_t,
-// FSD 256-265) says it is due: the set altitude has been below for 300 ms at
-// least 2 s after the drogue (FL-08/FL-09), or the FL-17 over-speed fallback.
-// dual_set is the "dual deploy selected" gate (SAF-03); the USB check (SAF-02)
-// is enforced here, independently, as in bean_pyro_on_apogee(). The apogee gate
-// does not apply: the main fires below the set altitude, not at the highest
-// point. Queues the armed main-channel pulse for the fire task (same
-// one-channel-at-a-time mutex, SAF-04) and returns the decision.
+// The same for the main parachute, when pyro_dual_sample() says it is due. dual_set is the "dual
+// deploy selected" gate; the apogee gate does not apply.
 pyro_reason_t bean_pyro_on_main(bool dual_set, uint32_t delay_ms);
+
+// What became of the last request: PYRO_PENDING while it waits, PYRO_FIRED once the pulse started
+// (at_us, esp_timer clock), PYRO_USB when the pin stayed high, PYRO_CANCELLED after a disarm.
+pyro_reason_t bean_pyro_result(bool main_slot, uint64_t *at_us);
 
 // The current decision-layer state of the worse slot (drogue or main), for the
 // flight log and the web UI: FIRED > ARMED > SAFE.

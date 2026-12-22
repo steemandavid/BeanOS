@@ -19,6 +19,7 @@
 #include "esp_rom_crc.h"
 #include "esp_rtc_time.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "flight_log.h"
 #include "flight_recorder.h"
@@ -49,7 +50,6 @@
 #define STABLE_SECONDS 3
 #define STABLE_PA      12.0f // 1 m
 #define DEG            0.0174532925f
-#define MAIN_FAST_MARGIN_M 10.0f // V4 (FSD 295): the "1 s before" band above the main altitude; ~1 s at a ~10 m/s drogue descent
 
 static const char TAG[] = "BEAN_FLIGHT";
 
@@ -77,7 +77,7 @@ typedef enum
     REQUEST_NONE = 0,
     REQUEST_ARM,
     REQUEST_ARM_SLOW,
-    REQUEST_DISARM,
+    REQUEST_DISARM, // an arm never replaces a waiting disarm
 } request_t;
 
 // Copy for a restart in flight. RTC memory keeps its content over a reset, not over a power loss
@@ -98,6 +98,7 @@ static TaskHandle_t flight_task_handle;
 static settings_t settings;
 static bean_flight_status_t status;
 static volatile request_t request;
+static uint32_t disarm_count; // a disarm during the checks of an arm cancels that arm
 
 // Only used by the flight task after init
 static flight_logic_t fl;
@@ -116,6 +117,14 @@ static uint32_t save_count;
 static uint64_t descent_us;
 static pyro_dual_t dual; // V4: the main-parachute decision; only the flight task touches it
 static uint64_t main_us; // V4: when the main parachute fired, for the fast-logging window
+typedef enum
+{
+    FIRE_IDLE = 0,
+    FIRE_ASK, // hand the request to the pyro executor
+    FIRE_WAIT, // accepted, wait for the result
+} fire_step_t;
+static fire_step_t drogue_step, main_step; // only the flight task touches these
+static uint32_t drogue_wait_ms;
 
 static uint32_t launch_tick;
 static uint32_t tick_offset; // after a restart the log continues on the clock of before
@@ -283,8 +292,11 @@ void bean_flight_problem_text(uint32_t problems, char *text, size_t size)
         { BEAN_FAULT_BATTERY, "battery below 3.5 V" },
         { BEAN_FAULT_SPACE, "less than 150 kB free, delete flights" },
         { BEAN_FAULT_GROUND, "ground level not ready, wait a few seconds and keep the rocket still" },
+        { BEAN_FAULT_PYRO, "pyros cannot be armed: already fired or not working, restart the device" },
+        { BEAN_FAULT_CONFIG, "settings were damaged or repaired, check and save them first" },
         { BEAN_WARN_SPACE, "less than 1.2 MB free, a very long flight may not fit" },
         { BEAN_WARN_TILT, "more than 20 degrees from vertical" },
+        { BEAN_WARN_AUTO_PYRO, "automatic arming is not enabled for pyros, arm by hand" },
     };
     size_t n = 0;
     text[0]  = '\0';
@@ -348,6 +360,76 @@ static void start_recording(uint64_t now, uint8_t flags)
     recorder_start(&h, ticks(now) - PRE_LAUNCH_US / FLOG_TICK_US);
 }
 
+static bool has_pyros(const settings_t *s)
+{
+    return s->recovery_single || s->recovery_dual;
+}
+
+// Why a flight with these settings may not be armed. Never arm a parachute flight that cannot fire (C2)
+static uint32_t pyro_problems(const settings_t *s)
+{
+    if (!has_pyros(s))
+    {
+        return 0;
+    }
+    bool ok = bean_pyro_can_arm(s->recovery_dual, s->apogee_channel, s->main_channel, s->pulse_ms);
+    return (ok ? 0 : BEAN_FAULT_PYRO) | (s->auto_arm && !s->auto_arm_pyros ? BEAN_WARN_AUTO_PYRO : 0);
+}
+
+static bool arm_pyros(void)
+{
+    return bean_pyro_arm_flight(active.recovery_dual, active.apogee_channel, active.main_channel, active.pulse_ms);
+}
+
+// Disarm the pyros and forget everything about this session: PRELAUNCH and LANDED
+static void end_pyro_session(void)
+{
+    bean_pyro_disarm(); // SAF-05, also cancels a fire that still waits
+    drogue_step = main_step = FIRE_IDLE;
+    pyro_auto_arm_reset(&pyro_hold);
+    pyro_disarm_hold_reset(&pyro_disarm);
+    pyro_dual_reset(&dual);
+}
+
+// An arming that failed or ended by itself: shown and sounded until the next arm or disarm
+static void show_refused(uint32_t problems)
+{
+    taskENTER_CRITICAL(&lock);
+    status.refused = true;
+    status.problems |= problems;
+    taskEXIT_CRITICAL(&lock);
+}
+
+static void poll_drogue(uint64_t now)
+{
+    if (drogue_step == FIRE_ASK)
+    {
+        pyro_reason_t r = bean_pyro_on_apogee(has_pyros(&active), drogue_wait_ms);
+        if (r == PYRO_BUSY)
+        {
+            return; // again on the next run
+        }
+        drogue_step = r == PYRO_PENDING ? FIRE_WAIT : FIRE_IDLE;
+        recorder_note("pyro at apogee: %s, wait %u ms", pyro_reason_name(r), (unsigned)drogue_wait_ms);
+    }
+    if (drogue_step != FIRE_WAIT)
+    {
+        return;
+    }
+    uint64_t at_us  = now;
+    pyro_reason_t r = bean_pyro_result(false, &at_us);
+    if (r == PYRO_PENDING)
+    {
+        return;
+    }
+    drogue_step = FIRE_IDLE;
+    recorder_note("pyro drogue: %s", pyro_reason_name(r));
+    if (r == PYRO_FIRED || r == PYRO_USB)
+    { // FL-09 and FL-17 count from the real pulse. Given up on the USB pin: the main must stay possible
+        pyro_dual_drogue_fired(&dual, at_us);
+    }
+}
+
 static void handle_event(uint64_t now)
 {
     const flight_event_t *e = &fl.event;
@@ -357,34 +439,18 @@ static void handle_event(uint64_t now)
     if (state_change && e->to == FLIGHT_STATE_ARMED)
     {
         recorder_prepare();
-        // V3: a parachute flight arms its recovery pyro with the flight. Channel and pulse
-        // come from the config; a logger flight (recovery "logger") never arms a pyro (B7).
-        // RAM-only (B20): a reboot leaves it unarmed until re-armed, and a resumed flight
-        // never re-emits ARMED, so it cannot re-arm on its own.
-        // SAF-06 (FSD 480): the auto path must first hold still and upright for 30 s before
-        // the pyro arms (the separate auto_arm_pyros option, checked by the flight task).
-        // The manual path is an explicit operator action, so it arms the pyro now.
+        // The pyros were armed by handle_request(), or arm later on the auto path (SAF-06). A false
+        // launch comes back here with its pyros still armed. After a restart nothing arms (B20).
         pyro_auto_arm_reset(&pyro_hold);
-        if ((active.recovery_single || active.recovery_dual) && !pyro_arm_auto)
-        {
-            if (!bean_pyro_arm(active.apogee_channel, active.pulse_ms))
-                recorder_note("pyro not armed at arm (refused)");
-            // V4: the main parachute is a separate slot with its own channel (FSD 428).
-            else if (active.recovery_dual && !bean_pyro_arm_main(active.main_channel, active.pulse_ms))
-                recorder_note("pyro main not armed at arm (refused)");
-        }
     }
     else if (state_change && e->to == FLIGHT_STATE_PRELAUNCH)
     {
         recorder_discard();
-        // SAF-05: disarm immediately when the flight disarms.
-        bean_pyro_disarm();
-        // SAF-06: a stale still-and-upright hold must not carry over into a later session.
-        pyro_auto_arm_reset(&pyro_hold);
-        // SAF-10: a stale laid-down hold must not carry over into a later session either.
-        pyro_disarm_hold_reset(&pyro_disarm);
-        // V4: a stale main-parachute decision must not carry over into a later session.
-        pyro_dual_reset(&dual);
+        end_pyro_session();
+        if (e->reason != FLIGHT_REASON_USER)
+        { // The flight logic gave up by itself, for example on a failed barometer
+            show_refused(0);
+        }
     }
     recorder_put(record, flog_event(record, ticks(now), e));
     if (!state_change)
@@ -402,33 +468,21 @@ static void handle_event(uint64_t now)
     else if (e->to == FLIGHT_STATE_DESCENT || e->to == FLIGHT_STATE_DROGUE)
     {
         descent_us = now;
-        // SAF-03/04: the flight has passed apogee and is descending -- this is the
-        // recovery moment. The pure decision (pyro_logic_event) re-checks armed,
-        // config, recovery, confirmation, apogee, USB power and not-already-fired
-        // before it returns FIRED, and the fire runs on the dedicated fire task so
-        // the pulse always completes even if this flight task hangs (SAF-04).
-        // SAF-02: pyro_logic_event refuses while USB-powered (defense in depth).
-        // Phase 3: recovery_set comes from the config (B7: only a parachute flight fires).
-        // V3 apogee timing (FSD 452/453): apogee_lock_s is the minimum wait since launch
-        // (guards a false early apogee), apogee_delay_s the wait after the highest point.
-        // The longer of the two waits applies. Both default to 0, so the pyro fires at
-        // apogee unless the operator sets a wait. Since-launch is clamped at 0 (cf.
-        // seconds_since): after a restart launch_us can lie before the zero of the clock.
-        // V4: the same transition is the drogue firing of a dual deploy (FSD 256-257).
+        // Apogee: fire the drogue, or the only parachute (SAF-03). The longest of two waits applies
+        // (FSD 452/453): apogee_lock_s since launch, apogee_delay_s after the highest point. The
+        // executor waits, checks USB and fires; poll_drogue() hears what really happened.
         uint64_t lock_us         = (uint64_t)active.apogee_lock_s * 1000000ULL;
         uint64_t since_launch_us = (now >= fl.launch_us) ? (now - fl.launch_us) : 0;
         uint64_t wait_lock_us    = (since_launch_us < lock_us) ? (lock_us - since_launch_us) : 0;
         uint64_t wait_delay_us   = (uint64_t)active.apogee_delay_s * 1000000ULL;
         uint64_t wait_us         = (wait_lock_us > wait_delay_us) ? wait_lock_us : wait_delay_us;
-        pyro_reason_t pyro       = bean_pyro_on_apogee(active.recovery_single || active.recovery_dual, (uint32_t)(wait_us / 1000));
-        recorder_note("pyro at apogee: %s", pyro_reason_name(pyro));
-        if (pyro == PYRO_FIRED)
-        {
-            pyro_dual_drogue_fired(&dual, now); // starts the FL-09 2 s and FL-17 3 s clocks
-        }
+        drogue_wait_ms = (uint32_t)(wait_us / 1000);
+        drogue_step    = FIRE_ASK;
+        poll_drogue(now);
     }
     else if (e->to == FLIGHT_STATE_LANDED)
     {
+        end_pyro_session(); // a delayed drogue must never fire on the ground (SAF-03)
         recorder_finish();
     }
     if (e->to == FLIGHT_STATE_PRELAUNCH || e->to == FLIGHT_STATE_ARMED || e->to == FLIGHT_STATE_LANDED)
@@ -464,7 +518,8 @@ static void handle_request(uint64_t now)
     }
     bool event = false;
     if (r == REQUEST_DISARM && fl.state == FLIGHT_STATE_LANDED)
-    { // Ready for the next flight: measure the pad from zero
+    { // Ready for the next flight: measure the pad from zero. Pyros that fired need a restart first
+        end_pyro_session();
         flight_logic_init(&fl, &active.logic);
     }
     else if (r == REQUEST_DISARM)
@@ -482,16 +537,77 @@ static void handle_request(uint64_t now)
         // V4: the decision layer follows the config of THIS session (a resumed flight keeps its own).
         fl.dual = active.recovery_dual;
         pyro_dual_init(&dual, active.main_altitude_m, active.fl17); // FL-17 (FSD 265): on when flight.fl17 is set
-        event          = flight_logic_arm(&fl);
+        // SAF-06 (FSD 480): by hand the pyros arm now, on the auto path after 30 s still and upright.
+        // Never reach ARMED when they cannot be armed.
+        uint32_t refused = pyro_problems(&active) & (BEAN_FAULT_PYRO | (pyro_arm_auto ? BEAN_WARN_AUTO_PYRO : 0));
+        if (refused == 0 && has_pyros(&active) && !pyro_arm_auto && !arm_pyros())
+        {
+            refused = BEAN_FAULT_PYRO;
+        }
+        if (refused != 0)
+        {
+            bean_pyro_disarm();
+            show_refused(refused);
+        }
+        else if (!(event = flight_logic_arm(&fl)))
+        {
+            bean_pyro_disarm();
+        }
     }
     if (event)
     {
         handle_event(now);
     }
     taskENTER_CRITICAL(&lock);
-    request      = REQUEST_NONE;
+    if (request == r)
+    { // a disarm that arrived meanwhile stays for the next run
+        request = REQUEST_NONE;
+    }
     status.state = fl.state;
     taskEXIT_CRITICAL(&lock);
+}
+
+// V4 (FL-08, FL-09, FL-17): pyro_dual_sample() decides when, the executor fires. The phase only
+// changes to MAIN after a real pulse. The sign flips because the flight logic counts up as positive.
+static void poll_main(uint64_t now)
+{
+    if (main_step == FIRE_IDLE && pyro_dual_sample(&dual, now, fl.h, -fl.v))
+    {
+        pyro_reason_t r = bean_pyro_on_main(active.recovery_dual, 0);
+        if (r == PYRO_BUSY)
+        {
+            return; // still due on the next run
+        }
+        pyro_dual_main_requested(&dual);
+        recorder_note("pyro main: %s", pyro_reason_name(r));
+        if (r != PYRO_PENDING)
+        {
+            pyro_dual_main_result(&dual, false);
+            return;
+        }
+        main_step = FIRE_WAIT;
+    }
+    if (main_step != FIRE_WAIT)
+    {
+        return;
+    }
+    uint64_t at_us  = now;
+    pyro_reason_t r = bean_pyro_result(true, &at_us);
+    if (r == PYRO_PENDING)
+    {
+        return;
+    }
+    main_step = FIRE_IDLE;
+    pyro_dual_main_result(&dual, r == PYRO_FIRED);
+    recorder_note("pyro main: %s", pyro_reason_name(r));
+    if (r == PYRO_FIRED)
+    {
+        main_us = at_us;
+        if (flight_logic_enter_main(&fl, dual.fast_descent ? FLIGHT_REASON_FAST_DESCENT : FLIGHT_REASON_HEIGHT))
+        {
+            handle_event(now);
+        }
+    }
 }
 
 static bool log_fast(uint64_t now)
@@ -506,12 +622,9 @@ static bool log_fast(uint64_t now)
     case FLIGHT_STATE_DESCENT:
         return !slow_only && now - descent_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
     case FLIGHT_STATE_DROGUE:
-        // V4 (FSD 295): the drogue is the descent of a dual deploy. Fast for 3 s after it opens,
-        // and again while approaching the main: the exact firing moment is unknown until it
-        // happens, so the altitude band is how the buffer supplies "the second before" (FSD 295).
+        // V4 (FSD 295): fast for 3 s after the apogee, and again from 1 s before the main can fire
         return !slow_only && now - fl.launch_us < FAST_LIMIT_US &&
-               (now - descent_us < FAST_AFTER_US ||
-                (fl.h > active.main_altitude_m && fl.h < active.main_altitude_m + MAIN_FAST_MARGIN_M));
+               (now - descent_us < FAST_AFTER_US || pyro_dual_log_fast(&dual, fl.h, -fl.v));
     case FLIGHT_STATE_MAIN: // V4 (FSD 295): fast again around the main, 1 s before to 3 s after.
         return !slow_only && now - main_us < FAST_AFTER_US && now - fl.launch_us < FAST_LIMIT_US;
     default:
@@ -554,6 +667,7 @@ static void flight_task(void *arg)
         {
             launch_tick = resume_copy.launch_tick;
             tick_offset = launch_tick - (ticks(now) - (uint32_t)((now - fl.launch_us) / FLOG_TICK_US));
+            pyro_dual_init(&dual, active.main_altitude_m, active.fl17); // for the logging; no pyros (B20)
             handle_event(now);
         }
         else
@@ -569,6 +683,13 @@ static void flight_task(void *arg)
         taskEXIT_CRITICAL(&lock);
         vTaskDelete(NULL);
     }
+    // Reports a stopped sample timer. The watchdog only prints: CONFIG_ESP_TASK_WDT_PANIC must stay off,
+    // because a restart in flight means no parachutes (B20)
+#ifndef CONFIG_ESP_TASK_WDT_PANIC
+    bool watched = esp_task_wdt_add(NULL) == ESP_OK;
+#else
+    bool watched = false;
+#endif
 
     while (1)
     {
@@ -577,6 +698,10 @@ static void flight_task(void *arg)
         if (steps == 0)
         {
             continue;
+        }
+        if (watched)
+        {
+            esp_task_wdt_reset();
         }
         uint32_t before = n;
         n += steps; // missed samples count too, so the logic keeps running at 100 Hz
@@ -652,28 +777,10 @@ static void flight_task(void *arg)
             }
             handle_request(now);
 
-            // V4 (FSD FL-08/FL-09): in DROGUE, watch the estimated altitude until it is
-            // 300 ms below the set altitude and at least 2 s after the drogue. The pure
-            // decision (pyro_dual_sample, pyro_logic.h) latches: it returns true exactly
-            // once and never before the drogue fired. pyro_logic_event_main re-checks
-            // armed, dual config, USB power and not-already-fired (the SAF gates) and the
-            // fire runs on the dedicated fire task (SAF-04). The sign flips because the
-            // flight logic counts ascending positive and pyro_dual_sample descending.
-            if (fl.state == FLIGHT_STATE_DROGUE && !pyro_dual_main_fired(&dual))
+            poll_drogue(now);
+            if (fl.state == FLIGHT_STATE_DROGUE)
             {
-                if (pyro_dual_sample(&dual, now, fl.h, -fl.v))
-                {
-                    pyro_reason_t r = bean_pyro_on_main(active.recovery_dual, 0);
-                    recorder_note("pyro main: %s", pyro_reason_name(r));
-                    if (r == PYRO_FIRED)
-                    {
-                        main_us = now;
-                        if (flight_logic_enter_main(&fl))
-                        {
-                            handle_event(now);
-                        }
-                    }
-                }
+                poll_main(now);
             }
 
             // SAF-06 (FSD 480): on the auto path the pyro arms only after the craft has been
@@ -685,14 +792,18 @@ static void flight_task(void *arg)
                 const bool still_upright = fl.pending_still && pad_tilt_deg(s.accel) <= TILT_WARN_DEG;
                 if (pyro_auto_arm_sample(&pyro_hold, still_upright, PYRO_HOLD_STEP_US))
                 {
-                    if (!bean_pyro_arm(active.apogee_channel, active.pulse_ms))
-                        recorder_note("pyro not armed by auto hold (refused)");
-                    else
+                    if (arm_pyros())
                     {
                         recorder_note("pyro armed: still and upright 30 s (SAF-06)");
-                        // V4: the main parachute slot arms with the drogue (FSD 428).
-                        if (active.recovery_dual && !bean_pyro_arm_main(active.main_channel, active.pulse_ms))
-                            recorder_note("pyro main not armed by auto hold (refused)");
+                    }
+                    else
+                    { // Do not stay armed without a parachute
+                        recorder_note("disarmed: the pyros cannot be armed");
+                        if (flight_logic_disarm(&fl))
+                        {
+                            handle_event(now);
+                        }
+                        show_refused(BEAN_FAULT_PYRO);
                     }
                 }
             }
@@ -710,10 +821,10 @@ static void flight_task(void *arg)
                 {
                     pyro_disarm_hold_reset(&pyro_disarm);
                     recorder_note("self-disarm: laid down still for 5 s (SAF-10)");
-                    bean_pyro_disarm(); // SAF-05: disarm the pyro now; the PRELAUNCH event below re-confirms
-                    taskENTER_CRITICAL(&lock);
-                    request = REQUEST_DISARM; // processed by handle_request on the next run
-                    taskEXIT_CRITICAL(&lock);
+                    if (flight_logic_disarm(&fl))
+                    {
+                        handle_event(now); // disarms the pyros
+                    }
                 }
             }
 
@@ -738,7 +849,10 @@ static void flight_task(void *arg)
             }
 
             uint32_t problems = (imu_failures >= SENSOR_FAILED ? BEAN_FAULT_IMU : 0) |
-                                (baro_failures >= SENSOR_FAILED ? BEAN_FAULT_BARO : 0) |
+                                (baro_failures >= SENSOR_FAILED ||
+                                     (fl.ground_pressure > 0.0f && !flight_logic_baro_ok(&fl)) // stuck or out of range
+                                   ? BEAN_FAULT_BARO
+                                   : 0) |
                                 (fl.ground_pressure <= 0.0f || !fl.attitude_ok ? BEAN_FAULT_GROUND : 0);
             bool on_pad = fl.state <= FLIGHT_STATE_ARMED;
             float tilt  = on_pad ? pad_tilt_deg(s.accel) : flight_logic_tilt_deg(&fl);
@@ -788,29 +902,48 @@ static void update_slow_problems(void)
     uint32_t problems = (bean_storage_ok() ? 0 : BEAN_FAULT_STORAGE) | (mv < BATTERY_MIN_MV ? BEAN_FAULT_BATTERY : 0) |
                         (free_kb < FREE_REFUSE_KB ? BEAN_FAULT_SPACE : 0) |
                         (free_kb < FREE_WARN_KB ? BEAN_WARN_SPACE : 0);
-    const uint32_t mine = BEAN_FAULT_STORAGE | BEAN_FAULT_BATTERY | BEAN_FAULT_SPACE | BEAN_WARN_SPACE;
+    taskENTER_CRITICAL(&lock);
+    settings_t s = settings;
+    taskEXIT_CRITICAL(&lock);
+    problems |= pyro_problems(&s);
+    // CFG-03. Also without pyros: an unreadable file falls back to the logger, so the parachute choice is unknown
+    problems |= config_store_needs_review() ? BEAN_FAULT_CONFIG : 0;
+    const uint32_t mine = BEAN_FAULT_STORAGE | BEAN_FAULT_BATTERY | BEAN_FAULT_SPACE | BEAN_WARN_SPACE |
+                          BEAN_FAULT_PYRO | BEAN_FAULT_CONFIG | BEAN_WARN_AUTO_PYRO;
     taskENTER_CRITICAL(&lock);
     status.free_kb  = free_kb;
     status.problems = (status.problems & ~mine) | problems;
     taskEXIT_CRITICAL(&lock);
 }
 
-static esp_err_t send_request(request_t r, flight_state_t expected)
+static uint32_t disarms_seen(void)
 {
     taskENTER_CRITICAL(&lock);
-    request = r;
+    uint32_t count = disarm_count;
     taskEXIT_CRITICAL(&lock);
+    return count;
+}
+
+static esp_err_t wait_request(request_t r, flight_state_t expected)
+{
     for (int i = 0; i < 20 && request != REQUEST_NONE; i++)
     {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    bean_flight_status_t s;
-    bean_flight_get_status(&s);
-    return request == REQUEST_NONE && s.state == expected ? ESP_OK : ESP_ERR_INVALID_STATE;
+    taskENTER_CRITICAL(&lock);
+    bool done = request == REQUEST_NONE;
+    if (!done && r != REQUEST_DISARM && request == r)
+    { // reported as failed, so it must not arm later after all
+        request = REQUEST_NONE;
+    }
+    flight_state_t state = status.state;
+    taskEXIT_CRITICAL(&lock);
+    return done && state == expected ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
 {
+    uint32_t disarms = disarms_seen();
     update_slow_problems();
     bean_flight_status_t s;
     bean_flight_get_status(&s);
@@ -818,7 +951,9 @@ static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    uint32_t faults = s.problems & BEAN_FAULT_MASK & ~accepted;
+    // Pyros on the auto path need their own option (B7, SAF-06). Without it the flight would have no parachute
+    uint32_t refusing = BEAN_FAULT_MASK | (auto_arm_path ? BEAN_WARN_AUTO_PYRO : 0);
+    uint32_t faults   = s.problems & refusing & ~accepted;
     // FL-16 (FSD 264): a pyro flight may only be armed within 20 deg of vertical. A logger flight
     // is not refused for tilt, it only warns (BEAN_WARN_TILT stays in status and shows in the text).
     bool recovery_pyro;
@@ -826,22 +961,37 @@ static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
     recovery_pyro = settings.recovery_single || settings.recovery_dual; // V4: a dual flight flies pyros too
     taskEXIT_CRITICAL(&lock);
     bool tilt_refused = pyro_arm_tilt_refused(recovery_pyro, s.tilt_deg);
+    bool first        = !s.refused; // log a repeated refusal once
     esp_err_t err     = ESP_FAIL;
     if (faults == 0 && !tilt_refused)
     {
-        // Record which path armed us before the flight task acts on ARMED (SAF-06): the
-        // manual path arms the pyro at once; the auto path waits for the still-and-upright hold.
+        // The path (SAF-06) goes with the request. A disarm since the start of this call wins
+        request_t r = s.problems & BEAN_FAULT_SPACE ? REQUEST_ARM_SLOW : REQUEST_ARM;
         taskENTER_CRITICAL(&lock);
-        pyro_arm_auto = auto_arm_path;
+        bool cancelled = disarm_count != disarms || request != REQUEST_NONE;
+        if (!cancelled)
+        {
+            pyro_arm_auto = auto_arm_path;
+            request       = r;
+        }
         taskEXIT_CRITICAL(&lock);
-        err = send_request(s.problems & BEAN_FAULT_SPACE ? REQUEST_ARM_SLOW : REQUEST_ARM, FLIGHT_STATE_ARMED);
+        if (cancelled)
+        {
+            return ESP_ERR_INVALID_STATE;
+        }
+        err = wait_request(r, FLIGHT_STATE_ARMED);
+        if (err != ESP_OK)
+        { // the flight task may have refused because of the pyros
+            bean_flight_get_status(&s);
+            faults = s.problems & BEAN_FAULT_PYRO;
+            err    = faults != 0 ? ESP_FAIL : err;
+        }
     }
     taskENTER_CRITICAL(&lock);
-    bool first     = !status.refused;
     status.refused = err != ESP_OK;
     taskEXIT_CRITICAL(&lock);
 
-    char text[200];
+    char text[320];
     bean_flight_problem_text(faults != 0 ? faults : s.problems, text, sizeof(text));
     if (err == ESP_OK)
     {
@@ -868,17 +1018,27 @@ esp_err_t bean_flight_disarm(const char *who)
     bean_flight_get_status(&s);
     taskENTER_CRITICAL(&lock);
     status.refused = false;
+    disarm_count++; // also cancels an arm that is still checking
+    bool arming = request != REQUEST_NONE;
     taskEXIT_CRITICAL(&lock);
-    if (s.state == FLIGHT_STATE_PRELAUNCH)
+    if (s.state == FLIGHT_STATE_PRELAUNCH && !arming)
     {
-        return ESP_OK;
+        // An arm can have finished since the status was read
+        bean_flight_get_status(&s);
+        if (s.state == FLIGHT_STATE_PRELAUNCH)
+        {
+            return ESP_OK;
+        }
     }
     if (bean_flight_in_flight(s.state))
     {
         return ESP_ERR_INVALID_STATE;
     }
     ESP_LOGI(TAG, "Disarmed by %s", who);
-    return send_request(REQUEST_DISARM, FLIGHT_STATE_PRELAUNCH);
+    taskENTER_CRITICAL(&lock);
+    request = REQUEST_DISARM; // replaces an arm that waits
+    taskEXIT_CRITICAL(&lock);
+    return wait_request(REQUEST_DISARM, FLIGHT_STATE_PRELAUNCH);
 }
 
 // SAF-12 (FSD 486): display a fresh 4-digit arm code. The ground shows it to the operator,
@@ -888,10 +1048,11 @@ void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms)
 {
     taskENTER_CRITICAL(&lock);
     pyro_arm_code_request(&arm_code, esp_timer_get_time() / 1000);
+    uint16_t fresh = arm_code.code;
     taskEXIT_CRITICAL(&lock);
     if (code)
     {
-        *code = arm_code.code;
+        *code = fresh;
     }
     if (valid_ms)
     {
@@ -900,11 +1061,12 @@ void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms)
 }
 
 // SAF-12: a manual (ground) arm of a pyro flight needs the displayed, unexpired code.
-// A logger flight (recovery_single false) has no pyros, so it always passes.
+// A correct code is used up, and 5 wrong ones make it invalid, so call this last, after every other check.
+// A logger flight has no pyros, so it always passes.
 bool bean_flight_arm_code_ok(uint16_t code)
 {
     taskENTER_CRITICAL(&lock);
-    bool ok = !(settings.recovery_single || settings.recovery_dual) || pyro_arm_code_ok(&arm_code, code, esp_timer_get_time() / 1000);
+    bool ok = !(settings.recovery_single || settings.recovery_dual) || pyro_arm_code_use(&arm_code, code, esp_timer_get_time() / 1000);
     taskEXIT_CRITICAL(&lock);
     return ok;
 }

@@ -12,9 +12,12 @@
 #define BEAN_FAULT_BATTERY (1u << 3)
 #define BEAN_FAULT_SPACE   (1u << 4) // less than 150 kB free
 #define BEAN_FAULT_GROUND  (1u << 5) // ground level not known yet
+#define BEAN_FAULT_PYRO    (1u << 6) // a pyro this flight needs cannot be armed, usually because it fired: restart
+#define BEAN_FAULT_CONFIG  (1u << 7) // the settings were repaired or unreadable and not reviewed yet (CFG-03)
 // Warnings
 #define BEAN_WARN_SPACE (1u << 8) // less than 1.2 MB free: the longest flights do not fit
 #define BEAN_WARN_TILT  (1u << 9) // more than 20 degrees from vertical (FL-16)
+#define BEAN_WARN_AUTO_PYRO (1u << 10) // auto_arm_on_boot without auto_arm_pyros: only automatic arming is refused
 #define BEAN_FAULT_MASK 0xFFu
 
 typedef struct
@@ -27,7 +30,7 @@ typedef struct
     float tilt_deg; // from vertical, on the ground or in flight
     uint32_t problems; // BEAN_FAULT_ and BEAN_WARN_ bits
     bool slow_only; // armed with too little space: slow logging only
-    bool refused; // the last attempt to arm failed and nothing changed since
+    bool refused; // the last attempt to arm failed, or the device disarmed itself on a fault
     uint32_t free_kb;
     uint32_t longest_gap_us; // between two samples since arming
     uint32_t missed_samples; // since arming
@@ -43,11 +46,12 @@ void bean_flight_load_settings(void); // after a config change; used from the ne
 
 // ESP_ERR_INVALID_STATE: not possible in this state. ESP_FAIL: refused, see problems in the status
 esp_err_t bean_flight_arm(const char *who);
-// Also ends LANDED, so the device is ready for the next flight
+// Also ends LANDED. A logger is then ready for the next flight; pyros that fired need a restart first
 esp_err_t bean_flight_disarm(const char *who);
 
 // SAF-12 (FSD 486): the 4-digit arm code the craft displays for a ground arm of the pyros.
 // Request shows a fresh code (valid_ms = its 60 s window); Ok checks an entered code against it.
+// Ok uses the code up, also when the arm fails afterwards: check everything else first. 5 wrong codes make it invalid.
 void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms);
 bool bean_flight_arm_code_ok(uint16_t code);
 

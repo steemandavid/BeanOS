@@ -25,7 +25,7 @@ def fly(p, tilt=5., sink=6.):
 
 def run(p, seed=1, tilt=5., axis=1, sign=1, port=.02, drift=0., pad=20, fault=lambda t, tap, st, x: None, roll=0., sink=6., F=None):
     """fault changes x = dict(p, a, g, flags) in place"""
-    r = random.Random(seed); tr, tap = fly(p, tilt, sink); F = F or Flight(axis); T0 = pad
+    r = random.Random(seed); tr, tap = fly(p, tilt, sink); F = F or Flight(axis, imu_stuck=50); T0 = pad
     o1, o2 = (axis+1) % 3, (axis+2) % 3; off = r.gauss(0, .2); gb = [r.gauss(0, .01) for _ in range(3)]; th0 = math.radians(tilt); lag = 0.; phi = 0.
     def sample(h, f, side, rate, M, w):
         nonlocal lag, phi
@@ -254,5 +254,97 @@ class Dual(unittest.TestCase):
             if F.at(LANDED): break
         s.assertEqual(before, DROGUE, (F.events, cut, tap))
         s.assertIsNotNone(F.at(DROGUE)); s.assertIsNotNone(F.at(LANDED), F.events)
+
+class Review(unittest.TestCase):
+    """One test per finding of the code review of 2026-12-22. Pad: 20 s, armed at 10 s, ignition at t = 20 s"""
+    def pad(s, f, seconds=20., F=None):
+        """f(t, x) changes x = dict(p, a, g, flags) in place"""
+        F = F or Flight(1, imu_stuck=50); r = random.Random(3)
+        for i in range(int(seconds/DT)):
+            if i == 1000: F.arm(i*DT)
+            x = dict(p=press(0)+r.gauss(0, 3), a=[r.gauss(0, .15), G+r.gauss(0, .15), r.gauss(0, .15)], g=[r.gauss(0, .003) for _ in range(3)], flags=ALL)
+            f(i*DT, x); F.step(i*DT, x["p"], x["a"], x["g"], x["flags"])
+        return F
+    def states(s, F): return [(e[3], e[4]) for e in F.events if e[1] == STATE]
+    def test_baro_fails_while_armed(s):                                  # F1: lost, stuck or out of range
+        def lost(x): x["flags"] &= ~BAR
+        def stuck(x): x["p"] = 100800.
+        def low(x): x["p"] = 0.
+        for bad in (lost, stuck, low):
+            F = s.pad(lambda t, x: bad(x) if t > 15 else None, 30)
+            s.assertEqual(s.states(F), [(ARMED, "user"), (PRELAUNCH, "sensor_failed")]); s.assertAlmostEqual(F.events[1][0], 16, delta=.1); s.assertFalse(F.baro_ok())
+        F = s.pad(lambda t, x: lost(x) if 15 < t < 15.8 else None); s.assertEqual(s.states(F), [(ARMED, "user")]); s.assertTrue(F.baro_ok())
+        s.assertFalse(Flight(1).baro_ok())
+    def test_knock_without_baro_is_no_flight(s):                         # F1: 15 m/s from the knock passes 15 m within 4 s
+        for g, dur in ((5, .3), (20, .1)):
+            for lost in (19.6, 20.1, 20.5):
+                top = []
+                def f(t, x):
+                    if t > lost: x["flags"] &= ~BAR
+                    if 20 < t < 20+dur: x["a"][1] += g*G
+                    if t > 20: top.append(F.get()["h"])
+                F = Flight(1, imu_stuck=50); s.pad(f, 30, F); m = (g, lost, F.events)
+                s.assertGreater(max(top), 15, m); s.assertEqual([x[0] for x in s.states(F)], [ARMED, LAUNCH, ARMED, PRELAUNCH], m)
+    def test_flight_with_baro_lost_around_launch(s):                     # F1: a real flight is still confirmed
+        for n, p in ROCKETS.items():
+            for at in (-.5, 0, .1, .3):
+                def f(t, tap, F, x):
+                    if t > at: x["flags"] &= ~BAR
+                F = run(p, 1, fault=f); m = (n, at, F.events, F.tap); s.assertIsNotNone(F.at(ASCENT), m); s.assertIsNotNone(F.at(DESCENT), m)
+                if n != "I_24g": s.assertLess(abs(F.at(DESCENT)[0]-F.tap), .5, m)      # above 24 g without a barometer the apogee comes far too early
+    def test_knock_does_not_count_as_saturation(s):                      # F2
+        def f(t, tap, F, x):
+            if -3 < t < -3+1.5*DT: x["a"][1] = 24*G; x["flags"] |= SAT
+        F = run(ROCKETS["H"], 1, fault=f); s.assertEqual(F.get()["sat"], 0); s.assertGreater(F.get()["timer"], 0)
+    def test_saturation_during_detection_counts(s):                      # F2: only the first samples of the thrust, before LAUNCH
+        n = []
+        def f(t, tap, F, x):
+            if t > 0 and F.get()["state"] == ARMED and len(n) < 2: n.append(t); x["flags"] |= SAT
+        F = run(ROCKETS["H"], 1, fault=f); s.assertLess(n[-1]+20, F.at(LAUNCH)[0]); s.assertEqual((F.get()["sat"], F.get()["timer"]), (1, 0))
+    def frozen(s, at, n, k):
+        hold = []
+        def f(t, tap, F, x):
+            if t > at(tap): hold or hold.append((list(x["a"]), list(x["g"]))); x["a"], x["g"] = list(hold[0][0]), list(hold[0][1])
+        return run(ROCKETS[n], 1, fault=f, F=Flight(1, imu_stuck=k))
+    def test_frozen_imu(s):                                              # F3
+        for n in ("F", "H", "J"):
+            for name, at in (("boost", lambda tap: .5), ("coast", lambda tap: .5*tap)):
+                F = s.frozen(at, n, 50); e = F.at(DESCENT); m = (n, name, F.events, F.tap); s.assertIsNotNone(e, m); s.assertGreater(e[0]-F.tap, -1, m); s.assertLess(e[0]-F.tap, 2.5, m)
+        F = s.frozen(lambda tap: .5, "H", 0); s.assertTrue(F.at(DESCENT) is None or F.at(DESCENT)[0]-F.tap > 2.5, F.events)      # without the check
+    def test_constant_imu_is_not_frozen_when_off(s):                     # F3
+        F = Flight(1); r = random.Random(3)
+        for i in range(1000): F.step(i*DT, press(0)+r.gauss(0, 3), (0, G, 0))
+        s.assertLess(F.get()["tilt"], 1)
+        F.arm(10.)
+        for i in range(30): F.step(10+i*DT, press(0)+r.gauss(0, 3), (0, 6*G, 0))
+        s.assertEqual(F.get()["state"], LAUNCH)
+    def test_restart_does_not_assume_apogee(s):                          # n18: the stored timer has run out, but the rocket still climbs
+        tr, tap = fly(ROCKETS["H"], 5); r = random.Random(4); F = s.pad(lambda t, x: None, F=Flight(1)); cut = None
+        for t, h, v, f, th, rate, M in tr:
+            if cut is None and F.get()["burnout"]: cut = t+.2; s.assertGreater(F.get()["timer"], 0)
+            if cut and t > cut: break
+            F.step(20+t, press(h)+r.gauss(0, 3), (0, f, 0))
+        F.resume(.5, 60.); k = len(F.events)                             # the outage is estimated far too long
+        for t, h, v, f, th, rate, M in tr:
+            if t > cut: F.step(.5+t-cut, press(h)+r.gauss(0, 3), (0, f, 0))
+            if F.at(DESCENT): break
+        s.assertGreater(F.events[k][0]-.5+cut, tap-1.2, (F.events, tap))
+    def test_pressure_jump(s):                                           # S2: a barometer that resets gives wrong readings for a moment
+        for step in (-15000, 15000):
+            for n in ("F", "H"):
+                def f(t, tap, F, x):
+                    if .6*tap < t < .6*tap+.1: x["p"] += step
+                F = run(ROCKETS[n], 1, fault=f); m = (n, step, F.events, F.tap); s.assertLess(abs(F.at(DESCENT)[0]-F.tap), .5, m); s.assertLess(abs(F.get()["hmax"]-F.top), max(4, .06*F.top), m)
+    def test_lasting_pressure_jump_is_accepted(s):                       # S2: never ignore a working barometer for long
+        def f(t, tap, F, x):
+            if t > .5*tap: x["p"] += 2500
+        F = run(ROCKETS["H"], 1, fault=f); s.assertIsNotNone(F.at(DESCENT)); s.assertIsNotNone(F.at(LANDED)); s.assertTrue(F.baro_ok())
+    def test_reason_of_main(s):                                          # N2
+        for reason, name in ((R_HEIGHT, "height"), (R_FAST_DESCENT, "fast_descent")):
+            tr, tap = fly(ROCKETS["F"], 5); r = random.Random(2); F = s.pad(lambda t, x: None, F=Flight(1)); F.dual()
+            for t, h, v, f, th, rate, M in tr:
+                F.step(20+t, press(h)+r.gauss(0, 3), (0, f, 0))
+                if F.at(DROGUE): break
+            s.assertTrue(F.enter_main(20+t, reason)); s.assertEqual(F.at(MAIN)[4], name)
 
 if __name__ == "__main__": unittest.main()

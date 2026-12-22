@@ -25,6 +25,11 @@
 #define CLAMP_SPEED           200.0f
 #define CLAMP_HEIGHT          30.0f
 #define SENSOR_TIMEOUT_US     500000
+#define PAD_BARO_FAILED_US    1000000 // armed without a barometer for this long: back to PRELAUNCH
+#define IMU_SAME_ACCEL        1e-4f // far below one sensor step, only covers rounding of the average
+#define IMU_SAME_GYRO         1e-5f
+#define JUMP_PRESSURE         2000.0f // Pa between two readings: impossible below CLAMP_SPEED
+#define JUMP_SAMPLES          20 // after this many readings the new level is accepted
 
 // Launch (FL-02, FL-03)
 #define LAUNCH_SPEED    5.0f
@@ -33,6 +38,11 @@
 #define CONFIRM_HEIGHT  15.0f
 #define CONFIRM_SAMPLES 5
 #define CONFIRM_TIMEOUT 4.0f
+// Confirmation without a barometer needs one uninterrupted push that no knock can give: 0.5 s or 40 m/s
+#define THRUST_MIN_G    1.0f
+#define THRUST_SAMPLES  50
+#define THRUST_SPEED    40.0f
+#define THRUST_MAX_SAME 5 // identical IMU samples: probably frozen, so no evidence
 #define BURNOUT_DECEL   2.5f // FL-05
 #define BURNOUT_SAMPLES 10
 #define BURNOUT_LATEST  15.0f
@@ -43,6 +53,8 @@
 #define MACH_LOCK_SPEED      100.0f
 #define BARO_CONFIRM_SPEED   5.0f
 #define CONFIRM_WAIT_SAMPLES 200
+#define CONFIRM_WAIT_RESET   50 // climbing again for 0.5 s starts a new wait
+#define BARO_UNKNOWN_S       1.0f // longest time the barometer speed counts as unknown after a restart
 #define BARO_DOWN_SPEED      8.0f
 #define BARO_DOWN_SAMPLES    30
 #define BARO_DOWN_MAX_V      30.0f
@@ -57,7 +69,8 @@ static const char *const state_names[]  = { "PRELAUNCH", "ARMED", "LAUNCH", "ASC
 static const char *const reason_names[] = {
     "none",         "user",         "accel",   "height",   "false_launch",
     "decel",        "time_limit",   "relight", "velocity", "velocity_unconfirmed",
-    "baro_descent", "backup_timer", "still",   "restart"
+    "baro_descent", "backup_timer", "still",   "restart",  "fast_descent",
+    "sensor_failed"
 };
 
 const char *flight_logic_state_name(flight_state_t state)
@@ -100,7 +113,9 @@ float flight_logic_tilt_deg(const flight_logic_t *fl)
 
 flight_config_t flight_logic_default_config(void)
 {
-    return (flight_config_t){ .long_axis = 0, .launch_accel_g = 2.0f, .baro_stuck_samples = 8 };
+    return (flight_config_t){
+        .long_axis = 0, .launch_accel_g = 2.0f, .baro_stuck_samples = 8, .imu_stuck_samples = 50
+    };
 }
 
 static void reset_estimate(flight_logic_t *fl)
@@ -114,6 +129,9 @@ static void reset_estimate(flight_logic_t *fl)
     fl->saturated = fl->burnout = fl->accel_unusable = false;
     fl->n_reverse                                    = 0;
     fl->reverse_us                                   = 0;
+    fl->n_up = fl->n_pad_unsaturated = fl->n_thrust = 0;
+    fl->thrust_speed                                = 0.0f;
+    fl->pad_saturated = fl->thrust_seen             = false;
     fl->axial = fl->vertical = 0.0f;
     fl->inertial_ok          = true;
     fl->backup_timer_s       = 0.0f;
@@ -407,13 +425,13 @@ static bool go(flight_logic_t *fl, flight_state_t to, flight_reason_t reason)
     return true;
 }
 
-bool flight_logic_enter_main(flight_logic_t *fl)
+bool flight_logic_enter_main(flight_logic_t *fl, flight_reason_t reason)
 {
     if (fl->state != FLIGHT_STATE_DROGUE)
     {
         return false;
     }
-    return go(fl, FLIGHT_STATE_MAIN, FLIGHT_REASON_HEIGHT);
+    return go(fl, FLIGHT_STATE_MAIN, reason);
 }
 
 static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool baro_ok, uint64_t now)
@@ -437,6 +455,8 @@ static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool 
     fl->vi          = fl->v;
     fl->tilt_ok     = fl->attitude_ok;
     fl->inertial_ok = accel_ok;
+    fl->saturated   = fl->pad_saturated;
+    fl->pad_saturated = false;
     return go(
       fl, FLIGHT_STATE_LAUNCH, fl->n_launch_accel >= LAUNCH_SAMPLES ? FLIGHT_REASON_ACCEL : FLIGHT_REASON_HEIGHT);
 }
@@ -472,9 +492,27 @@ static bool update_burnout(flight_logic_t *fl, float axial_net, bool accel_ok, f
     return false;
 }
 
+// An uninterrupted push along the rocket, counted from before the launch detection
+static void update_thrust(flight_logic_t *fl, float axial_net, float dt)
+{
+    if (axial_net <= THRUST_MIN_G * G)
+    {
+        fl->n_thrust     = 0;
+        fl->thrust_speed = 0.0f;
+    }
+    else if (fl->same_imu < THRUST_MAX_SAME)
+    {
+        fl->n_thrust++;
+        fl->thrust_speed += axial_net * dt;
+    }
+}
+
 static flight_reason_t find_apogee(flight_logic_t *fl, bool accel_ok, bool baro_ok, float flight_s)
 {
-    if (fl->backup_timer_s > 0.0f && flight_s > fl->backup_timer_s &&
+    // Just after a restart the barometer speed is unknown, which is not the same as "not climbing"
+    bool unknown = baro_ok && fl->baro_count < FLIGHT_BARO_WINDOW && fl->resume_us != 0 &&
+                   seconds_since(fl->last_us, fl->resume_us) < BARO_UNKNOWN_S;
+    if (fl->backup_timer_s > 0.0f && flight_s > fl->backup_timer_s && !unknown &&
         !(baro_ok && fl->baro_velocity > TIMER_HOLD_CLIMB))
     {
         return FLIGHT_REASON_BACKUP_TIMER;
@@ -482,6 +520,11 @@ static flight_reason_t find_apogee(flight_logic_t *fl, bool accel_ok, bool baro_
     bool baro_down  = baro_ok && fl->baro_velocity < -BARO_DOWN_SPEED && fl->v < BARO_DOWN_MAX_V;
     fl->n_down      = fl->v < 0.0f ? fl->n_down + 1 : 0;
     fl->n_baro_down = baro_down ? fl->n_baro_down + 1 : 0;
+    fl->n_up        = fl->v > 0.0f ? fl->n_up + 1 : 0;
+    if (fl->n_up >= CONFIRM_WAIT_RESET)
+    {
+        fl->n_wait = 0;
+    }
     if (accel_ok && fl->inertial_ok && !fl->saturated && fl->vi > MACH_LOCK_SPEED)
     { // FL-18
         fl->n_wait = 0;
@@ -490,7 +533,7 @@ static flight_reason_t find_apogee(flight_logic_t *fl, bool accel_ok, bool baro_
     if (fl->n_down >= APOGEE_SAMPLES)
     { // FL-19
         fl->n_wait++;
-        if (!baro_ok || fl->baro_velocity < BARO_CONFIRM_SPEED)
+        if (!unknown && (!baro_ok || fl->baro_velocity < BARO_CONFIRM_SPEED))
         {
             return FLIGHT_REASON_VELOCITY;
         }
@@ -504,6 +547,45 @@ static flight_reason_t find_apogee(flight_logic_t *fl, bool accel_ok, bool baro_
         return FLIGHT_REASON_BARO_DESCENT;
     }
     return FLIGHT_REASON_NONE;
+}
+
+static bool baro_stuck(const flight_logic_t *fl)
+{
+    return fl->config.baro_stuck_samples > 0 && fl->same_pressure >= fl->config.baro_stuck_samples;
+}
+
+bool flight_logic_baro_ok(const flight_logic_t *fl)
+{
+    return fl->last_pressure > 0.0f && !baro_stuck(fl) && fl->last_us - fl->baro_ok_us < SENSOR_TIMEOUT_US;
+}
+
+// FL-11: a working IMU always has some noise. All six values identical for a while means it is frozen
+static void update_imu_stuck(flight_logic_t *fl, const flight_sample_t *s)
+{
+    bool same = true;
+    for (int i = 0; i < 6; i++)
+    {
+        float value = i < 3 ? s->accel[i] : s->gyro[i - 3];
+        same &= fabsf(value - fl->last_imu[i]) <= (i < 3 ? IMU_SAME_ACCEL : IMU_SAME_GYRO);
+        fl->last_imu[i] = value;
+    }
+    fl->same_imu = same && fl->config.imu_stuck_samples > 0 ? fl->same_imu + 1 : 0;
+}
+
+// A barometer that resets in flight can give wrong readings for a moment. Skip a sudden jump, but not for long:
+// if the new level stays, it is used
+static bool pressure_jumped(flight_logic_t *fl, float pressure, uint64_t now)
+{
+    bool jump = in_flight(fl) && fl->v < CLAMP_SPEED && fl->good_pressure > 0.0f &&
+                now - fl->baro_ok_us < SENSOR_TIMEOUT_US && fabsf(pressure - fl->good_pressure) > JUMP_PRESSURE;
+    fl->n_jump = jump ? fl->n_jump + 1 : 0;
+    if (jump && fl->n_jump <= JUMP_SAMPLES)
+    {
+        return true;
+    }
+    fl->n_jump        = 0;
+    fl->good_pressure = pressure;
+    return false;
 }
 
 bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
@@ -524,7 +606,7 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
     { // FL-11: a sensor that keeps repeating one value has failed
         fl->same_pressure = s->pressure == fl->last_pressure ? fl->same_pressure + 1 : 0;
         fl->last_pressure = s->pressure;
-        if (fl->config.baro_stuck_samples > 0 && fl->same_pressure >= fl->config.baro_stuck_samples)
+        if (baro_stuck(fl) || pressure_jumped(fl, s->pressure, s->time_us))
         {
             baro_now = false;
         }
@@ -533,14 +615,28 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
             fl->baro_ok_us = s->time_us;
         }
     }
+    if (accel_now && gyro_now)
+    {
+        update_imu_stuck(fl, s);
+    }
+    bool frozen = fl->config.imu_stuck_samples > 0 && fl->same_imu >= fl->config.imu_stuck_samples;
+    if (frozen)
+    {
+        accel_now = gyro_now = false;
+    }
     if (accel_now)
     {
         fl->accel_ok_us = s->time_us;
     }
-    bool stuck    = fl->config.baro_stuck_samples > 0 && fl->same_pressure >= fl->config.baro_stuck_samples;
-    bool baro_ok  = !stuck && s->time_us - fl->baro_ok_us < SENSOR_TIMEOUT_US && fl->ground_pressure > 0.0f;
-    bool accel_ok = s->time_us - fl->accel_ok_us < SENSOR_TIMEOUT_US && fl->attitude_ok && !fl->accel_unusable;
+    bool baro_ok  = flight_logic_baro_ok(fl) && fl->ground_pressure > 0.0f;
+    bool accel_ok = !frozen && s->time_us - fl->accel_ok_us < SENSOR_TIMEOUT_US && fl->attitude_ok &&
+                    !fl->accel_unusable;
 
+    if (fl->state == FLIGHT_STATE_ARMED && s->time_us - fl->baro_ok_us >= PAD_BARO_FAILED_US)
+    { // Without a barometer the height drifts, and a knock could then look like a flight
+        reset_estimate(fl);
+        return go(fl, FLIGHT_STATE_PRELAUNCH, FLIGHT_REASON_SENSOR_FAILED);
+    }
     if (fl->state <= FLIGHT_STATE_ARMED)
     {
         flight_sample_t checked = *s;
@@ -585,14 +681,26 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
             float sum    = s->accel[0] * fl->up[0] + s->accel[1] * fl->up[1] + s->accel[2] * fl->up[2];
             fl->vertical = sum * fl->accel_scale - G - fl->bias;
         }
-        // Only while armed or under thrust: an ejection shock must not cancel the checks
-        fl->saturated |= s->accel_saturated && fl->state >= FLIGHT_STATE_ARMED && !fl->burnout;
+        // Only under thrust: an ejection shock must not cancel the checks
+        fl->saturated |= s->accel_saturated && in_flight(fl) && !fl->burnout;
+        if (fl->state == FLIGHT_STATE_ARMED)
+        { // Kept while the push goes on, in either direction (the board may be reversed), so it counts when this
+            // becomes a launch. A knock is forgotten after 50 ms
+            bool push             = s->accel_saturated || fabsf(fl->vertical) > fl->config.launch_accel_g * G;
+            fl->n_pad_unsaturated = push ? 0 : fl->n_pad_unsaturated + 1;
+            fl->pad_saturated =
+              s->accel_saturated || (fl->pad_saturated && fl->n_pad_unsaturated < LAUNCH_SAMPLES);
+        }
         fl->axial = axial;
+        if (fl->state == FLIGHT_STATE_ARMED || fl->state == FLIGHT_STATE_LAUNCH)
+        {
+            update_thrust(fl, axial - G, dt);
+        }
     } // A short gap keeps the last value, so one missed reading changes nothing
     float a = fl->vertical;
     if (accel_ok)
     {
-        noise = fl->saturated && !fl->burnout ? ACCEL_NOISE_SATURATED : ACCEL_NOISE;
+        noise = (fl->saturated || fl->pad_saturated) && !fl->burnout ? ACCEL_NOISE_SATURATED : ACCEL_NOISE;
     }
     if (fl->state >= FLIGHT_STATE_DESCENT)
     { // Swinging under a parachute (DROGUE and MAIN too): the barometer only
@@ -627,8 +735,11 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
         {
             return true;
         }
+        fl->thrust_seen |= fl->n_thrust >= THRUST_SAMPLES || fl->thrust_speed > THRUST_SPEED;
         fl->n_confirm =
-          fl->h > CONFIRM_HEIGHT && (!baro_ok || fl->baro_height > CONFIRM_HEIGHT / 2) ? fl->n_confirm + 1 : 0;
+          fl->h > CONFIRM_HEIGHT && (baro_ok ? fl->baro_height > CONFIRM_HEIGHT / 2 : fl->thrust_seen)
+            ? fl->n_confirm + 1
+            : 0;
         if (fl->n_confirm >= CONFIRM_SAMPLES)
         {
             return go(fl, FLIGHT_STATE_ASCENT, FLIGHT_REASON_HEIGHT);
@@ -689,7 +800,9 @@ bool flight_logic_resume(flight_logic_t *fl, uint64_t now_us, float outage_s)
     fl->last_us = fl->accel_ok_us = fl->baro_ok_us = now_us;
     fl->baro_count = fl->baro_index = 0;
     fl->baro_velocity               = 0.0f;
-    fl->same_pressure               = 0;
+    fl->same_pressure = fl->same_imu = fl->n_jump = fl->n_up = 0;
+    fl->good_pressure                             = 0.0f;
+    fl->resume_us                                 = now_us;
     fl->n_down = fl->n_baro_down = fl->n_wait = fl->n_burnout = fl->n_relight = fl->n_confirm = 0;
     fl->land_count = fl->land_n = 0;
     fl->land_sum                = 0.0f;
