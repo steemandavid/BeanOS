@@ -5,8 +5,8 @@ per-channel decisions (ACT-01 to ACT-04, ACT-09) are PC tests over the real C, a
 flight task now derives the drogue and the main from the per-channel `act` config instead
 of the removed `flight.recovery` fields. The device and the bench simulation both build
 clean. The free actions, the backup and the servos are decided on the PC but not yet carried
-out by the flight task (the next increment); the bench flights themselves are not run,
-because no SkyBean is connected.
+out by the flight task (the next increment). The normal build runs on the device since 2026-12-23
+(start-up check below); the bench flights themselves are not run yet.
 
 | Requirement | What is tested now | Result |
 |---|---|---|
@@ -27,9 +27,22 @@ two-slot model changed.
 Not tested yet, and why: the free actions, the backup and the servos are decided on the PC
 but not carried out by the flight task yet (the next increment adds the generic fire-channel
 path for the backup and the free actions on P0 to P3, and the servo glue; the servo pin drive
-stays gated off until O2 and O15 are measured). The bench flights need a SkyBean over USB and
-none is connected. The decision logic is on the PC (314 pass; the 15 page tests run in CI,
+stays gated off until O2 and O15 are measured). The bench flights have not
+been run on the device yet. The decision logic is on the PC (314 pass; the 15 page tests run in CI,
 they need a browser), and both builds are clean.
+
+## Start-up check on the device (2026-12-23)
+
+Normal build `c460793` (IDF 6.0.1, not the simulation), flashed over USB. All four parts verified.
+
+| Checked | Result |
+|---|---|
+| Start | No errors; external flash, BMP390 and BMI088 found, web page up, home network joined |
+| Status | PRELAUNCH, disarmed, ready; "more than 20 degrees from vertical" |
+| Existing settings file | Version 4 is live, the new settings are at their defaults and are listed in `config_warnings` |
+| Outputs | P0 to P3, S0 and S1 all `off`; `auto_arm_on_boot` and `auto_arm_pyros` false |
+
+Not tested: arming, any pyro output, a simulated flight, running on the battery.
 
 ## The bench simulation
 
