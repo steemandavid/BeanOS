@@ -109,6 +109,27 @@ int act_find(const act_t *a, act_fn_t fn)
     return -1;
 }
 
+act_deploy_t act_deploy(const act_cfg_t cfgs[ACT_CHANNELS])
+{
+    act_deploy_t d = { .has_pyros = false, .dual = false, .drogue_ch = -1, .main_ch = -1, .backup_ch = -1 };
+    if (cfgs == NULL)
+        return d;
+    for (int i = 0; i < ACT_CHANNELS; i++)
+    {
+        if (!act_is_pyro((act_channel_t)i))
+            continue; // a parachute needs a pyro charge (ACT-01): recovery lives on P0..P3
+        if (cfgs[i].fn == ACT_FN_DROGUE && d.drogue_ch < 0)
+            d.drogue_ch = i;
+        else if (cfgs[i].fn == ACT_FN_MAIN && d.main_ch < 0)
+            d.main_ch = i;
+        else if (cfgs[i].fn == ACT_FN_BACKUP && d.backup_ch < 0)
+            d.backup_ch = i;
+    }
+    d.has_pyros = d.drogue_ch >= 0; // a pyro flight is built on the apogee (drogue) slot
+    d.dual      = d.has_pyros && d.main_ch >= 0; // the main follows the drogue (FL-08)
+    return d;
+}
+
 // ---------------------------------------------------------------------------
 // The decision session
 // ---------------------------------------------------------------------------

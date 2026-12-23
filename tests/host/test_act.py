@@ -316,5 +316,74 @@ class ActFindAndStatus(unittest.TestCase):
             self.assertFalse(L.act_is_pyro(ch))
 
 
+class Act01Deploy(unittest.TestCase):
+    """ACT-01 (V5 part 4): the six channel configs name the drogue (apogee slot),
+    the main (which follows the drogue, FL-08) and the backup; the glue maps this
+    onto the drogue/main slots instead of the old flight.recovery fields."""
+
+    def test_all_off_is_a_logger(self):
+        d = deploy(cfg6(FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        self.assertFalse(d.has_pyros)
+        self.assertFalse(d.dual)
+        self.assertEqual((d.drogue_ch, d.main_ch, d.backup_ch), (-1, -1, -1))
+
+    def test_drogue_alone_is_a_single_deploy(self):
+        d = deploy(cfg6(FN_OFF, FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        self.assertTrue(d.has_pyros)
+        self.assertFalse(d.dual)
+        self.assertEqual((d.drogue_ch, d.main_ch), (CH_P1, -1))
+
+    def test_drogue_and_main_is_dual(self):
+        d = deploy(cfg6(FN_DROGUE, FN_MAIN, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        self.assertTrue(d.has_pyros)
+        self.assertTrue(d.dual)
+        self.assertEqual((d.drogue_ch, d.main_ch), (CH_P0, CH_P1))
+
+    def test_channels_are_not_positional(self):
+        # Drogue on P3, main on P1: the glue must find them by function, not slot.
+        d = deploy(cfg6(FN_OFF, FN_MAIN, FN_OFF, FN_DROGUE, FN_OFF, FN_OFF))
+        self.assertTrue(d.dual)
+        self.assertEqual((d.drogue_ch, d.main_ch), (CH_P3, CH_P1))
+
+    def test_main_without_a_drogue_is_not_a_deploy(self):
+        # The main follows the drogue (FL-08): alone it is not a pyro flight.
+        d = deploy(cfg6(FN_MAIN, FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        self.assertFalse(d.has_pyros)
+        self.assertFalse(d.dual)
+        self.assertEqual(d.drogue_ch, -1)
+
+    def test_backup_channel_is_found(self):
+        d = deploy(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
+        self.assertTrue(d.dual)
+        self.assertEqual(d.backup_ch, CH_P2)
+
+    def test_first_channel_wins(self):
+        # Two channels cannot both be the drogue in a valid config, but the first
+        # is picked anyway rather than a guess.
+        d = deploy(cfg6(FN_DROGUE, FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        self.assertEqual(d.drogue_ch, CH_P0)
+
+    def test_free_actions_are_not_pyros(self):
+        d = deploy(cfg6(FN_FREE, FN_FREE, FN_OFF, FN_OFF, FN_FREE, FN_FREE))
+        self.assertFalse(d.has_pyros)
+        self.assertEqual((d.drogue_ch, d.main_ch, d.backup_ch), (-1, -1, -1))
+
+    def test_a_recovery_function_on_a_servo_is_ignored(self):
+        # A parachute needs a pyro charge (ACT-01): a recovery function that some
+        # how landed on a servo channel must not arm a pyro slot.
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_S0] = mkcfg(fn=FN_DROGUE)
+        cfgs[CH_S1] = mkcfg(fn=FN_MAIN)
+        d = deploy(cfgs)
+        self.assertFalse(d.has_pyros)
+        self.assertEqual((d.drogue_ch, d.main_ch), (-1, -1))
+
+    def test_null_is_a_logger(self):
+        L = build()
+        d = L.act_deploy(None)
+        self.assertFalse(d.has_pyros)
+        self.assertEqual((d.drogue_ch, d.main_ch, d.backup_ch), (-1, -1, -1))
+
+
 if __name__ == "__main__":
     unittest.main()

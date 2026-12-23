@@ -172,6 +172,25 @@ bool act_cfgs_ok(const act_cfg_t cfgs[ACT_CHANNELS]);
 // drogue/main/backup channel with this instead of separate config fields).
 int act_find(const act_t *a, act_fn_t fn);
 
+// The recovery deploy the six channel configs describe (ACT-01): which pyro channel
+// is the drogue (the apogee slot), which is the main, and which is the backup. The
+// glue maps this onto the drogue and main slots instead of separate config fields
+// (V5 part 4). A parachute needs a pyro charge, so a recovery function on a servo
+// channel is ignored here even if it slipped past the config validation (ACT-01).
+// A main without a drogue is not a deploy: the main follows the drogue (FL-08), so
+// it is not a pyro flight and nothing arms (safe).
+typedef struct
+{
+    bool has_pyros;
+    bool dual; // a drogue and a main
+    int drogue_ch; // first ACT_FN_DROGUE pyro channel, or -1
+    int main_ch; // first ACT_FN_MAIN pyro channel, or -1
+    int backup_ch; // first ACT_FN_BACKUP pyro channel, or -1
+} act_deploy_t;
+
+// NULL cfgs are all OFF (no pyro).
+act_deploy_t act_deploy(const act_cfg_t cfgs[ACT_CHANNELS]);
+
 // True for a pyro channel (P0..P3); S0/S1 are servos.
 bool act_is_pyro(act_channel_t ch);
 

@@ -9,6 +9,7 @@
 #include "bean_imu.h"
 #include "bean_signals.h"
 #include "bean_storage.h"
+#include "act_logic.h"
 #include "driver/gptimer.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -205,6 +206,68 @@ bool bean_flight_interrupted(void)
 
 /* ---------- settings and status ---------- */
 
+// V5 (ACT-01/ACT-02): the "act" group names a function, trigger, delay and minimum
+// altitude per channel. Map the stored value strings to the act layer's enums; an
+// unknown or missing value is OFF (safe) so a value that slipped past config_rules
+// can never name a channel it does not mean.
+static act_fn_t act_fn_of(const cJSON *item)
+{
+    if (cJSON_IsString(item))
+    {
+        const char *s = item->valuestring;
+        if (strcmp(s, "drogue") == 0)
+            return ACT_FN_DROGUE;
+        if (strcmp(s, "main") == 0)
+            return ACT_FN_MAIN;
+        if (strcmp(s, "backup") == 0)
+            return ACT_FN_BACKUP;
+        if (strcmp(s, "free") == 0)
+            return ACT_FN_FREE;
+    }
+    return ACT_FN_OFF;
+}
+
+static act_trigger_t act_trig_of(const cJSON *item)
+{
+    if (cJSON_IsString(item))
+    {
+        const char *s = item->valuestring;
+        if (strcmp(s, "burnout") == 0)
+            return ACT_TRIG_BURNOUT;
+        if (strcmp(s, "apogee") == 0)
+            return ACT_TRIG_APOGEE;
+        if (strcmp(s, "altitude_up") == 0)
+            return ACT_TRIG_ALT_UP;
+        if (strcmp(s, "altitude_down") == 0)
+            return ACT_TRIG_ALT_DOWN;
+        if (strcmp(s, "landing") == 0)
+            return ACT_TRIG_LANDED;
+    }
+    return ACT_TRIG_START;
+}
+
+// The six channel configs from the "act" group (V5 part 4). act_deploy needs only the
+// function; the trigger, delay and minimum altitude are stored too, for the free
+// actions and servos of the next increment. A missing group or channel is OFF (safe).
+static void act_cfgs_from_store(act_cfg_t *cfgs)
+{
+    static const char *chans[ACT_CHANNELS] = { "p0", "p1", "p2", "p3", "s0", "s1" };
+    const cJSON *act                       = cJSON_GetObjectItem(config_store_get(), "act");
+    for (int i = 0; i < ACT_CHANNELS; i++)
+    {
+        cfgs[i]            = (act_cfg_t){ ACT_FN_OFF, ACT_TRIG_START, 0, 0.0f };
+        const cJSON *ch    = cJSON_GetObjectItem(act, chans[i]);
+        cfgs[i].fn         = act_fn_of(cJSON_GetObjectItem(ch, "function"));
+        cfgs[i].trig       = act_trig_of(cJSON_GetObjectItem(ch, "trigger"));
+        const cJSON *delay = cJSON_GetObjectItem(ch, "delay_s");
+        if (cJSON_IsNumber(delay) && delay->valueint >= 0 && delay->valueint <= 60)
+            cfgs[i].delay_ms = (uint32_t)delay->valueint * 1000u;
+        const cJSON *alt = cJSON_GetObjectItem(ch, "min_altitude_m");
+        if (cJSON_IsNumber(alt) && alt->valuedouble >= 0.0 && alt->valuedouble <= 1000.0)
+            cfgs[i].min_alt_m = (float)alt->valuedouble;
+    }
+}
+
 void bean_flight_load_settings(void)
 {
     settings_t s = {
@@ -228,28 +291,23 @@ void bean_flight_load_settings(void)
     }
     s.auto_arm = cJSON_IsTrue(cJSON_GetObjectItem(section, "auto_arm_on_boot"));
 
-    // V3 pyro / recovery settings. Clamped here as well as by config_rules, so a value that
-    // somehow slips through can never drive an unknown pin or an out-of-range pulse.
-    const cJSON *recovery = cJSON_GetObjectItem(section, "recovery");
-    s.recovery_single     = cJSON_IsString(recovery) && strcmp(recovery->valuestring, "single") == 0;
-    item                  = cJSON_GetObjectItem(section, "apogee_channel");
-    if (cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint < PYRO_CHANNELS)
-    {
-        s.apogee_channel = item->valueint;
-    }
-    s.recovery_dual   = cJSON_IsString(recovery) && strcmp(recovery->valuestring, "dual") == 0;
-    s.main_altitude_m = PYRO_DUAL_MAIN_ALT_DEFAULT_M;
-    item              = cJSON_GetObjectItem(section, "main_altitude_m");
+    // V5 (ACT-01): the drogue and main channels come from the per-channel "act" group,
+    // not the old flight.recovery fields (removed in config version 4). The drogue is
+    // the apogee slot and the main follows it (FL-08), so a pyro flight needs a drogue;
+    // a main without one is not a deploy and nothing arms (safe).
+    act_cfg_t act_cfgs[ACT_CHANNELS];
+    act_cfgs_from_store(act_cfgs);
+    act_deploy_t deploy = act_deploy(act_cfgs);
+    s.recovery_single   = deploy.has_pyros && !deploy.dual;
+    s.recovery_dual     = deploy.dual;
+    s.apogee_channel    = deploy.drogue_ch; // -1 only when !has_pyros, then never used
+    s.main_channel      = deploy.main_ch; // -1 only when !dual, then never used
+    s.main_altitude_m   = PYRO_DUAL_MAIN_ALT_DEFAULT_M;
+    item                = cJSON_GetObjectItem(section, "main_altitude_m");
     if (cJSON_IsNumber(item) && item->valuedouble >= PYRO_DUAL_MAIN_ALT_MIN_M &&
         item->valuedouble <= PYRO_DUAL_MAIN_ALT_MAX_M)
     {
         s.main_altitude_m = (float)item->valuedouble;
-    }
-    s.main_channel = 1; // the FSD default; config_rules keeps it different from the apogee channel
-    item           = cJSON_GetObjectItem(section, "main_channel");
-    if (cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint < PYRO_CHANNELS)
-    {
-        s.main_channel = item->valueint;
     }
     s.fl17 = cJSON_IsTrue(cJSON_GetObjectItem(section, "fl17")); // FL-17 (FSD 265): default off
     item   = cJSON_GetObjectItem(section, "pulse_ms");

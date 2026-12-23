@@ -77,6 +77,16 @@ class Act(ctypes.Structure):
     ]
 
 
+class Deploy(ctypes.Structure):
+    _fields_ = [
+        ("has_pyros", ctypes.c_bool),
+        ("dual", ctypes.c_bool),
+        ("drogue_ch", ctypes.c_int),
+        ("main_ch", ctypes.c_int),
+        ("backup_ch", ctypes.c_int),
+    ]
+
+
 def build():
     """Compile act_logic.c once and return the module."""
     global _lib
@@ -112,6 +122,8 @@ def build():
     L.act_cfgs_ok.restype = ctypes.c_bool
     L.act_find.argtypes = [ctypes.POINTER(Act), ctypes.c_int]
     L.act_find.restype = ctypes.c_int
+    L.act_deploy.argtypes = [ctypes.POINTER(Cfg * 6)]
+    L.act_deploy.restype = Deploy
     L.act_is_pyro.argtypes = [ctypes.c_int]
     L.act_is_pyro.restype = ctypes.c_bool
     L.act_cfg_of.argtypes = [ctypes.POINTER(Act), ctypes.c_int]
@@ -142,6 +154,12 @@ def macts(cfgs):
     assert len(cfgs) == 6
     arr = (Cfg * 6)(*cfgs)
     return arr
+
+
+def deploy(cfgs):
+    """The drogue/main/backup channels the six configs name (ACT-01, V5 part 4)."""
+    L = build()
+    return L.act_deploy(macts(cfgs))
 
 
 class ActCtl:
