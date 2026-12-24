@@ -3,7 +3,8 @@
 // pyro_logic.c already decides, purely and PC-tested, whether a channel may fire.
 // This file is the only code in the image that touches a pyro pin, and it does the
 // driving from exactly one dedicated task, so:
-//   * only one channel is ever active at a time (SAF-04) — guarded by a mutex;
+//   * only one channel is ever active at a time (SAF-04) — one task drives every pulse, one
+//     request after another, so a second pulse can only start when the last one ended;
 //   * the pulse always stops after the set duration even if the flight task hangs
 //     (SAF-04) — the fire task runs one priority above the flight task and simply
 //     drives the line back low;
@@ -25,7 +26,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 const static char *TAG = "bean_pyro";
@@ -35,21 +35,20 @@ const static char *TAG = "bean_pyro";
 #define PYRO_FIRE_TASK_PRIORITY 21
 #define PYRO_FIRE_TASK_CORE     1
 
-// The four channels, low-to-high P0..P3. P0 is the V3 parachute channel.
+// The four channels, low-to-high P0..P3.
 // Device-only: the sim build never touches a pin (it records the request).
 #ifndef BEAN_PYRO_SIM
 static const gpio_num_t pyro_pins[PYRO_CHANNELS] = { PIN_PYRO_0, PIN_PYRO_1, PIN_PYRO_2, PIN_PYRO_3 };
 #endif
 
-// Two armed slots: the drogue (V3 path, fires at the apogee) and, for a dual deploy
-// (V4), the main parachute, which fires on the altitude decision below it. Each slot
-// has its own SAF-04 "fired in this session" latch and its own armed channel.
-static pyro_logic_t py;
-static pyro_logic_t py_main;
-static SemaphoreHandle_t fire_mutex; // one channel at a time (SAF-04)
-static QueueHandle_t fire_queue; // fire requests, depth PYRO_CHANNELS
+// V5 (FSD 13.1): one slot per pyro channel, named by its channel number. The drogue (V3 path, fires
+// at the apogee), the main parachute of a dual deploy (V4, on the altitude decision below it), the
+// back-up and the free actions each use the slot of their own channel. Every slot has its own
+// SAF-04 "fired in this session" latch. A channel has one function, so it never needs two slots.
+static pyro_set_t slots;
+static QueueHandle_t fire_queue; // fire requests, depth PYRO_CHANNELS: at most one per channel
 static TaskHandle_t fire_task_handle;
-static portMUX_TYPE slot_lock = portMUX_INITIALIZER_UNLOCKED; // both slots and their results
+static portMUX_TYPE slot_lock = portMUX_INITIALIZER_UNLOCKED; // the slots and their results
 static bool pyro_ready        = false; // false until init succeeded; SAFE if false
 
 typedef struct
@@ -57,29 +56,29 @@ typedef struct
     int channel;
     int pulse_ms;
     pyro_fire_t fire; // delay (apogee_lock_s / apogee_delay_s) and session
-    bool main_slot;
 } pyro_request_t;
 
-// What became of the last request of each slot, for the flight task
+// What became of the last request of each channel, for the flight task
 typedef struct
 {
     pyro_reason_t reason;
     uint64_t at_us;
 } pyro_result_t;
-static pyro_result_t results[2] = { { .reason = PYRO_NOT_ARMED }, { .reason = PYRO_NOT_ARMED } }; // drogue, main
+#define NO_REQUEST { .reason = PYRO_NOT_ARMED }
+static pyro_result_t results[PYRO_CHANNELS] = { NO_REQUEST, NO_REQUEST, NO_REQUEST, NO_REQUEST };
 
-// Copy of both slots for a reset in flight (FL-12). Written in turn, so a reset during a write leaves the previous
+// Copy of every slot for a reset in flight (FL-12). Written in turn, so a reset during a write leaves the previous
 // one. RTC memory keeps its content over a reset, not over a power loss
 typedef struct
 {
     uint32_t crc;
     uint32_t count;
-    pyro_logic_t slot[2]; // drogue, main
-    uint64_t fired_rtc_us[2];
+    pyro_set_t slots; // one slot per pyro channel
+    uint64_t fired_rtc_us[PYRO_CHANNELS];
 } kept_t;
 RTC_NOINIT_ATTR static kept_t kept[2];
 static uint32_t kept_count;
-static uint64_t fired_rtc_us[2];
+static uint64_t fired_rtc_us[PYRO_CHANNELS];
 
 static uint32_t kept_crc(const kept_t *k)
 {
@@ -93,10 +92,11 @@ static void keep_slots(void)
     kept_t *k = &kept[++kept_count & 1];
     memset(k, 0, sizeof(*k)); // padding too, for the CRC
     k->count           = kept_count;
-    k->slot[0]         = py;
-    k->slot[1]         = py_main;
+    k->slots           = slots;
     k->fired_rtc_us[0] = fired_rtc_us[0];
     k->fired_rtc_us[1] = fired_rtc_us[1];
+    k->fired_rtc_us[2] = fired_rtc_us[2];
+    k->fired_rtc_us[3] = fired_rtc_us[3];
     k->crc             = kept_crc(k);
 }
 
@@ -145,11 +145,10 @@ static void fire_task(void *arg)
         if (req.channel < 0 || req.channel >= PYRO_CHANNELS)
             continue; // never drive an unknown pin (SAF-01)
 
-        // One channel at a time (SAF-04). Held for the whole delay plus pulse.
-        if (xSemaphoreTake(fire_mutex, portMAX_DELAY) != pdPASS)
-            continue;
+        // One channel at a time (SAF-04): this task handles one request at a time, for the whole
+        // delay plus pulse, so a second pulse can only start after the last one has ended.
         // Disarm and landing are checked every tick until the pulse starts
-        pyro_logic_t *slot = req.main_slot ? &py_main : &py;
+        pyro_logic_t *slot = &slots.ch[req.channel];
         pyro_reason_t reason;
         while (1)
         {
@@ -159,12 +158,12 @@ static void fire_task(void *arg)
             reason = pyro_fire_step(&req.fire, slot, bench, now);
             if (reason == PYRO_FIRED)
             {
-                fired_rtc_us[req.main_slot] = rtc;
+                fired_rtc_us[req.channel] = rtc;
                 keep_slots();
             }
             if (reason != PYRO_PENDING && reason != PYRO_CANCELLED)
             { // a cancelled request was already reported by the disarm
-                results[req.main_slot] = (pyro_result_t){ .reason = reason, .at_us = now };
+                results[req.channel] = (pyro_result_t){ .reason = reason, .at_us = now };
             }
             taskEXIT_CRITICAL(&slot_lock);
             if (reason != PYRO_PENDING)
@@ -181,19 +180,16 @@ static void fire_task(void *arg)
             pyro_drive(req.channel, req.pulse_ms);
 #endif
         }
-        xSemaphoreGive(fire_mutex);
     }
 }
 
 esp_err_t bean_pyro_init(void)
 {
-    pyro_logic_init(&py);
-    pyro_logic_init(&py_main);
-    fire_mutex = xSemaphoreCreateMutex();
+    pyro_set_init(&slots);
     fire_queue = xQueueCreate(PYRO_CHANNELS, sizeof(pyro_request_t));
-    if (fire_mutex == NULL || fire_queue == NULL)
+    if (fire_queue == NULL)
     {
-        ESP_LOGE(TAG, "Mutex or queue create failed; pyro stays SAFE (SAF-02)");
+        ESP_LOGE(TAG, "Queue create failed; pyro stays SAFE (SAF-02)");
         return ESP_FAIL;
     }
     if (xTaskCreatePinnedToCore(
@@ -203,8 +199,6 @@ esp_err_t bean_pyro_init(void)
         ESP_LOGE(TAG, "Fire task create failed; pyro stays SAFE (SAF-02)");
         vQueueDelete(fire_queue);
         fire_queue = NULL;
-        vSemaphoreDelete(fire_mutex);
-        fire_mutex = NULL;
         return ESP_FAIL;
     }
     pyro_ready = true;
@@ -228,13 +222,13 @@ bool bean_pyro_resume(bool in_flight, float outage_s)
     }
     if (best != NULL)
     {
-        kept_count            = best->count;
-        pyro_logic_t *slots[] = { &py, &py_main };
-        for (int i = 0; i < 2; i++)
+        kept_count = best->count;
+        for (int i = 0; i < PYRO_CHANNELS; i++)
         {
-            pyro_logic_resume(slots[i], &best->slot[i], outage_s);
-            armed |= slots[i]->armed;
-            if (slots[i]->fired)
+            pyro_logic_t *slot = &slots.ch[i];
+            pyro_logic_resume(slot, &best->slots.ch[i], outage_s);
+            armed |= slot->armed;
+            if (slot->fired)
             {
                 fired_rtc_us[i] = best->fired_rtc_us[i];
                 uint64_t ago    = rtc >= fired_rtc_us[i] ? rtc - fired_rtc_us[i] : 0;
@@ -251,24 +245,23 @@ bool bean_pyro_resume(bool in_flight, float outage_s)
     return armed;
 }
 
-bool bean_pyro_can_arm(bool dual, int channel, int main_channel, int pulse_ms)
+bool bean_pyro_can_arm(const bool used[PYRO_CHANNELS], int pulse_ms)
 {
     if (!pyro_ready)
         return false;
     taskENTER_CRITICAL(&slot_lock);
-    bool ok = pyro_flight_can_arm(&py, &py_main, dual, channel, main_channel, pulse_ms);
+    bool ok = pyro_set_can_arm(&slots, used, pulse_ms);
     taskEXIT_CRITICAL(&slot_lock);
     return ok;
 }
 
-// Both slots of a flight, or none: a dual deploy never flies with only one of them armed.
-bool bean_pyro_arm_flight(bool dual, int channel, int main_channel, int pulse_ms)
+// Every channel this flight needs, or none: a dual deploy never flies with only one of them armed
+bool bean_pyro_arm_flight(const bool used[PYRO_CHANNELS], int pulse_ms)
 {
     if (!pyro_ready)
         return false;
     taskENTER_CRITICAL(&slot_lock);
-    bool ok = pyro_flight_can_arm(&py, &py_main, dual, channel, main_channel, pulse_ms) &&
-              pyro_logic_arm(&py, channel, pulse_ms) && (!dual || pyro_logic_arm(&py_main, main_channel, pulse_ms));
+    bool ok = pyro_set_arm(&slots, used, pulse_ms);
     keep_slots();
     taskEXIT_CRITICAL(&slot_lock);
     return ok;
@@ -279,9 +272,8 @@ void bean_pyro_disarm(void)
     if (!pyro_ready)
         return;
     taskENTER_CRITICAL(&slot_lock);
-    pyro_logic_disarm(&py);
-    pyro_logic_disarm(&py_main);
-    for (int i = 0; i < 2; i++)
+    pyro_set_disarm(&slots);
+    for (int i = 0; i < PYRO_CHANNELS; i++)
     {
         if (results[i].reason == PYRO_PENDING)
             results[i].reason = PYRO_CANCELLED;
@@ -291,66 +283,96 @@ void bean_pyro_disarm(void)
 }
 
 // Non-blocking: never stall the flight. The fire task does the waiting and the latch.
-static pyro_reason_t request_fire(bool main_slot, bool recovery_set, uint32_t delay_ms)
+static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_gate, uint32_t delay_ms)
 {
-    if (!pyro_ready)
-        return PYRO_NOT_ARMED;
+    if (!pyro_ready || channel < 0 || channel >= PYRO_CHANNELS)
+        return PYRO_BAD_CONFIG;
     const pyro_context_t ctx = {
         .recovery_set     = recovery_set,
-        .flight_confirmed = true, // the flight only calls this after a confirmed apogee
-        .at_apogee        = !main_slot,
+        .flight_confirmed = true, // the flight only calls this in a confirmed flight
+        .at_apogee        = apogee_gate,
     };
-    pyro_logic_t *slot = main_slot ? &py_main : &py;
-    pyro_request_t req = { .main_slot = main_slot };
+    pyro_request_t req = { .channel = channel };
     uint64_t now       = (uint64_t)esp_timer_get_time();
     taskENTER_CRITICAL(&slot_lock);
-    pyro_reason_t reason = pyro_fire_request(&req.fire, slot, &ctx, main_slot, now, delay_ms);
-    req.channel          = slot->channel;
-    req.pulse_ms         = slot->pulse_ms;
-    if (reason == PYRO_PENDING)
-        results[main_slot].reason = PYRO_PENDING; // before the queue: the fire task preempts this one
+    pyro_reason_t reason;
+    if (results[channel].reason == PYRO_PENDING)
+    {
+        reason = PYRO_BUSY; // a request of this channel is already on its way: never two pulses (SAF-04)
+    }
+    else
+    {
+        pyro_logic_t *slot = &slots.ch[channel];
+        reason             = pyro_fire_request(&req.fire, slot, &ctx, apogee_gate, now, delay_ms);
+        req.pulse_ms       = slot->pulse_ms;
+        if (reason == PYRO_PENDING)
+            results[channel].reason = PYRO_PENDING; // before the queue: the fire task preempts this one
+    }
     taskEXIT_CRITICAL(&slot_lock);
     if (reason == PYRO_PENDING && xQueueSend(fire_queue, &req, 0) != pdPASS)
+    {
+        taskENTER_CRITICAL(&slot_lock);
+        if (results[channel].reason == PYRO_PENDING) // the flight task asks again
+            results[channel].reason = PYRO_BUSY;
+        taskEXIT_CRITICAL(&slot_lock);
         return PYRO_BUSY;
+    }
     return reason;
 }
 
-pyro_reason_t bean_pyro_on_apogee(bool recovery_set, uint32_t delay_ms)
+pyro_reason_t bean_pyro_on_apogee(int channel, bool recovery_set, uint32_t delay_ms)
 {
-    return request_fire(false, recovery_set, delay_ms);
+    // The drogue (or the only parachute) fires at the confirmed apogee (SAF-03)
+    return request_fire(channel, recovery_set, true, delay_ms);
 }
 
-pyro_reason_t bean_pyro_on_main(bool dual_set, uint32_t delay_ms)
+pyro_reason_t bean_pyro_on_main(int channel, bool dual_set, uint32_t delay_ms)
 {
-    return request_fire(true, dual_set, delay_ms);
+    // The main parachute fires on its altitude decision: the apogee gate does not apply
+    return request_fire(channel, dual_set, false, delay_ms);
 }
 
-pyro_reason_t bean_pyro_result(bool main_slot, uint64_t *at_us)
+pyro_reason_t bean_pyro_fire(int channel, bool recovery_set, uint32_t delay_ms)
 {
+    // V5 (FSD 13.1): the back-up of a failed recovery (ACT-04) and a free action on a pyro channel
+    // (ACT-02, ACT-03). The flight decided the moment, so there is no phase gate here; every other
+    // SAF gate is the same as for a parachute: recovery set, armed, confirmed, not fired before.
+    return request_fire(channel, recovery_set, false, delay_ms);
+}
+
+pyro_reason_t bean_pyro_result(int channel, uint64_t *at_us)
+{
+    if (channel < 0 || channel >= PYRO_CHANNELS)
+        return PYRO_BAD_CONFIG;
     taskENTER_CRITICAL(&slot_lock);
-    pyro_result_t r = results[main_slot];
+    pyro_result_t r = results[channel];
     taskEXIT_CRITICAL(&slot_lock);
     if (at_us != NULL)
         *at_us = r.at_us;
     return r.reason;
 }
 
+pyro_state_t bean_pyro_channel_state(int channel)
+{
+    if (!pyro_ready || channel < 0 || channel >= PYRO_CHANNELS)
+        return PYRO_STATE_SAFE;
+    return pyro_logic_state(&slots.ch[channel]);
+}
+
 pyro_state_t bean_pyro_state(void)
 {
     if (!pyro_ready)
         return PYRO_STATE_SAFE;
-    // The worse of the two slots: FIRED > ARMED > SAFE, so a fired main reads as FIRED
+    // The worst of the slots: FIRED > ARMED > SAFE, so a fired main reads as FIRED
     // even while the drogue slot still shows ARMED.
-    pyro_state_t drogue = pyro_logic_state(&py);
-    pyro_state_t main   = pyro_logic_state(&py_main);
-    return drogue > main ? drogue : main;
+    return pyro_set_state(&slots);
 }
 
 bool bean_pyro_fired(void)
 {
     if (!pyro_ready)
         return false;
-    return py.fired || py_main.fired;
+    return pyro_set_any_fired(&slots);
 }
 
 #ifdef BEAN_PYRO_SIM

@@ -36,6 +36,24 @@ bool act_is_pyro(act_channel_t ch)
     return ch < ACT_PYRO_CHANNELS;
 }
 
+int act_used_pyros(const act_cfg_t cfgs[ACT_CHANNELS], bool used[ACT_PYRO_CHANNELS])
+{
+    if (used == NULL)
+        return 0;
+    for (int i = 0; i < ACT_PYRO_CHANNELS; i++)
+        used[i] = false;
+    if (cfgs == NULL || !act_deploy(cfgs).has_pyros)
+        return 0; // no drogue: no recovery is set, so no pyro may fire (SAF-03)
+    int n = 0;
+    for (int i = 0; i < ACT_PYRO_CHANNELS; i++)
+        if (cfgs[i].fn != ACT_FN_OFF)
+        {
+            used[i] = true;
+            n++;
+        }
+    return n;
+}
+
 const act_cfg_t *act_cfg_of(const act_t *a, act_channel_t ch)
 {
     if (a == NULL || ch >= ACT_CHANNELS)
@@ -284,16 +302,33 @@ int act_step(act_t *a, const act_ctx_t *ctx, act_action_t *out, int max)
     return n;
 }
 
-void act_settled(act_t *a, act_channel_t ch, bool ok)
+static void act_settle(act_t *a, act_channel_t ch, bool ok, bool give_up)
 {
     if (a == NULL || ch >= ACT_CHANNELS)
         return;
     act_ch_t *c = &a->ch[ch];
     if (c->status != ACT_ST_DUE)
         return;
+    if (give_up)
+    {
+        c->status = ACT_ST_CANCELLED; // consumed without firing; a back-up may become due on a later failure
+        if (c->cfg.fn == ACT_FN_BACKUP)
+            a->backup_due = false;
+        return;
+    }
     if (!ok)
         return; // stay due: the glue may ask again (a reset or landing ends it)
     c->status = ACT_ST_DONE; // fired once: spent for this flight (ACT-03)
     if (c->cfg.fn == ACT_FN_BACKUP)
         a->backup_due = false;
+}
+
+void act_abandon(act_t *a, act_channel_t ch)
+{
+    act_settle(a, ch, false, true);
+}
+
+void act_settled(act_t *a, act_channel_t ch, bool ok)
+{
+    act_settle(a, ch, ok, false);
 }

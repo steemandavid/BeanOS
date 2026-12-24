@@ -243,14 +243,6 @@ bool pyro_logic_arm(pyro_logic_t *py, int channel, int pulse_ms);
 // May this slot still be armed with these settings? False once it fired (only a restart clears that).
 bool pyro_logic_can_arm(const pyro_logic_t *py, int channel, int pulse_ms);
 
-// Every slot a flight needs. dual false: only the drogue slot counts. A dual flight needs two channels.
-bool pyro_flight_can_arm(const pyro_logic_t *drogue,
-                         const pyro_logic_t *main_slot,
-                         bool dual,
-                         int channel,
-                         int main_channel,
-                         int pulse_ms);
-
 // Disarm (SAF-05): blocks firing immediately and is always allowed, including in flight.
 // A channel that already fired stays fired; only arming again (refused by B20) would change it.
 void pyro_logic_disarm(pyro_logic_t *py);
@@ -273,10 +265,12 @@ typedef struct
 } pyro_fire_t;
 
 // Checks every gate, and latches nothing. PYRO_PENDING: accepted, step it until it ends.
+// apogee_gate: the slot is the drogue, which only fires while ctx->at_apogee holds (the main parachute, a
+// back-up and a free action decide their own moment, so it is false for them).
 pyro_reason_t pyro_fire_request(pyro_fire_t *f,
                                 const pyro_logic_t *py,
                                 const pyro_context_t *ctx,
-                                bool main_slot,
+                                bool apogee_gate,
                                 uint64_t now_us,
                                 uint32_t delay_ms);
 
@@ -297,6 +291,35 @@ void pyro_logic_resume(pyro_logic_t *py, const pyro_logic_t *kept, float outage_
 bool pyro_resume_may_fire(bool baro_ok, bool baro_settled, uint64_t since_us, float altitude_m);
 
 pyro_state_t pyro_logic_state(const pyro_logic_t *py);
+
+// V5 (FSD 13.1): every pyro channel a flight may fire has one slot, named by its channel number P0..P3:
+// the drogue, the main parachute, the back-up and the free actions. A channel has one function, so one
+// slot per channel is enough, and every slot keeps its own SAF-04 "fired in this session" latch.
+typedef struct
+{
+    pyro_logic_t ch[PYRO_CHANNELS];
+} pyro_set_t;
+
+void pyro_set_init(pyro_set_t *s);
+
+// used[i]: channel i has a function that may fire in this flight. True when every used slot can still be
+// armed (not fired, and the pulse in range). NULL used is nothing.
+bool pyro_set_can_arm(const pyro_set_t *s, const bool used[PYRO_CHANNELS], int pulse_ms);
+
+// Arm every used slot with its own channel number, or none (C2: never a flight with one parachute missing).
+bool pyro_set_arm(pyro_set_t *s, const bool used[PYRO_CHANNELS], int pulse_ms);
+
+// SAF-05: disarm every slot at once.
+void pyro_set_disarm(pyro_set_t *s);
+
+bool pyro_set_slot_fired(const pyro_set_t *s, int channel);
+bool pyro_set_any_fired(const pyro_set_t *s);
+
+// The state of the worst slot: FIRED > ARMED > SAFE.
+pyro_state_t pyro_set_state(const pyro_set_t *s);
+
+// A reset in flight (FL-12, SAF-08): every slot as it was kept, see pyro_logic_resume.
+void pyro_set_resume(pyro_set_t *s, const pyro_set_t *kept, float outage_s);
 
 const char *pyro_state_name(pyro_state_t state);
 const char *pyro_reason_name(pyro_reason_t reason);

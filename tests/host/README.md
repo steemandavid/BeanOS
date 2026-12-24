@@ -2,7 +2,7 @@
 
 `components/bean_flight/flight_logic.c`, `components/bean_battery/battery_logic.c`, `components/bean_pyro/pyro_logic.c`, `components/bean_servo/servo_logic.c` and `components/bean_act/act_logic.c` have no hardware dependency, so the same code runs here (FL-14). The settings code runs here too. Needs `gcc` and Python 3, and cJSON for the settings: from `managed_components` after a build, or the package `libcjson-dev`.
 
-    cd tests/host && python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_battery test_pyro test_servo test_act test_page
+    cd tests/host && python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_battery test_pyro test_servo test_act test_act_run test_page
 
 - `test_flights.py` replays 34 real logs. A change may not make the result worse.
 - `test_simulated.py` covers small rockets, sensor faults, false launches, restarts and each protection separately.
@@ -14,6 +14,7 @@
 - `test_pyro.py` covers the pyro fire decision (SAF-02 to SAF-05): nothing fires on the connector, fire needs recovery plus armed plus confirmed plus the right phase, each gate checked on its own, an out-of-range channel or pulse never fires, one fire per channel per session, and disarm blocks at once (B20: arming lives in RAM only).
 - `test_servo.py` covers the servo output decision (ACT-05 to ACT-07): the pulse width bounded to the 500..2500 us hardware window, the motion time to 50..10000 ms, a config in range only when both endpoints and the motion time are inside their windows, rest before start with a one-way moved latch (ACT-06), and a web-UI servo test only in PRELAUNCH (ACT-07).
 - `test_act.py` covers the per-channel decisions (ACT-01 to ACT-04, ACT-09): every valid combination of the five channel functions works in a simulation, each of the six free-action triggers fires in its flight position with a 0..60 s delay and a minimum altitude, a free action only in a confirmed flight and at most once (a servo may move again after landing, a pyro never on the ground), recovery always wins over a free action, and there is no "motor" function.
+- `test_act_run.py` flies whole flights over the real decisions of V5 part 5 (`runlib.py` compiles the act layer, the glue `act_run.c` and the pyro slots together): every valid combination of the channel functions fires only the free pyro actions and only with a drogue (ACT-01, SAF-03), each trigger fires its own channel after its delay (ACT-02), nothing before the flight is confirmed or after a false launch or after landing and each channel once (ACT-03), a free action waits while a recovery fire or a back-up is pending and a back-up fires on the first recovery failure and is cancelled when the recovery succeeds after all (ACT-04), a final refusal is asked once while a busy executor is asked again, and after a reset in flight a fired action is not repeated while a waiting one continues (FL-12).
 - `test_page.py` uses the web page in a browser. Needs `playwright` and is skipped without it.
 - `fake_device.py` shows the web page without a device: `python3 fake_device.py`, then open http://localhost:8000.
 - `export_flights.py` rebuilds `data/flights.json.gz`.

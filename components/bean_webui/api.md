@@ -180,13 +180,18 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
 | `"off"` | The channel does nothing (default on all channels). |
 | `"drogue"` | The drogue parachute: fires at the highest point and the flight enters `DROGUE` (P0 to P3). |
 | `"main"` | The main parachute: fires when the estimated altitude is below `flight.main_altitude_m` for 300 ms and at least 2 s after the drogue, and the flight enters `MAIN` (P0 to P3). |
-| `"backup"` | A back-up of the drogue or the main. It fires on its own trigger, delay and minimum altitude (P0 to P3). |
+| `"backup"` | A back-up of the drogue or the main. It fires at once when the device could not fire the drogue or the main, because that fire was refused or cancelled before its pulse. The trigger, delay and minimum altitude of the channel are not used. A recovery charge that fired normally cancels a back-up that did not fire yet (ACT-04). |
 | `"free"` | A free action: it starts at its trigger moment, after its delay, only in a confirmed flight and at most once (ACT-02, ACT-03). S0 and S1 take `"off"` or `"free"` only. |
 
 * `flight.main_altitude_m`: the height below which the main opens, 50 to 500 m, default 150 (FL-08, FSD 256).
 * The main follows the drogue at least 2 s later, even if the highest point is below the set altitude (FL-09, FSD 257). Parachutes fire in sequence, never at the same time (SAF-04).
 * `act.<channel>.trigger`: `start`, `burnout`, `apogee`, `altitude_up`, `altitude_down`, `landing` (default `apogee`, `landing` on S0 and S1). `act.<channel>.delay_s`: 0 to 60 s after that moment. `act.<channel>.min_altitude_m`: 0 to 1000 m, the action does not start below it.
-* Conflicting but allowed combinations give a warning, not an error (ACT-08): two or more drogues without a back-up function, two or more mains without a back-up function, or a back-up without a drogue or a main.
+* Conflicting but allowed combinations give a warning, not an error (ACT-08): two or more drogues without a back-up function, two or more mains without a back-up function, a back-up without a drogue or a main, or a free action on a pyro channel without a drogue.
+* A pyro channel fires only when one of P0 to P3 is the drogue (SAF-03: the recovery must be set). Without a drogue the flight is a logger: no pyro is armed, so a back-up or a free action on P0 to P3 then never fires.
+* No pyro fires after landing: the landing disarms every pyro. The `landing` trigger therefore does nothing on P0 to P3.
+* Recovery has the right of way over a free action (ACT-04): a free action waits while the drogue, the main or a back-up fire is pending. The drogue, the main, a back-up and the free actions fire one after another, never two at once (SAF-04).
+* The device cannot see whether a charge opened a parachute. A back-up therefore reacts to a fire the device could not make, not to a parachute that did not open. The one exception is FL-17: a drogue that did not open makes the main fire on speed.
+* A free action on S0 and S1 is saved and warned about, but not carried out yet: the servo outputs wait for O2 and O15 (FSD 13.1).
 * Logging is fast until 3 s after the highest point, slow under the drogue, and fast again from 1 s before to 3 s after the main (FSD 295-303).
 
 ### 2.7 Restart

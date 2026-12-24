@@ -194,6 +194,12 @@ act_deploy_t act_deploy(const act_cfg_t cfgs[ACT_CHANNELS]);
 // True for a pyro channel (P0..P3); S0/S1 are servos.
 bool act_is_pyro(act_channel_t ch);
 
+// V5 part 5: the pyro channels this flight may fire, for pyro_set_arm(). Every P0..P3 with a function
+// (drogue, main, back-up or free), but only when there is a drogue: SAF-03 lets a pyro fire only with the
+// recovery set, so a back-up or a free action alone arms nothing (config_rules warns about it, ACT-08).
+// Fills used[4] and returns how many channels are used. NULL-safe: nothing is used.
+int act_used_pyros(const act_cfg_t cfgs[ACT_CHANNELS], bool used[ACT_PYRO_CHANNELS]);
+
 // The stored config of one channel (NULL when out of range).
 const act_cfg_t *act_cfg_of(const act_t *a, act_channel_t ch);
 
@@ -225,3 +231,7 @@ int act_step(act_t *a, const act_ctx_t *ctx, act_action_t *out, int max);
 // The glue reports the outcome of one due action: ok settles it (spent, ACT-03);
 // not ok leaves it due so it may be asked again. NULL-safe.
 void act_settled(act_t *a, act_channel_t ch, bool ok);
+
+// The glue cannot carry out a due action at all (the executor refused it for good): it is consumed
+// without firing, like at a landing. A back-up may become due again on a later recovery failure.
+void act_abandon(act_t *a, act_channel_t ch);

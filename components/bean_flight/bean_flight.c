@@ -10,6 +10,7 @@
 #include "bean_signals.h"
 #include "bean_storage.h"
 #include "act_logic.h"
+#include "act_run.h"
 #include "driver/gptimer.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -71,6 +72,9 @@ typedef struct
     int apogee_lock_s; // 0..30, min seconds since launch before the pyro may fire
     int apogee_delay_s; // 0..5, seconds to wait after apogee before the pyro fires
     bool auto_arm_pyros; // SAF-06: auto-arm the pyros after 30 s still and upright
+    // V5 (FSD 13.1): the six channel functions of this flight, and the pyro channels they let fire
+    act_cfg_t act[ACT_CHANNELS]; // drogue, main, back-up and free actions, with trigger, delay and minimum altitude
+    bool pyro_used[PYRO_CHANNELS]; // true for every P0..P3 with a function (only when there is a drogue)
 } settings_t;
 
 typedef enum
@@ -130,6 +134,10 @@ typedef enum
 } fire_step_t;
 static fire_step_t drogue_step, main_step; // only the flight task touches these
 static uint64_t drogue_due_us;
+// V5 (FSD 13.1): the per-channel decisions of this flight (the back-up and the free actions) and the
+// request each pyro channel has pending. Only the flight task touches them.
+static act_t act;
+static act_run_t run;
 
 static uint32_t launch_tick;
 static uint32_t tick_offset; // after a restart the log continues on the clock of before
@@ -247,8 +255,8 @@ static act_trigger_t act_trig_of(const cJSON *item)
 }
 
 // The six channel configs from the "act" group (V5 part 4). act_deploy needs only the
-// function; the trigger, delay and minimum altitude are stored too, for the free
-// actions and servos of the next increment. A missing group or channel is OFF (safe).
+// function; the trigger, delay and minimum altitude are for the free actions (V5 part 5)
+// and the servos. A missing group or channel is OFF (safe).
 static void act_cfgs_from_store(act_cfg_t *cfgs)
 {
     static const char *chans[ACT_CHANNELS] = { "p0", "p1", "p2", "p3", "s0", "s1" };
@@ -309,6 +317,10 @@ void bean_flight_load_settings(void)
     {
         s.main_altitude_m = (float)item->valuedouble;
     }
+    // V5 part 5: the same six configs decide which pyro channels may fire: the drogue, the main, the
+    // back-up and the free actions. Without a drogue nothing is used (no recovery set, SAF-03).
+    memcpy(s.act, act_cfgs, sizeof(s.act));
+    act_used_pyros(act_cfgs, s.pyro_used);
     s.fl17 = cJSON_IsTrue(cJSON_GetObjectItem(section, "fl17")); // FL-17 (FSD 265): default off
     item   = cJSON_GetObjectItem(section, "pulse_ms");
     if (cJSON_IsNumber(item) && item->valueint >= PYRO_PULSE_MIN_MS && item->valueint <= PYRO_PULSE_MAX_MS)
@@ -439,13 +451,13 @@ static uint32_t pyro_problems(const settings_t *s)
     {
         return 0;
     }
-    bool ok = bean_pyro_can_arm(s->recovery_dual, s->apogee_channel, s->main_channel, s->pulse_ms);
+    bool ok = bean_pyro_can_arm(s->pyro_used, s->pulse_ms);
     return (ok ? 0 : BEAN_FAULT_PYRO) | (s->auto_arm && !s->auto_arm_pyros ? BEAN_WARN_AUTO_PYRO : 0);
 }
 
 static bool arm_pyros(void)
 {
-    return bean_pyro_arm_flight(active.recovery_dual, active.apogee_channel, active.main_channel, active.pulse_ms);
+    return bean_pyro_arm_flight(active.pyro_used, active.pulse_ms);
 }
 
 // Disarm the pyros and forget everything about this session: PRELAUNCH and LANDED
@@ -453,7 +465,8 @@ static void end_pyro_session(void)
 {
     bean_pyro_disarm(); // SAF-05, also cancels a fire that still waits
     drogue_step = main_step = FIRE_IDLE;
-    resumed                 = false;
+    act_run_init(&run); // their pending requests read CANCELLED from now on
+    resumed = false;
     pyro_auto_arm_reset(&pyro_hold);
     pyro_disarm_hold_reset(&pyro_disarm);
     pyro_dual_reset(&dual);
@@ -475,6 +488,175 @@ static bool may_fire(uint64_t now)
                          flight_logic_baro_ok(&fl), fl.baro_count >= FLIGHT_BARO_WINDOW, now - fl.resume_us, fl.h);
 }
 
+/* ---------- V5: the back-up and the free actions (FSD 13.1) ---------- */
+
+// A fresh set of decisions for the six channel functions of this flight
+static void start_act(void)
+{
+    act_init(&act, active.act);
+    act_run_init(&run);
+}
+
+static act_phase_t act_phase_of(flight_state_t state)
+{
+    switch (state)
+    {
+    case FLIGHT_STATE_PRELAUNCH:
+    case FLIGHT_STATE_ARMED:
+        return ACT_PHASE_GROUND;
+    case FLIGHT_STATE_LAUNCH:
+    case FLIGHT_STATE_ASCENT:
+        return ACT_PHASE_ASCENT;
+    case FLIGHT_STATE_LANDED:
+        return ACT_PHASE_LANDED;
+    default:
+        return ACT_PHASE_DESCENT;
+    }
+}
+
+// What the act layer may see of the flight. confirmed from the confirmation (ASCENT) on, and it stays
+// true after landing: the landing of a real flight belongs to a confirmed flight (ACT-03).
+static act_ctx_t act_context(uint64_t now, bool recovery_active)
+{
+    act_ctx_t ctx = {
+        .time_us         = now,
+        .height_m        = fl.h,
+        .phase           = act_phase_of(fl.state),
+        .confirmed       = fl.state >= FLIGHT_STATE_ASCENT,
+        .recovery_active = recovery_active,
+    };
+    return ctx;
+}
+
+// A recovery charge fired (or was refused): ACT-04, a back-up is due on the first failure and a recovery
+// that succeeds cancels a back-up that did not fire yet
+static void recovery_result(uint64_t now, bool ok)
+{
+    if (!has_pyros(&active))
+    {
+        return; // a logger has no recovery to fail (its apogee ask is refused as a matter of course)
+    }
+    act_ctx_t ctx = act_context(now, false);
+    act_event(&act, &ctx, ok ? ACT_EV_RECOVERY_OK : ACT_EV_RECOVERY_FAIL);
+}
+
+// Every flight event the act layer waits for (ACT-02): start, burnout, apogee, landing, a false launch and
+// a disarm. A restart is handled where the flight is resumed.
+static void act_on_event(const flight_event_t *e, uint64_t now)
+{
+    act_ctx_t ctx = act_context(now, false);
+    if (e->type == FLIGHT_EVENT_BURNOUT)
+    {
+        act_event(&act, &ctx, ACT_EV_BURNOUT);
+        return;
+    }
+    if (e->type != FLIGHT_EVENT_STATE || e->reason == FLIGHT_REASON_RESTART)
+    {
+        return;
+    }
+    switch (e->to)
+    {
+    case FLIGHT_STATE_ARMED:
+        if (e->from == FLIGHT_STATE_LAUNCH)
+        {
+            act_event(&act, &ctx, ACT_EV_FALSE_LAUNCH); // the flight is void: nothing may come of it
+        }
+        else
+        {
+            start_act(); // a new session on the ground
+        }
+        break;
+    case FLIGHT_STATE_LAUNCH:
+        act_event(&act, &ctx, ACT_EV_START);
+        break;
+    case FLIGHT_STATE_DESCENT:
+    case FLIGHT_STATE_DROGUE:
+        act_event(&act, &ctx, ACT_EV_APOGEE);
+        break;
+    case FLIGHT_STATE_LANDED:
+        act_event(&act, &ctx, ACT_EV_LANDED); // before the pyros are disarmed: a pending pyro is consumed
+        break;
+    case FLIGHT_STATE_PRELAUNCH:
+        act_event(&act, &ctx, ACT_EV_DISARM);
+        break;
+    default: // ASCENT and MAIN: no act trigger of their own
+        break;
+    }
+}
+
+// After a restart in flight the decisions start again (they live in RAM). Feed what already happened: an
+// action that was still waiting continues after its delay, and one that fired is refused as already fired.
+static void act_resume(uint64_t now)
+{
+    start_act();
+    act_ctx_t ctx = act_context(now, false);
+    act_event(&act, &ctx, ACT_EV_START);
+    if (fl.burnout)
+    {
+        act_event(&act, &ctx, ACT_EV_BURNOUT);
+    }
+    if (fl.state >= FLIGHT_STATE_DESCENT && fl.state <= FLIGHT_STATE_MAIN)
+    {
+        act_event(&act, &ctx, ACT_EV_APOGEE);
+    }
+}
+
+// act_run_step lists what to ask of the executor and which pending request to read (act_run.h). Recovery
+// has the right of way (ACT-04): a free action is not even listed while the drogue, the main or a back-up
+// fire is asked or pending. Only the delay of the drogue runs inside the executor; a back-up and a free
+// action are due when the act layer lists them. Servos come with the next increment.
+static void poll_actions(uint64_t now)
+{
+    bool recovery_active = drogue_step != FIRE_IDLE || main_step != FIRE_IDLE;
+    for (int i = 0; i < PYRO_CHANNELS && !recovery_active; i++)
+    {
+        recovery_active = act_run_waiting(&run, i) && act_cfg_of(&act, i)->fn == ACT_FN_BACKUP;
+    }
+    act_ctx_t ctx = act_context(now, recovery_active);
+    // After a restart nothing fires before the height is fresh, and after landing no pyro fires at all
+    // (SAF-03): the landing itself disarms them.
+    bool allowed = bean_flight_in_flight(fl.state) && may_fire(now);
+    act_run_cmd_t cmd[2 * ACT_RUN_CHANNELS];
+    int n = act_run_step(&run, &act, &ctx, allowed, cmd, 2 * ACT_RUN_CHANNELS);
+    for (int k = 0; k < n; k++)
+    {
+        int ch           = cmd[k].channel;
+        const char *what = cmd[k].backup ? "back-up" : "free action";
+        act_run_answer_t answer;
+        if (cmd[k].op == ACT_RUN_ASK)
+        {
+            answer = act_run_asked(&run, &act, ch, bean_pyro_fire(ch, has_pyros(&active), 0));
+        }
+        else
+        {
+            answer = act_run_polled(&run, &act, ch, bean_pyro_result(ch, NULL));
+        }
+        switch (answer)
+        {
+        case ACT_RUN_ACCEPTED:
+            recorder_note("pyro P%d %s: taken", ch, what);
+            break;
+        case ACT_RUN_FIRED:
+        case ACT_RUN_BENCH:
+            recorder_note("pyro P%d %s: %s", ch, what, answer == ACT_RUN_FIRED ? "FIRED" : "USB (bench)");
+            break;
+        case ACT_RUN_ALREADY_FIRED:
+            recorder_note("pyro P%d %s: already fired before a restart", ch, what);
+            break;
+        case ACT_RUN_ENDED:
+            recorder_note("pyro P%d %s: ended without a pulse", ch, what);
+            break;
+        case ACT_RUN_BUSY:
+            break; // again on the next run
+        case ACT_RUN_REFUSED:
+            recorder_note("pyro P%d %s refused, not asked again", ch, what);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 static void poll_drogue(uint64_t now)
 {
     if (drogue_step == FIRE_ASK)
@@ -484,7 +666,7 @@ static void poll_drogue(uint64_t now)
             return;
         }
         uint32_t wait_ms = drogue_due_us > now ? (uint32_t)((drogue_due_us - now) / 1000) : 0;
-        pyro_reason_t r  = bean_pyro_on_apogee(has_pyros(&active), wait_ms);
+        pyro_reason_t r  = bean_pyro_on_apogee(active.apogee_channel, has_pyros(&active), wait_ms);
         if (r == PYRO_BUSY)
         {
             return; // again on the next run
@@ -492,13 +674,18 @@ static void poll_drogue(uint64_t now)
         // Already fired: before a restart. The result tells when, so the main can follow
         drogue_step = r == PYRO_PENDING || r == PYRO_ALREADY_FIRED ? FIRE_WAIT : FIRE_IDLE;
         recorder_note("pyro at apogee: %s, wait %u ms", pyro_reason_name(r), (unsigned)wait_ms);
+        if (drogue_step == FIRE_IDLE)
+        {
+            recovery_result(now, false); // refused for good: the first recovery failure (ACT-04)
+            return;
+        }
     }
     if (drogue_step != FIRE_WAIT)
     {
         return;
     }
     uint64_t at_us  = now;
-    pyro_reason_t r = bean_pyro_result(false, &at_us);
+    pyro_reason_t r = bean_pyro_result(active.apogee_channel, &at_us);
     if (r == PYRO_PENDING)
     {
         return;
@@ -508,6 +695,11 @@ static void poll_drogue(uint64_t now)
     if (r == PYRO_FIRED || r == PYRO_USB)
     { // FL-09 and FL-17 count from the real pulse. PYRO_USB only exists in a bench simulation
         pyro_dual_drogue_fired(&dual, at_us);
+        recovery_result(now, true);
+    }
+    else
+    {
+        recovery_result(now, false); // cancelled: nothing opened the drogue
     }
 }
 
@@ -517,6 +709,7 @@ static void handle_event(uint64_t now)
     uint8_t record[FLOG_MAX_RECORD];
     bool state_change = e->type == FLIGHT_EVENT_STATE;
 
+    act_on_event(e, now);
     if (state_change && e->to == FLIGHT_STATE_ARMED)
     {
         recorder_prepare();
@@ -661,7 +854,7 @@ static void poll_main(uint64_t now)
 {
     if (main_step == FIRE_IDLE && pyro_dual_sample(&dual, now, fl.h, -fl.v, flight_logic_baro_ok(&fl)) && may_fire(now))
     {
-        pyro_reason_t r = bean_pyro_on_main(active.recovery_dual, 0);
+        pyro_reason_t r = bean_pyro_on_main(active.main_channel, active.recovery_dual, 0);
         if (r == PYRO_BUSY)
         {
             return; // still due on the next run
@@ -671,6 +864,7 @@ static void poll_main(uint64_t now)
         if (r != PYRO_PENDING && r != PYRO_ALREADY_FIRED) // already fired: just before a restart
         {
             pyro_dual_main_result(&dual, false);
+            recovery_result(now, false); // refused for good (ACT-04)
             return;
         }
         main_step = FIRE_WAIT;
@@ -680,7 +874,7 @@ static void poll_main(uint64_t now)
         return;
     }
     uint64_t at_us  = now;
-    pyro_reason_t r = bean_pyro_result(true, &at_us);
+    pyro_reason_t r = bean_pyro_result(active.main_channel, &at_us);
     if (r == PYRO_PENDING)
     {
         return;
@@ -688,6 +882,7 @@ static void poll_main(uint64_t now)
     main_step = FIRE_IDLE;
     pyro_dual_main_result(&dual, r == PYRO_FIRED);
     recorder_note("pyro main: %s", pyro_reason_name(r));
+    recovery_result(now, r == PYRO_FIRED || r == PYRO_USB);
     if (r == PYRO_FIRED)
     {
         main_us             = at_us;
@@ -771,6 +966,7 @@ static void flight_task(void *arg)
                 bool armed = bean_pyro_resume(true, outage_s);
                 recorder_note("restart in flight, pyros %s", armed ? "armed again" : "NOT armed");
             }
+            act_resume(now); // V5: the back-up and the free actions continue too
             handle_event(now);
         }
         else
@@ -890,6 +1086,7 @@ static void flight_task(void *arg)
             {
                 poll_main(now);
             }
+            poll_actions(now); // V5: the back-up and the free actions on the pyro channels
 
             // SAF-06 (FSD 480): on the auto path the pyro arms only after the craft has been
             // still and upright (<=20 deg) for 30 s; any movement or tilt restarts the hold.
@@ -1272,7 +1469,8 @@ esp_err_t bean_flight_init(bean_context_t *ctx, bool imu_ok, bool baro_ok)
 {
     context = ctx;
     bean_flight_load_settings();
-    active        = settings;
+    active = settings;
+    start_act();
     pyro_arm_auto = false; // start on the manual path: no stale auto-arm hold in RAM (B20)
     pyro_auto_arm_reset(&pyro_hold);
     pyro_disarm_hold_reset(&pyro_disarm); // SAF-10: no stale laid-down hold in RAM either

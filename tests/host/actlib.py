@@ -87,29 +87,8 @@ class Deploy(ctypes.Structure):
     ]
 
 
-def build():
-    """Compile act_logic.c once and return the module."""
-    global _lib
-    if _lib:
-        return _lib
-    so = os.path.join(tempfile.mkdtemp(), "act.so")
-    subprocess.check_call(
-        [
-            "gcc",
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-O2",
-            "-shared",
-            "-fPIC",
-            "-I" + os.path.join(ACT, "include"),
-            os.path.join(ACT, "act_logic.c"),
-            "-o",
-            so,
-        ]
-    )
-    L = ctypes.CDLL(so)
+def act_prototypes(L):
+    """The C signatures of the module (shared with the other test libraries)."""
     L.act_cfg_ok.argtypes = [ctypes.POINTER(Cfg)]
     L.act_cfg_ok.restype = ctypes.c_bool
     L.act_delay_in_range.argtypes = [ctypes.c_uint32]
@@ -140,6 +119,36 @@ def build():
     L.act_step.restype = ctypes.c_int
     L.act_settled.argtypes = [ctypes.POINTER(Act), ctypes.c_int, ctypes.c_bool]
     L.act_settled.restype = None
+    L.act_abandon.argtypes = [ctypes.POINTER(Act), ctypes.c_int]
+    L.act_abandon.restype = None
+    L.act_used_pyros.argtypes = [ctypes.POINTER(Cfg * 6), ctypes.POINTER(ctypes.c_bool * 4)]
+    L.act_used_pyros.restype = ctypes.c_int
+
+def build():
+    """Compile act_logic.c once and return the module."""
+    global _lib
+    if _lib:
+        return _lib
+    so = os.path.join(tempfile.mkdtemp(), "act.so")
+    subprocess.check_call(
+        [
+            "gcc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-I" + os.path.join(ACT, "include"),
+            os.path.join(ACT, "act_logic.c"),
+            "-o",
+            so,
+        ]
+    )
+    L = ctypes.CDLL(so)
+    L = ctypes.CDLL(so)
+    act_prototypes(L)
     _lib = L
     return L
 
@@ -160,6 +169,14 @@ def deploy(cfgs):
     """The drogue/main/backup channels the six configs name (ACT-01, V5 part 4)."""
     L = build()
     return L.act_deploy(macts(cfgs))
+
+
+def used_pyros(cfgs):
+    """The pyro channels the six configs let fire (V5 part 5): four booleans for P0..P3."""
+    L = build()
+    used = (ctypes.c_bool * 4)()
+    L.act_used_pyros(None if cfgs is None else macts(cfgs), ctypes.byref(used))
+    return [bool(u) for u in used]
 
 
 class ActCtl:
@@ -188,6 +205,9 @@ class ActCtl:
 
     def settled(s, ch, ok):
         s.L.act_settled(ctypes.byref(s.a), ch, ok)
+
+    def abandon(s, ch):
+        s.L.act_abandon(ctypes.byref(s.a), ch)
 
     def status(s, ch):
         return s.L.act_status(ctypes.byref(s.a), ch)

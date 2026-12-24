@@ -638,33 +638,141 @@ class DualMainEventV4(unittest.TestCase):
 class SecondFlight(unittest.TestCase):
     """C2: a flight whose pyros cannot fire must not be armed."""
 
+    DUAL = (True, True, False, False)
+
     def fire(s, p, main=False):
         r, f = p.request(main=main)
         s.assertEqual(r, PENDING)
         s.assertEqual(p.run(f, 0)[0], FIRED)
 
-    def test_fresh_flight_can_arm(self):
-        self.assertTrue(flight_can_arm(Pyro(), Pyro()))
+    def test_fresh_flight_can_arm(s):
+        s.assertTrue(PyroSet().can_arm(SecondFlight.DUAL))
 
-    def test_fired_drogue_refuses_until_restart(self):
-        drogue, main = Pyro(), Pyro(channel=1)
-        drogue.arm()
-        self.fire(drogue)
-        drogue.disarm()
-        self.assertFalse(flight_can_arm(drogue, main))
-        self.assertFalse(flight_can_arm(drogue, main, dual=False))
+    def test_fired_drogue_refuses_until_restart(s):
+        ps = PyroSet()
+        s.assertTrue(ps.arm(SecondFlight.DUAL))
+        drogue = ps.slot(0)
+        s.fire(drogue)
+        ps.disarm()
+        s.assertFalse(ps.can_arm(SecondFlight.DUAL))
+        s.assertFalse(ps.can_arm((True, False, False, False))) # the drogue itself is spent
 
-    def test_fired_main_refuses_dual_only(self):
-        drogue, main = Pyro(), Pyro(channel=1)
-        main.arm()
-        self.fire(main, main=True)
-        self.assertFalse(flight_can_arm(drogue, main))
-        self.assertTrue(flight_can_arm(drogue, main, dual=False))
+    def test_fired_main_refuses_dual_only(s):
+        ps = PyroSet()
+        s.assertTrue(ps.arm(SecondFlight.DUAL))
+        s.fire(ps.slot(1), main=True)
+        s.assertFalse(ps.can_arm(SecondFlight.DUAL))
+        s.assertTrue(ps.can_arm((True, False, False, False)))
 
-    def test_bad_settings_refuse(self):
-        self.assertFalse(flight_can_arm(Pyro(), Pyro(), main_channel=0))  # same channel twice
-        self.assertFalse(flight_can_arm(Pyro(), Pyro(), channel=4))
-        self.assertFalse(flight_can_arm(Pyro(), Pyro(), pulse=PULSE_MAX + 1))
+    def test_bad_settings_refuse(s):
+        ps = PyroSet()
+        s.assertFalse(ps.can_arm(SecondFlight.DUAL, pulse=PULSE_MAX + 1))
+        s.assertFalse(ps.can_arm(SecondFlight.DUAL, pulse=PULSE_MIN - 1))
+        s.assertFalse(ps.arm(SecondFlight.DUAL, pulse=0))
+        s.assertEqual(ps.state(), STATE_SAFE) # all or none
+
+
+class ChannelSet(unittest.TestCase):
+    """V5 (FSD 13.1): one slot per pyro channel. The drogue, the main parachute, the back-up and the
+    free actions each use the slot of their own channel."""
+
+    ALL = (True, True, True, True)
+
+    def test_fresh_set_is_safe(s):
+        ps = PyroSet()
+        s.assertEqual(ps.state(), STATE_SAFE)
+        for ch in range(4):
+            s.assertEqual(ps.slot(ch).event(apogee=True), NOT_ARMED)
+
+    def test_only_the_used_channels_are_armed(s):
+        ps = PyroSet()
+        s.assertTrue(ps.arm((True, False, True, False)))
+        s.assertEqual((ps.state(0), ps.state(1), ps.state(2), ps.state(3)), (STATE_ARMED, STATE_SAFE) * 2)
+        for ch in (0, 2): # each slot carries its own channel number
+            s.assertEqual(ps.slot(ch).p.channel, ch)
+            s.assertEqual(ps.slot(ch).p.pulse_ms, PULSE_DEFAULT)
+
+    def test_all_or_none(s):
+        ps = PyroSet()
+        s.assertTrue(ps.arm((True, True, False, False)))
+        ps.slot(1).event_main() # the main is spent
+        s.assertFalse(ps.arm(s.ALL))
+        # A refusal changes nothing: the drogue stays as the first arm left it, P3 stays safe
+        s.assertEqual((ps.state(0), ps.state(1), ps.state(2), ps.state(3)), (STATE_ARMED, STATE_FIRED, STATE_SAFE, STATE_SAFE))
+        s.assertFalse(ps.arm((True, True, False, False))) # the spent main is needed: refused
+        s.assertTrue(ps.arm((False, False, False, True))) # a spent channel the flight does not need does not block
+        s.assertEqual(ps.state(3), STATE_ARMED)
+
+    def test_a_channel_fires_once_and_only_its_own_slot(s):
+        ps = PyroSet()
+        s.assertTrue(ps.arm(s.ALL))
+        for ch in range(4):
+            s.assertEqual(ps.slot(ch).event(apogee=True), FIRED)
+            s.assertEqual(ps.slot(ch).event(apogee=True), ALREADY_FIRED)
+            s.assertEqual([ps.state(i) for i in range(4)], [STATE_FIRED] * (ch + 1) + [STATE_ARMED] * (3 - ch))
+        s.assertTrue(ps.fired())
+        s.assertTrue(all(ps.fired(i) for i in range(4)))
+        s.assertFalse(ps.fired(4))
+
+    def test_one_slot_per_channel_so_never_two_fires_of_a_channel(s):
+        # The old two-slot model could aim both slots at one channel number; a set cannot.
+        ps = PyroSet()
+        s.assertTrue(ps.arm((True, True, True, True)))
+        s.assertEqual([ps.slot(i).p.channel for i in range(4)], [0, 1, 2, 3])
+
+    def test_disarm_disarms_every_slot(s):
+        ps = PyroSet()
+        ps.arm(s.ALL)
+        ps.disarm()
+        s.assertEqual(ps.state(), STATE_SAFE)
+        for ch in range(4):
+            s.assertEqual(ps.slot(ch).event(apogee=True), NOT_ARMED)
+
+    def test_state_is_the_worst_slot(s):
+        ps = PyroSet()
+        ps.arm((True, False, False, False))
+        s.assertEqual(ps.state(), STATE_ARMED)
+        ps.slot(0).event(apogee=True)
+        s.assertEqual(ps.state(), STATE_FIRED)
+
+    def test_backup_and_free_action_have_no_apogee_gate(s):
+        # The flight decides their moment (ACT-02, ACT-04). Every other gate is the one of a parachute.
+        ps = PyroSet()
+        s.assertTrue(ps.arm((True, False, True, True)))
+        for ch, why in ((2, "back-up"), (3, "free action")):
+            p = ps.slot(ch)
+            r, f = p.request(main=True)
+            s.assertEqual(r, PENDING, why)
+            s.assertEqual(p.run(f, 0)[0], FIRED, why)
+        s.assertEqual(PyroSet().slot(3).request(main=True)[0], NOT_ARMED) # not armed: no fire
+        q = PyroSet()
+        s.assertTrue(q.arm(s.ALL))
+        s.assertEqual(q.slot(2).request(main=True, recovery=False)[0], NO_RECOVERY) # no recovery set (SAF-03)
+        s.assertEqual(q.slot(2).request(main=True, recovery=True)[0], PENDING)
+
+    def test_resume_keeps_every_slot(s):
+        ps = PyroSet()
+        ps.arm((True, True, False, False))
+        ps.slot(0).event(apogee=True) # the drogue fired before the reset
+        q = ps.resume()
+        s.assertEqual(q.slot(0).event(apogee=True), ALREADY_FIRED) # never again (B20)
+        s.assertEqual(q.slot(1).event_main(), FIRED) # the main continues
+        s.assertEqual(q.slot(2).event(apogee=True), NOT_ARMED) # unused before, unused after
+        s.assertEqual(q.state(), STATE_FIRED)
+
+    def test_resume_after_a_long_outage_or_from_nothing(s):
+        ps = PyroSet()
+        ps.arm(s.ALL)
+        s.assertEqual(ps.resume(10.5).state(), STATE_SAFE)
+        q = ps.resume()
+        q.disarm()
+        s.assertEqual(q.resume().state(), STATE_SAFE) # a disarm is kept too
+        s.assertEqual(PyroSet().resume().state(), STATE_SAFE)
+
+    def test_fresh_after_a_restart_is_safe(s):
+        ps = PyroSet() # a restart clears the slots: nothing is armed until the flight arms again
+        s.assertFalse(ps.fired())
+        s.assertEqual(ps.state(), STATE_SAFE)
 
 
 class WaitingFire(unittest.TestCase):

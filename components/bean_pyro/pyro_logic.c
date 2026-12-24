@@ -45,20 +45,6 @@ bool pyro_logic_can_arm(const pyro_logic_t *py, int channel, int pulse_ms)
     return !py->fired && pyro_config_ok(channel, pulse_ms);
 }
 
-bool pyro_flight_can_arm(const pyro_logic_t *drogue,
-                         const pyro_logic_t *main_slot,
-                         bool dual,
-                         int channel,
-                         int main_channel,
-                         int pulse_ms)
-{
-    if (!pyro_logic_can_arm(drogue, channel, pulse_ms))
-    {
-        return false;
-    }
-    return !dual || (channel != main_channel && pyro_logic_can_arm(main_slot, main_channel, pulse_ms));
-}
-
 void pyro_auto_arm_reset(pyro_auto_arm_t *s)
 {
     s->still_us = 0;
@@ -538,11 +524,11 @@ pyro_reason_t pyro_logic_event_main(pyro_logic_t *py, const pyro_context_t *ctx)
 pyro_reason_t pyro_fire_request(pyro_fire_t *f,
                                 const pyro_logic_t *py,
                                 const pyro_context_t *ctx,
-                                bool main_slot,
+                                bool apogee_gate,
                                 uint64_t now_us,
                                 uint32_t delay_ms)
 {
-    pyro_reason_t reason = check_gates(py, ctx, !main_slot);
+    pyro_reason_t reason = check_gates(py, ctx, apogee_gate);
     if (reason != PYRO_FIRED)
     {
         return reason;
@@ -599,6 +585,72 @@ pyro_state_t pyro_logic_state(const pyro_logic_t *py)
         return PYRO_STATE_FIRED;
     }
     return py->armed ? PYRO_STATE_ARMED : PYRO_STATE_SAFE;
+}
+
+void pyro_set_init(pyro_set_t *s)
+{
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        pyro_logic_init(&s->ch[i]);
+}
+
+bool pyro_set_can_arm(const pyro_set_t *s, const bool used[PYRO_CHANNELS], int pulse_ms)
+{
+    if (s == NULL || used == NULL)
+        return false;
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        if (used[i] && !pyro_logic_can_arm(&s->ch[i], i, pulse_ms))
+            return false;
+    return true;
+}
+
+bool pyro_set_arm(pyro_set_t *s, const bool used[PYRO_CHANNELS], int pulse_ms)
+{
+    if (!pyro_set_can_arm(s, used, pulse_ms))
+        return false;
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        if (used[i])
+            pyro_logic_arm(&s->ch[i], i, pulse_ms);
+    return true;
+}
+
+void pyro_set_disarm(pyro_set_t *s)
+{
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        pyro_logic_disarm(&s->ch[i]);
+}
+
+bool pyro_set_slot_fired(const pyro_set_t *s, int channel)
+{
+    return s != NULL && channel >= 0 && channel < PYRO_CHANNELS && s->ch[channel].fired;
+}
+
+bool pyro_set_any_fired(const pyro_set_t *s)
+{
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        if (s->ch[i].fired)
+            return true;
+    return false;
+}
+
+pyro_state_t pyro_set_state(const pyro_set_t *s)
+{
+    pyro_state_t worst = PYRO_STATE_SAFE;
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+    {
+        pyro_state_t state = pyro_logic_state(&s->ch[i]);
+        if (state > worst)
+            worst = state;
+    }
+    return worst;
+}
+
+void pyro_set_resume(pyro_set_t *s, const pyro_set_t *kept, float outage_s)
+{
+    pyro_set_init(s);
+    if (kept == NULL)
+        return;
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        pyro_logic_resume(&s->ch[i], &kept->ch[i], outage_s);
 }
 
 const char *pyro_state_name(pyro_state_t state)

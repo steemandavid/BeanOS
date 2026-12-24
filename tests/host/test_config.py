@@ -43,6 +43,14 @@ class Rules(unittest.TestCase):
         u = update({**V, "act": {"p0": {"function": "backup"}}}); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], ["a back-up function without a drogue or main parachute to back up"])
         u = update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "drogue"}, "p2": {"function": "backup"}}}); s.assertEqual(u["warnings"], [])
         s.assertEqual(two("drogue", "main")["warnings"], []); s.assertEqual(two("drogue", "free")["warnings"], [])
+    def test_free_pyro_action_needs_a_drogue(s):                       # SAF-03, ACT-08
+        one = lambda a: update({**V, "act": {"p0": {"function": a}}})
+        no_drogue = "a free action on a pyro channel never fires without a drogue parachute"
+        u = one("free"); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], [no_drogue])
+        s.assertEqual(update({**V, "act": {"p1": {"function": "main"}, "p3": {"function": "free"}}})["warnings"], [no_drogue])   # a main without a drogue is no deploy
+        s.assertEqual(update({**V, "act": {"p0": {"function": "backup"}, "p2": {"function": "free"}}})["warnings"], ["a back-up function without a drogue or main parachute to back up", no_drogue])
+        s.assertEqual(update({**V, "act": {"p0": {"function": "drogue"}, "p2": {"function": "free"}}})["warnings"], [])
+        s.assertEqual(update({**V, "act": {"s0": {"function": "free"}}})["warnings"], [])   # a servo is no pyro
     def test_main_parachute_settings(s):                                  # FSD 256-265, CFG-05
         s.assertTrue(update({**V, "flight": {"main_altitude_m": 50}})["ok"]); s.assertTrue(update({**V, "flight": {"main_altitude_m": 500}})["ok"])
         s.assertEqual(paths(update({**V, "flight": {"main_altitude_m": 49}})), ["flight.main_altitude_m"])

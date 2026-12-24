@@ -28,7 +28,24 @@ After an unexpected reset in flight, the state comes back from RTC memory and th
 
 The pyro outputs are locked low at the start of `app_main`. Only the fire task in `components/bean_pyro/bean_pyro.c` can drive them, after a decision by `pyro_logic.c` in a confirmed flight. The USB pin plays no part in a confirmed flight.
 
-After a reset in flight both the flight and the pyros continue. The state of both pyro slots is kept in RTC memory and is written before each pulse, so a brownout by a pulse never fires the same channel again. The pyros stay unarmed after a power loss or an outage of more than 10 s, and nothing fires after a restart while the barometer shows less than 15 m. If the barometer fails for 3 s under the drogue, the main parachute fires at any height.
+After a reset in flight both the flight and the pyros continue. The state of the four pyro slots is kept in RTC memory and is written before each pulse, so a brownout by a pulse never fires the same channel again. The pyros stay unarmed after a power loss or an outage of more than 10 s, and nothing fires after a restart while the barometer shows less than 15 m. If the barometer fails for 3 s under the drogue, the main parachute fires at any height.
+
+## Channel functions (V5)
+
+`components/bean_act/act_logic.c` decides which channel does what and when (FSD 13.1). It is pure C and runs in the PC tests (`tests/host/test_act.py`). Each of the six channels has a function: off, drogue, main, back-up or free action. A free action starts on one trigger (start, burnout, apogee, a height while climbing, a height while falling, landing), then waits its delay of 0 to 60 s. It only fires in a confirmed flight, at most once, and never on the ground. Recovery has the right of way: a free action waits while a recovery fire is pending.
+
+`components/bean_pyro/pyro_logic.c` holds one slot per pyro channel, named by its channel number. The drogue, the main, a back-up and a free action each use the slot of their own channel. Every slot has its own armed state and its own "fired in this session" latch. Arming arms every channel with a function, or none.
+
+`components/bean_act/act_run.c` is the glue between the two. It is pure C as well, so `tests/host/test_act_run.py` flies whole flights over the real decisions. It lists what to ask of the executor and which pending request to read, and turns each answer of the executor into: taken, fired, ask again (busy), or given up (a final refusal). The code between the flight states and these events (`bean_flight.c`) only runs on the device: it feeds the flight events, reports whether the recovery is pending, and decides when the executor may be asked at all.
+
+Rules that hold in the executor and in the glue:
+
+- A pyro channel is armed only when a pyro flight is selected, so when one of P0 to P3 is the drogue. Without a drogue the flight is a logger and no pyro can fire, also not a free action (SAF-03). The settings page warns about it.
+- A back-up fires when the device could not fire the drogue or the main. A recovery charge that fired cancels a back-up that did not fire yet.
+- Only the drogue waits inside the executor (the apogee lock and delay). A back-up and a free action are asked when the act layer lists them.
+- The fire task handles one request at a time, so a pulse can only start after the previous one ended. A free action is not asked while the drogue, the main or a back-up is pending.
+- Nothing fires after landing: the landing disarms every pyro. A free action with the landing trigger does nothing on a pyro channel.
+- After a reset in flight the decisions start again with the events that already happened. An action that fired is refused as already fired, one that was still waiting continues after its delay.
 
 ## Battery
 

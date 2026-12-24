@@ -385,5 +385,82 @@ class Act01Deploy(unittest.TestCase):
         self.assertEqual((d.drogue_ch, d.main_ch, d.backup_ch), (-1, -1, -1))
 
 
+class ActUsedPyros(unittest.TestCase):
+    """V5 part 5: which pyro channels a flight may fire. Every P0..P3 with a function, but only when
+    there is a drogue: SAF-03 lets a pyro fire only with the recovery set."""
+
+    def test_nothing_without_a_drogue(s):
+        for fns in ((FN_OFF,) * 6, (FN_FREE,) * 4 + (FN_OFF, FN_OFF), (FN_BACKUP,) * 4 + (FN_OFF, FN_OFF),
+                    (FN_MAIN, FN_FREE, FN_BACKUP, FN_FREE, FN_OFF, FN_OFF)):
+            s.assertEqual(used_pyros(cfg6(*fns)), [False] * 4, fns)
+
+    def test_the_drogue_alone(s):
+        s.assertEqual(used_pyros(cfg6(FN_OFF, FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_OFF)), [False, True, False, False])
+
+    def test_every_function_is_used(s):
+        s.assertEqual(used_pyros(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_FREE, FN_OFF, FN_OFF)), [True] * 4)
+        # A free action on a servo is not a pyro
+        s.assertEqual(used_pyros(cfg6(FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_FREE, FN_FREE)), [True, False, False, False])
+
+    def test_off_and_servos_are_not_armed(s):
+        s.assertEqual(used_pyros(cfg6(FN_OFF, FN_OFF, FN_FREE, FN_OFF, FN_FREE, FN_FREE)), [False] * 4)
+        s.assertEqual(used_pyros(cfg6(FN_DROGUE, FN_OFF, FN_FREE, FN_OFF, FN_FREE, FN_FREE)), [True, False, True, False])
+
+    def test_null_is_nothing(s):
+        s.assertEqual(used_pyros(None), [False] * 4)
+
+
+class ActAbandon(unittest.TestCase):
+    """V5 part 5: the glue cannot carry out a due action (the executor refused it for good)."""
+
+    def test_a_free_action_is_consumed_without_firing(s):
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_P0] = mkcfg(fn=FN_FREE, trig=TRIG_START)
+        c = ActCtl(cfgs)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)  # due
+        c.abandon(CH_P0)
+        s.assertEqual(c.status(CH_P0), ST_CANCELLED)
+        s.assertEqual(c.step(t_us=2_000_000, h=10, phase=PHASE_ASCENT, confirmed=True), [])
+
+    def test_a_new_session_fires_again(s):
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_P0] = mkcfg(fn=FN_FREE, trig=TRIG_START)
+        c = ActCtl(cfgs)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        c.abandon(CH_P0)
+        c.event(EV_DISARM, t_us=2_000_000)
+        c.event(EV_START, t_us=3_000_000, phase=PHASE_GROUND)
+        acts = c.step(t_us=3_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, False)])
+
+    def test_an_abandoned_back_up_may_become_due_again(s):
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_P2] = mkcfg(fn=FN_BACKUP)
+        c = ActCtl(cfgs)
+        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.status(CH_P2), ST_DUE)
+        c.abandon(CH_P2)
+        s.assertEqual(c.status(CH_P2), ST_CANCELLED)
+        s.assertEqual(c.step(t_us=2_500_000, h=75, phase=PHASE_DESCENT, confirmed=True), [])
+        # A later recovery failure is a new rescue
+        c.event(EV_RECOVERY_FAIL, t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
+        acts = c.step(t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P2, True)])
+
+    def test_abandon_changes_nothing_that_is_not_due(s):
+        cfgs = [mkcfg() for _ in range(6)]
+        cfgs[CH_P0] = mkcfg(fn=FN_FREE, trig=TRIG_START)
+        c = ActCtl(cfgs)
+        c.abandon(CH_P0)  # idle
+        s.assertEqual(c.status(CH_P0), ST_IDLE)
+        c.event(EV_START, t_us=0, phase=PHASE_GROUND)
+        c.step(t_us=1_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
+        c.settled(CH_P0, True)  # fired
+        c.abandon(CH_P0)
+        s.assertEqual(c.status(CH_P0), ST_DONE)  # a fired action stays spent
+
+
 if __name__ == "__main__":
     unittest.main()

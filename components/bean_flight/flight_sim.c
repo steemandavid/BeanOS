@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "bean_flight.h"
+#include "bean_pyro.h"
 #include "bean_storage.h"
 #include "esp_attr.h"
 #include "esp_partition.h"
@@ -301,8 +302,12 @@ static void run(char *c)
     case '?':
         bean_flight_get_status(&s);
         recorder_get_stats(&r);
+        char pyro[PYRO_CHANNELS + 1]; // V5: the state of every pyro channel, S A F
+        for (int i = 0; i < PYRO_CHANNELS; i++)
+            pyro[i] = "SAF"[bean_pyro_channel_state(i)];
+        pyro[PYRO_CHANNELS] = '\0';
         printf("\n@? %s h=%.1f v=%.1f max=%.1f tilt=%.1f problems=%lx free=%lu gap=%lu missed=%lu dropped=%lu fill=%lu "
-               "write=%lu failed=%d sim=%.1f dead=%d heap=%lu slow=%d minheap=%lu main=%u httpd=%u\n",
+               "write=%lu failed=%d sim=%.1f dead=%d heap=%lu slow=%d minheap=%lu main=%u httpd=%u pyro=%s\n",
                flight_logic_state_name(s.state),
                s.height,
                s.velocity,
@@ -322,7 +327,8 @@ static void run(char *c)
                s.slow_only,
                (unsigned long)esp_get_minimum_free_heap_size(),
                stack_left("main"),
-               stack_left("httpd"));
+               stack_left("httpd"),
+               pyro);
         break;
     default:
         break;

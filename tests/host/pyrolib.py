@@ -52,6 +52,13 @@ class Logic(ctypes.Structure):
     ]
 
 
+class Set(ctypes.Structure):
+    """V5: one slot per pyro channel (pyro_set_t), slot i belonging to channel i."""
+    _fields_ = [
+        ("ch", Logic * CHANNELS),
+    ]
+
+
 class FireT(ctypes.Structure):
     _fields_ = [
         ("session", ctypes.c_uint32),
@@ -98,29 +105,8 @@ class Dual(ctypes.Structure):
     ]
 
 
-def build():
-    """Compile pyro_logic.c once and return the module."""
-    global _lib
-    if _lib:
-        return _lib
-    so = os.path.join(tempfile.mkdtemp(), "pyro.so")
-    subprocess.check_call(
-        [
-            "gcc",
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-O2",
-            "-shared",
-            "-fPIC",
-            "-I" + os.path.join(PY, "include"),
-            os.path.join(PY, "pyro_logic.c"),
-            "-o",
-            so,
-        ]
-    )
-    L = ctypes.CDLL(so)
+def pyro_prototypes(L):
+    """The C signatures of the module (shared with the other test libraries)."""
     L.pyro_logic_init.argtypes = [ctypes.POINTER(Logic)]
     L.pyro_logic_arm.argtypes = [ctypes.POINTER(Logic), ctypes.c_int, ctypes.c_int]
     L.pyro_logic_arm.restype = ctypes.c_bool
@@ -158,11 +144,11 @@ def build():
     L.pyro_dual_init.argtypes = [ctypes.POINTER(Dual), ctypes.c_float, ctypes.c_bool]
     L.pyro_dual_drogue_fired.argtypes = [ctypes.POINTER(Dual), ctypes.c_uint64]
     L.pyro_dual_sample.argtypes = [
-        ctypes.POINTER(Dual),
-        ctypes.c_uint64,
-        ctypes.c_float,
-        ctypes.c_float,
-        ctypes.c_bool,
+    ctypes.POINTER(Dual),
+    ctypes.c_uint64,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_bool,
     ]
     L.pyro_dual_sample.restype = ctypes.c_bool
     L.pyro_dual_main_fired.argtypes = [ctypes.POINTER(Dual)]
@@ -174,17 +160,53 @@ def build():
     L.pyro_dual_log_fast.restype = ctypes.c_bool
     L.pyro_arm_code_use.argtypes = [ctypes.POINTER(ArmCode), ctypes.c_uint16, ctypes.c_int64]
     L.pyro_arm_code_use.restype = ctypes.c_bool
-    L.pyro_flight_can_arm.argtypes = [ctypes.POINTER(Logic), ctypes.POINTER(Logic), ctypes.c_bool,
-                                      ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    L.pyro_flight_can_arm.restype = ctypes.c_bool
+    L.pyro_set_init.argtypes = [ctypes.POINTER(Set)]
+    L.pyro_set_can_arm.argtypes = [ctypes.POINTER(Set), ctypes.POINTER(ctypes.c_bool * CHANNELS), ctypes.c_int]
+    L.pyro_set_can_arm.restype = ctypes.c_bool
+    L.pyro_set_arm.argtypes = [ctypes.POINTER(Set), ctypes.POINTER(ctypes.c_bool * CHANNELS), ctypes.c_int]
+    L.pyro_set_arm.restype = ctypes.c_bool
+    L.pyro_set_disarm.argtypes = [ctypes.POINTER(Set)]
+    L.pyro_set_slot_fired.argtypes = [ctypes.POINTER(Set), ctypes.c_int]
+    L.pyro_set_slot_fired.restype = ctypes.c_bool
+    L.pyro_set_any_fired.argtypes = [ctypes.POINTER(Set)]
+    L.pyro_set_any_fired.restype = ctypes.c_bool
+    L.pyro_set_state.argtypes = [ctypes.POINTER(Set)]
+    L.pyro_set_state.restype = ctypes.c_int
+    L.pyro_set_resume.argtypes = [ctypes.POINTER(Set), ctypes.POINTER(Set), ctypes.c_float]
     L.pyro_fire_request.argtypes = [ctypes.POINTER(FireT), ctypes.POINTER(Logic), ctypes.POINTER(Context),
-                                    ctypes.c_bool, ctypes.c_uint64, ctypes.c_uint32]
+                                ctypes.c_bool, ctypes.c_uint64, ctypes.c_uint32]
     L.pyro_fire_request.restype = ctypes.c_int
     L.pyro_fire_step.argtypes = [ctypes.POINTER(FireT), ctypes.POINTER(Logic), ctypes.c_bool, ctypes.c_uint64]
     L.pyro_fire_step.restype = ctypes.c_int
     L.pyro_logic_resume.argtypes = [ctypes.POINTER(Logic), ctypes.POINTER(Logic), ctypes.c_float]
     L.pyro_resume_may_fire.argtypes = [ctypes.c_bool, ctypes.c_bool, ctypes.c_uint64, ctypes.c_float]
     L.pyro_resume_may_fire.restype = ctypes.c_bool
+
+def build():
+    """Compile pyro_logic.c once and return the module."""
+    global _lib
+    if _lib:
+        return _lib
+    so = os.path.join(tempfile.mkdtemp(), "pyro.so")
+    subprocess.check_call(
+        [
+            "gcc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-I" + os.path.join(PY, "include"),
+            os.path.join(PY, "pyro_logic.c"),
+            "-o",
+            so,
+        ]
+    )
+    L = ctypes.CDLL(so)
+    L = ctypes.CDLL(so)
+    pyro_prototypes(L)
     _lib = L
     return L
 
@@ -226,7 +248,9 @@ class Pyro:
         """Ask for a fire like the device does; returns (reason, fire)."""
         f = FireT()
         ctx = Context(recovery, True, False, not main)
-        return s.L.pyro_fire_request(f, s.p, ctx, main, now_us, delay_ms), f
+        # The drogue slot has the apogee gate; every other slot (the main, a back-up, a free
+        # action) decides its own moment and does not.
+        return s.L.pyro_fire_request(f, s.p, ctx, not main, now_us, delay_ms), f
 
     def step(s, f, now_us, usb=False):
         return s.L.pyro_fire_step(f, s.p, usb, now_us)
@@ -293,8 +317,49 @@ def resume_may_fire(baro_ok, settled, since_ms, altitude_m):
     return bool(build().pyro_resume_may_fire(baro_ok, settled, since_ms * 1000, altitude_m))
 
 
-def flight_can_arm(drogue, main, dual=True, channel=0, main_channel=1, pulse=PULSE_DEFAULT):
-    return bool(build().pyro_flight_can_arm(drogue.p, main.p, dual, channel, main_channel, pulse))
+class PyroSet:
+    """V5 (FSD 13.1): one slot per pyro channel, slot i belonging to channel i. The drogue, the
+    main parachute, the back-up and the free actions each use the slot of their own channel.
+    A fresh instance is safe (B20)."""
+
+    def __init__(s):
+        s.L = build()
+        s.s = Set()
+        s.L.pyro_set_init(ctypes.byref(s.s))
+
+    @staticmethod
+    def _used(used):
+        assert len(used) == CHANNELS
+        return (ctypes.c_bool * CHANNELS)(*[bool(u) for u in used])
+
+    def can_arm(s, used, pulse=PULSE_DEFAULT):
+        return bool(s.L.pyro_set_can_arm(ctypes.byref(s.s), s._used(used), pulse))
+
+    def arm(s, used, pulse=PULSE_DEFAULT):
+        return bool(s.L.pyro_set_arm(ctypes.byref(s.s), s._used(used), pulse))
+
+    def disarm(s):
+        s.L.pyro_set_disarm(ctypes.byref(s.s))
+
+    def slot(s, channel):
+        """A Pyro view of one slot: it shares the memory of the set."""
+        p = Pyro()
+        p.p = s.s.ch[channel]
+        return p
+
+    def state(s, channel=None):
+        return s.L.pyro_set_state(ctypes.byref(s.s)) if channel is None else s.slot(channel).state()
+
+    def fired(s, channel=None):
+        if channel is None:
+            return bool(s.L.pyro_set_any_fired(ctypes.byref(s.s)))
+        return bool(s.L.pyro_set_slot_fired(ctypes.byref(s.s), channel))
+
+    def resume(s, outage_s=1.0):
+        """The same set after a reset in flight."""
+        q = PyroSet()
+        s.L.pyro_set_resume(ctypes.byref(q.s), ctypes.byref(s.s), outage_s)
+        return q
 
 
 def arm_tilt_refused(recovery_single, tilt_deg):

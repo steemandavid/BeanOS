@@ -513,7 +513,7 @@ static void check_together(work_t *w)
     static const char arm_pyros[] = "flight.auto_arm_pyros";
     static const char *channels[] = { "p0", "p1", "p2", "p3", "s0", "s1" };
     cJSON *p                      = (cJSON *)config_find(w->out->config, arm_pyros);
-    int drogue = 0, main_par = 0, backup = 0;
+    int drogue = 0, main_par = 0, backup = 0, pyro_free = 0;
     for (size_t i = 0; i < 6; i++)
     {
         char path[96];
@@ -534,6 +534,10 @@ static void check_together(work_t *w)
         else if (strcmp(fn->valuestring, "backup") == 0)
         {
             backup++;
+        }
+        else if (strcmp(fn->valuestring, "free") == 0 && i < 4)
+        {
+            pyro_free++;
         }
     }
     if (p != NULL && cJSON_IsTrue(p) && drogue == 0 && main_par == 0)
@@ -557,6 +561,12 @@ static void check_together(work_t *w)
     if (backup > 0 && drogue == 0 && main_par == 0)
     {
         add_warning(w, "a back-up function without a drogue or main parachute to back up");
+    }
+    // SAF-03: a pyro fires only with the recovery set, and a main without a drogue is no deploy. So a free
+    // action on P0 to P3 would be armed never and fire never
+    if (pyro_free > 0 && drogue == 0)
+    {
+        add_warning(w, "a free action on a pyro channel never fires without a drogue parachute");
     }
 }
 
