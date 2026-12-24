@@ -7,6 +7,7 @@ acceptance rows are checked on the exact logic:
   ACT-02  a free action starts on one of six events, delay 0..60 s, minimum altitude
   ACT-03  a free action only in a confirmed flight and at most once; a servo may move again after landing
   ACT-04  recovery always wins over a free action
+  ACT-10  a back-up always fires, one second after the parachute it backs up
   ACT-09  there is no "motor" function (V8); out-of-range values are rejected
 
 Run with: python3 -m unittest test_act
@@ -241,57 +242,100 @@ class Act03ConfirmedOnce(unittest.TestCase):
 
 
 class Act04RecoveryWins(unittest.TestCase):
-    """ACT-04: recovery always wins over a free action; the backup is the
-    recovery itself and is listed first."""
+    """ACT-04: recovery always wins over a free action; the back-up is the recovery itself and is
+    listed first."""
 
-    def _backup_free(self):
-        # P0 = backup rescue, P1 = a free action that is also due.
-        cfgs = [mkcfg() for _ in range(6)]
-        cfgs[CH_P0] = mkcfg(fn=FN_BACKUP)
-        cfgs[CH_P1] = mkcfg(fn=FN_FREE, trig=TRIG_START)
-        return ActCtl(cfgs)
-
-    def test_free_action_waits_while_recovery_is_active(self):
-        c = self._backup_free()
+    def test_free_action_waits_while_recovery_is_active(s):
+        # P0 = a back-up parachute, P1 = a free action that is also due.
+        c = ActCtl(cfg6(FN_BACKUP, FN_FREE, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
         c.event(EV_START, t_us=0, phase=PHASE_GROUND)
-        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        c.event(EV_DROGUE_FIRED, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        c.step(t_us=3_000_000, h=75, phase=PHASE_ASCENT, confirmed=True)  # the free action is due now
         # While the recovery fire is due, the free action waits but stays due.
-        acts = c.step(t_us=2_500_000, h=70, phase=PHASE_DESCENT, confirmed=True, recovery_active=True)
-        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, True)])
-        self.assertEqual(c.status(CH_P1), ST_DUE)
+        acts = c.step(t_us=3_500_000, h=70, phase=PHASE_DESCENT, confirmed=True, recovery_active=True)
+        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, True)])
+        s.assertEqual(c.status(CH_P1), ST_DUE)
         # The recovery settles: the free action is listed again.
         c.settled(CH_P0, True)
-        acts = c.step(t_us=3_000_000, h=60, phase=PHASE_DESCENT, confirmed=True, recovery_active=False)
-        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P1, False)])
+        acts = c.step(t_us=4_000_000, h=60, phase=PHASE_DESCENT, confirmed=True, recovery_active=False)
+        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P1, False)])
 
-    def test_backup_is_due_immediately_on_the_first_failure(self):
-        c = self._backup_free()
+
+class Act10BackupAlways(unittest.TestCase):
+    """ACT-10 (B24, David 2026-12-24): a back-up always fires, also when its parachute fired and
+    opened. It is due one second after that parachute fired, or should have fired and could not."""
+
+    def test_due_one_second_after_its_parachute(s):
+        c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        s.assertFalse(c.backup_pending())
+        c.event(EV_DROGUE_FIRED, t_us=5_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        s.assertTrue(c.backup_pending())  # from the fire on, the free actions wait for it (ACT-04)
+        s.assertEqual(c.step(t_us=5_999_000, h=79, phase=PHASE_DESCENT, confirmed=True), [])
+        acts = c.step(t_us=6_000_000, h=78, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P1, True)])
+        s.assertTrue(c.backup_pending())  # still, until it fired
+        c.settled(CH_P1, True)
+        s.assertFalse(c.backup_pending())
+
+    def test_fires_once(s):
+        c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        c.event(EV_DROGUE_FIRED, t_us=5_000_000, phase=PHASE_DESCENT, confirmed=True)
+        c.step(t_us=6_000_000, phase=PHASE_DESCENT, confirmed=True)
+        c.settled(CH_P1, True)
+        s.assertEqual(c.status(CH_P1), ST_DONE)
+        # The parachute "fires" again (a restart replays it): the back-up is spent
+        c.event(EV_DROGUE_FIRED, t_us=9_000_000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=20_000_000, phase=PHASE_DESCENT, confirmed=True), [])
+        s.assertEqual(c.status(CH_P1), ST_DONE)
+
+    def test_back_up_of_the_main_follows_the_main(s):
+        c = ActCtl(backups(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF), (CH_P2, BACKUP_MAIN)))
+        c.event(EV_DROGUE_FIRED, t_us=5_000_000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=30_000_000, phase=PHASE_DESCENT, confirmed=True), [])  # not the drogue
+        s.assertFalse(c.backup_pending())
+        c.event(EV_MAIN_FIRED, t_us=40_000_000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=40_999_000, phase=PHASE_DESCENT, confirmed=True), [])
+        acts = c.step(t_us=41_000_000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P2, True)])
+
+    def test_back_up_of_the_drogue_ignores_the_main(s):
+        c = ActCtl(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))  # back-up of the drogue (default)
+        c.event(EV_MAIN_FIRED, t_us=5_000_000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=30_000_000, phase=PHASE_DESCENT, confirmed=True), [])
+
+    def test_one_event_for_fired_and_for_a_dud(s):
+        # The device cannot tell an open parachute from a dud, so both are the same event and the
+        # back-up follows either way: that is the point of B24.
+        for _ in range(2):
+            c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+            c.event(EV_DROGUE_FIRED, t_us=0, phase=PHASE_DESCENT, confirmed=True)
+            s.assertEqual([(a.ch, a.is_backup) for a in c.step(t_us=BACKUP_DELAY_MS * 1000, phase=PHASE_DESCENT, confirmed=True)], [(CH_P1, True)])
+
+    def test_two_back_ups_of_the_same_parachute_both_fire(s):
+        c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
+        c.event(EV_DROGUE_FIRED, t_us=0, phase=PHASE_DESCENT, confirmed=True)
+        acts = c.step(t_us=BACKUP_DELAY_MS * 1000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(sorted((a.ch, a.is_backup) for a in acts), [(CH_P1, True), (CH_P2, True)])
+
+    def test_nothing_before_its_parachute(s):
+        c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
         c.event(EV_START, t_us=0, phase=PHASE_GROUND)
-        # No delay: the rescue is due the moment the recovery fails. It is listed
-        # first (ACT-04); the free action may still be listed in the same step.
-        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
-        acts = c.step(t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
-        self.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, True), (CH_P1, False)])
+        c.event(EV_BURNOUT, t_us=1_000_000, phase=PHASE_ASCENT, confirmed=True)
+        c.event(EV_APOGEE, t_us=2_000_000, phase=PHASE_ASCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=999_000_000, h=10, phase=PHASE_DESCENT, confirmed=True), [])
+        s.assertEqual(c.status(CH_P1), ST_IDLE)
 
-    def test_recovery_ok_cancels_a_due_backup(self):
-        c = self._backup_free()
-        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
-        self.assertEqual(c.status(CH_P0), ST_DUE)
-        # The recovery succeeded after all: the unfired backup is consumed.
-        c.event(EV_RECOVERY_OK, t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
-        self.assertEqual(c.status(CH_P0), ST_CANCELLED)
-        self.assertEqual(c.step(t_us=4_000_000, h=60, phase=PHASE_DESCENT, confirmed=True), [])
+    def test_the_delay_setting_does_not_change_the_second(s):
+        c = ActCtl([mkcfg(fn=FN_BACKUP, delay_ms=50_000) if i == CH_P1 else mkcfg(fn=FN_DROGUE if i == CH_P0 else FN_OFF) for i in range(6)])
+        c.event(EV_DROGUE_FIRED, t_us=0, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=999_000, phase=PHASE_DESCENT, confirmed=True), [])
+        s.assertEqual(len(c.step(t_us=1_000_000, phase=PHASE_DESCENT, confirmed=True)), 1)
 
-    def test_a_fired_backup_stays_spent(self):
-        # A pyro charge that has fired is spent: a later failure does not re-arm it.
-        c = self._backup_free()
-        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
-        c.settled(CH_P0, True)
-        self.assertEqual(c.status(CH_P0), ST_DONE)
-        c.event(EV_RECOVERY_OK, t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
-        c.event(EV_RECOVERY_FAIL, t_us=4_000_000, h=60, phase=PHASE_DESCENT, confirmed=True)
-        self.assertEqual(c.status(CH_P0), ST_DONE)
-        self.assertEqual(c.step(t_us=5_000_000, h=50, phase=PHASE_DESCENT, confirmed=True), [])
+    def test_backup_of_out_of_range_is_rejected(s):
+        L = build()
+        s.assertTrue(L.act_cfg_ok(mkcfg(fn=FN_BACKUP, backup_of=BACKUP_MAIN)))
+        s.assertFalse(L.act_cfg_ok(mkcfg(fn=FN_BACKUP, backup_of=2)))
+        s.assertFalse(L.act_cfg_ok(mkcfg(backup_of=-1)))
 
 
 class ActFindAndStatus(unittest.TestCase):
@@ -435,19 +479,18 @@ class ActAbandon(unittest.TestCase):
         acts = c.step(t_us=3_000_000, h=5, phase=PHASE_ASCENT, confirmed=True)
         s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P0, False)])
 
-    def test_an_abandoned_back_up_may_become_due_again(s):
-        cfgs = [mkcfg() for _ in range(6)]
-        cfgs[CH_P2] = mkcfg(fn=FN_BACKUP)
-        c = ActCtl(cfgs)
-        c.event(EV_RECOVERY_FAIL, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+    def test_an_abandoned_back_up_is_not_asked_again(s):
+        # The executor refused it for good (for example: the pyros were disarmed). The same parachute
+        # event does not bring it back: one charge, one attempt.
+        c = ActCtl(cfg6(FN_DROGUE, FN_OFF, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
+        c.event(EV_DROGUE_FIRED, t_us=2_000_000, h=80, phase=PHASE_DESCENT, confirmed=True)
+        c.step(t_us=3_000_000, h=75, phase=PHASE_DESCENT, confirmed=True)
         s.assertEqual(c.status(CH_P2), ST_DUE)
         c.abandon(CH_P2)
         s.assertEqual(c.status(CH_P2), ST_CANCELLED)
-        s.assertEqual(c.step(t_us=2_500_000, h=75, phase=PHASE_DESCENT, confirmed=True), [])
-        # A later recovery failure is a new rescue
-        c.event(EV_RECOVERY_FAIL, t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
-        acts = c.step(t_us=3_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
-        s.assertEqual([(a.ch, a.is_backup) for a in acts], [(CH_P2, True)])
+        c.event(EV_DROGUE_FIRED, t_us=4_000_000, h=70, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual(c.step(t_us=9_000_000, h=60, phase=PHASE_DESCENT, confirmed=True), [])
+        s.assertFalse(c.backup_pending())
 
     def test_abandon_changes_nothing_that_is_not_due(s):
         cfgs = [mkcfg() for _ in range(6)]

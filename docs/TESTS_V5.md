@@ -16,7 +16,8 @@ Advanced actuation (FSD 13.1), the act layer of V5. What is verified where:
 | ACT-01 | Every combination flies | PC (`test_act_run.py`): all 2500 combinations through a whole flight. Only the free actions on pyro channels fire, each once, and only when one of P0 to P3 is the drogue. A back-up that is not needed never fires |
 | ACT-02 | A free action starts on one of six events, delay 0 to 60 s, minimum altitude 0 to 1000 m | PC (`test_act.py`): all six triggers fire at their crossing, the delay waits the full 60 s, the altitude is a floor (the descent trigger fires at/below it). PC (`test_act_run.py`): the delay runs in the act layer, so the executor gets none; start, burnout, apogee and a height while falling each fire their own channel; below the floor nothing fires |
 | ACT-03 | A free action only in a confirmed flight, at most once; a servo may move again after landing | PC (`test_act.py`): no action unconfirmed or on a false start, fired once and not again, a servo re-fires after landing, a pyro never fires on the ground. PC (`test_act_run.py`): nothing is asked before the confirmation or after a false launch, the channel fires once, nothing is asked when the flight task forbids it (a restart without a fresh height), nothing fires after landing, also not with the `landing` trigger |
-| ACT-04 | Recovery always wins over a free action; the backup is the recovery and is listed first | PC (`test_act.py`): the free action waits while the recovery is due, the backup is due at once on the first failure and cancelled on a recovery ok, a fired backup stays spent. PC (`test_act_run.py`): a free action is not asked while a recovery fire or a back-up is pending, the back-up fires on the first recovery failure and is spent, a recovery that succeeds first cancels it |
+| ACT-04 | Recovery always wins over a free action; a back-up counts as recovery | PC (`test_act.py`): the free action waits while the recovery is due, a back-up is the recovery and is listed first. PC (`test_act_run.py`): a free action is not asked while a recovery fire is pending, nor while a back-up still has to fire; it follows the back-up |
+| ACT-10 | A back-up always fires, 1 s after the parachute it backs up (`backup_of`: drogue or main) | PC (`test_act.py`): due 1.000 s after the drogue fired, also when it fired and opened, once; a back-up of the main follows the main and ignores the drogue, and the other way round; two back-ups of one parachute both fire; nothing before its parachute; the delay setting of the channel does not change the second; an out-of-range `backup_of` is rejected. PC (`test_act_run.py`): the back-up pulse starts 1 s after the drogue pulse, also when the drogue could not fire, counted from the pulse and not from when the flight task noticed it; a free action waits for the back-up and fires after it. PC (`test_config.py`): a back-up of the main without a main is an error, bad values are refused, a repaired file gets the default |
 | ACT-08 | The page warns about conflicting settings | PC (`test_config.py`): a free action on a pyro channel without a drogue gives "a free action on a pyro channel never fires without a drogue parachute". The page says that a pyro does not fire after landing |
 | ACT-09 | No "motor" function (V8); out-of-range values are rejected | PC: 5 and -1 are refused, the five real functions are accepted |
 | SAF-03 | Every gate of a pyro fire, also for a back-up and a free action | PC (`test_pyro.py`): a back-up and a free action have no apogee gate (the flight decided the moment) and need armed, recovery set, confirmed and not fired before. PC (`test_act_run.py`): without a recovery set nothing fires, a final refusal is asked once, a busy executor is asked again, a pending request is polled and never asked twice, a disarm cancels a fire that waits |
@@ -34,10 +35,8 @@ Not tested yet, and why:
 
 - **On the device:** nothing of part 5. It needs the simulation build on the SkyBean and someone to stand
   it upright for arming. The procedure is below.
-- **A back-up when a parachute did not open:** not built. The device cannot see that a charge opened
-  nothing, so a back-up fires only when the device could not fire the drogue or the main, and that
-  refusal practically cannot happen in a confirmed flight. Whether a back-up must also fire when the craft
-  still falls fast after the main fired is a decision for David (it needs a new row in the FSD).
+- **A back-up on the device:** built since David's decision of 2026-12-24 (ACT-10) and not run on the
+  device. It is step 8 below.
 - **A free action on the servos:** the next increment, after O2 and O15 are measured.
 - **The code between the flight states and the act events** (`act_on_event`, `poll_actions` and the rest
   in `bean_flight.c`): device code. The PC tests feed the events as that code derives them.
@@ -81,8 +80,12 @@ device must stand within 20 degrees of vertical to arm a pyro flight.
    log has no fire for P2.
 7. **A free action needs a drogue (part 5, not run yet).** Only `p2 = free`. Arming is that of a logger
    (no arm code, no refusal for tilt), the page warns on saving, and P2 stays S: nothing is armed.
-8. **A back-up (part 5):** there is no bench test. No command can make the executor refuse a recovery
-   fire in a confirmed flight. It is covered on the PC only.
+8. **A back-up (ACT-10, not run yet).** `p0 = drogue`, `p1 = main`, `p2 = backup` of the drogue (the
+   default), `p3 = backup` of the main. Arm, `s 75 1.6`, poll `?`. Expected: P0 at the top, P2 about 1 s
+   after the P0 pulse started, P1 about 10 m around the set altitude, P3 about 1 s after the P1 pulse.
+   Two pulses never overlap: with the standard pulse of 1000 ms the back-up starts as the first pulse
+   ends. Afterwards `pyro=FFFF`. The page shows "P2: back-up of the drogue, 1 s later" and the same for
+   P3 with the main. Setting a back-up of the main without a main channel is refused on saving.
 
 If no pyro channel has the `drogue` function, the flight arms as a logger and the pyros never arm. A
 `main` without a `drogue` is the same, because the main follows the drogue (FL-08).

@@ -1,8 +1,8 @@
 // act_logic.c — the per-channel decisions of FSD 13.1 (V5 part 2): ACT-01 the
 // channel functions, ACT-02 the free-action trigger/delay/minimum altitude,
 // ACT-03 the once-per-confirmed-flight rule (with the servo-after-landing clause),
-// ACT-04 recovery winning over a free action, and ACT-09 the absence of a
-// "motor" function. Pure C: no RTOS, no hardware, no configuration access, so
+// ACT-04 recovery winning over a free action, ACT-09 the absence of a
+// "motor" function, and ACT-10 the back-up that always follows its parachute. Pure C: no RTOS, no hardware, no configuration access, so
 // the PC tests (tests/host/test_act.py) run the exact same code as the device.
 
 #include "act_logic.h"
@@ -68,6 +68,16 @@ act_status_t act_status(const act_t *a, act_channel_t ch)
     return a->ch[ch].status;
 }
 
+bool act_backup_pending(const act_t *a)
+{
+    if (a == NULL)
+        return false;
+    for (int i = 0; i < ACT_CHANNELS; i++)
+        if (a->ch[i].cfg.fn == ACT_FN_BACKUP && (a->ch[i].status == ACT_ST_LATCHED || a->ch[i].status == ACT_ST_DUE))
+            return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Validation (ACT-01 / ACT-08 / ACT-09)
 // ---------------------------------------------------------------------------
@@ -80,6 +90,8 @@ bool act_cfg_ok(const act_cfg_t *cfg)
         return false; // ACT-09: no other function exists (no "motor" until V8)
     if (cfg->trig < ACT_TRIG_START || cfg->trig > ACT_TRIG_LANDED)
         return false;
+    if (cfg->backup_of != ACT_BACKUP_DROGUE && cfg->backup_of != ACT_BACKUP_MAIN)
+        return false; // ACT-10: a back-up follows the drogue or the main, nothing else
     if (!act_delay_in_range(cfg->delay_ms))
         return false;
     return act_min_alt_in_range(cfg->min_alt_m);
@@ -160,7 +172,7 @@ void act_init(act_t *a, const act_cfg_t cfgs[ACT_CHANNELS])
         if (cfgs != NULL)
             a->ch[i].cfg = cfgs[i];
         else
-            a->ch[i].cfg = (act_cfg_t){ ACT_FN_OFF, ACT_TRIG_START, 0, 0.0f };
+            a->ch[i].cfg = (act_cfg_t){ ACT_FN_OFF, ACT_TRIG_START, 0, 0.0f, ACT_BACKUP_DROGUE };
     act_reset(a);
 }
 
@@ -174,7 +186,6 @@ void act_reset(act_t *a)
         a->ch[i].latch_us      = 0;
         a->ch[i].was_confirmed = false;
     }
-    a->backup_due = false;
 }
 
 void act_event(act_t *a, const act_ctx_t *ctx, act_event_t ev)
@@ -214,37 +225,17 @@ void act_event(act_t *a, const act_ctx_t *ctx, act_event_t ev)
             }
         }
         break;
-    case ACT_EV_RECOVERY_FAIL:
-        // The recovery window closed without success: a backup rescue is due
-        // immediately (no delay: it is the rescue). A backup that already fired
-        // stays done; a backup that was cancelled by a recovery ok may be due
-        // again on a later failure.
-        if (!a->backup_due)
+    case ACT_EV_DROGUE_FIRED:
+    case ACT_EV_MAIN_FIRED:
+        // ACT-10 (B24): a back-up always fires, also when its parachute fired and opened. Every back-up
+        // of that parachute is due ACT_BACKUP_DELAY_MS after the moment it fired, or should have fired
+        // and could not. One event covers both: the device cannot tell an open parachute from a dud.
+        for (int i = 0; i < ACT_CHANNELS; i++)
         {
-            a->backup_due = true;
-            for (int i = 0; i < ACT_CHANNELS; i++)
-            {
-                act_ch_t *c = &a->ch[i];
-                if (c->cfg.fn == ACT_FN_BACKUP && c->status != ACT_ST_DONE && c->status != ACT_ST_DUE)
-                {
-                    c->status   = ACT_ST_DUE;
-                    c->latch_us = now;
-                }
-            }
-        }
-        break;
-    case ACT_EV_RECOVERY_OK:
-        // Recovery succeeded: a due-but-unfired backup is consumed (cancelled),
-        // so it does not fire after the fact.
-        if (a->backup_due)
-        {
-            a->backup_due = false;
-            for (int i = 0; i < ACT_CHANNELS; i++)
-            {
-                act_ch_t *c = &a->ch[i];
-                if (c->cfg.fn == ACT_FN_BACKUP && c->status == ACT_ST_DUE)
-                    c->status = ACT_ST_CANCELLED;
-            }
+            act_ch_t *c        = &a->ch[i];
+            act_backup_of_t of = ev == ACT_EV_DROGUE_FIRED ? ACT_BACKUP_DROGUE : ACT_BACKUP_MAIN;
+            if (c->cfg.fn == ACT_FN_BACKUP && c->status == ACT_ST_IDLE && c->cfg.backup_of == of)
+                latch_channel(a, i, now);
         }
         break;
     case ACT_EV_FALSE_LAUNCH:
@@ -277,12 +268,13 @@ int act_step(act_t *a, const act_ctx_t *ctx, act_action_t *out, int max)
         }
         if (ctx->confirmed && (c->status == ACT_ST_LATCHED || c->status == ACT_ST_DUE))
             c->was_confirmed = true; // ACT-03: latched in a confirmed flight
+        uint32_t delay_ms = c->cfg.fn == ACT_FN_BACKUP ? ACT_BACKUP_DELAY_MS : c->cfg.delay_ms; // ACT-10: fixed
         if (c->status == ACT_ST_LATCHED && now >= c->latch_us &&
-            (uint64_t)(now - c->latch_us) >= (uint64_t)c->cfg.delay_ms * 1000)
+            (uint64_t)(now - c->latch_us) >= (uint64_t)delay_ms * 1000)
             c->status = ACT_ST_DUE;
     }
     int n = 0;
-    // Backup rescues first (they are the recovery, ACT-04), then free actions,
+    // Back-up parachutes first (they are the recovery, ACT-04), then free actions,
     // which wait while a recovery fire is due or pending (ACT-04) and honor the
     // ACT-02/ACT-03 fire gates.
     for (int i = 0; i < ACT_CHANNELS && n < max; i++)
@@ -311,16 +303,12 @@ static void act_settle(act_t *a, act_channel_t ch, bool ok, bool give_up)
         return;
     if (give_up)
     {
-        c->status = ACT_ST_CANCELLED; // consumed without firing; a back-up may become due on a later failure
-        if (c->cfg.fn == ACT_FN_BACKUP)
-            a->backup_due = false;
+        c->status = ACT_ST_CANCELLED; // consumed without firing
         return;
     }
     if (!ok)
         return; // stay due: the glue may ask again (a reset or landing ends it)
-    c->status = ACT_ST_DONE; // fired once: spent for this flight (ACT-03)
-    if (c->cfg.fn == ACT_FN_BACKUP)
-        a->backup_due = false;
+    c->status = ACT_ST_DONE; // fired once: spent for this flight (ACT-03, ACT-10)
 }
 
 void act_abandon(act_t *a, act_channel_t ch)

@@ -17,7 +17,11 @@ TRIG_START, TRIG_BURNOUT, TRIG_APOGEE, TRIG_ALT_UP, TRIG_ALT_DOWN, TRIG_LANDED =
 
 # The events the glue feeds (0..2 line up with the same-named triggers).
 EV_START, EV_BURNOUT, EV_APOGEE, EV_LANDED = range(4)
-EV_RECOVERY_FAIL, EV_RECOVERY_OK, EV_FALSE_LAUNCH, EV_DISARM = range(4, 8)
+EV_DROGUE_FIRED, EV_MAIN_FIRED, EV_FALSE_LAUNCH, EV_DISARM = range(4, 8)
+
+# ACT-10 (B24): which parachute a back-up backs up, and how long it waits.
+BACKUP_DROGUE, BACKUP_MAIN = 0, 1
+BACKUP_DELAY_MS = 1000
 
 # The flight phase as seen by the act layer.
 PHASE_GROUND, PHASE_ASCENT, PHASE_DESCENT, PHASE_LANDED = range(4)
@@ -41,6 +45,7 @@ class Cfg(ctypes.Structure):
         ("trig", ctypes.c_int),
         ("delay_ms", ctypes.c_uint32),
         ("min_alt_m", ctypes.c_float),
+        ("backup_of", ctypes.c_int),
     ]
 
 
@@ -73,7 +78,6 @@ class Channel(ctypes.Structure):
 class Act(ctypes.Structure):
     _fields_ = [
         ("ch", Channel * 6),
-        ("backup_due", ctypes.c_bool),
     ]
 
 
@@ -109,6 +113,8 @@ def act_prototypes(L):
     L.act_cfg_of.restype = ctypes.POINTER(Cfg)
     L.act_status.argtypes = [ctypes.POINTER(Act), ctypes.c_int]
     L.act_status.restype = ctypes.c_int
+    L.act_backup_pending.argtypes = [ctypes.POINTER(Act)]
+    L.act_backup_pending.restype = ctypes.c_bool
     L.act_init.argtypes = [ctypes.POINTER(Act), ctypes.POINTER(Cfg * 6)]
     L.act_init.restype = None
     L.act_reset.argtypes = [ctypes.POINTER(Act)]
@@ -153,9 +159,18 @@ def build():
     return L
 
 
-def mkcfg(fn=FN_OFF, trig=TRIG_START, delay_ms=0, min_alt_m=0.0):
-    """One channel config (ACT-01: the five functions)."""
-    return Cfg(fn, trig, delay_ms, float(min_alt_m))
+def mkcfg(fn=FN_OFF, trig=TRIG_START, delay_ms=0, min_alt_m=0.0, backup_of=BACKUP_DROGUE):
+    """One channel config (ACT-01: the five functions; ACT-10: which parachute a back-up backs up)."""
+    return Cfg(fn, trig, delay_ms, float(min_alt_m), backup_of)
+
+
+def backups(cfgs, *pairs):
+    """Six configs with backup_of set: backups(cfg6(...), (CH_P2, BACKUP_MAIN), ...)."""
+    cfgs = list(cfgs)
+    for ch, which in pairs:
+        c = cfgs[ch]
+        cfgs[ch] = mkcfg(fn=c.fn, trig=c.trig, delay_ms=c.delay_ms, min_alt_m=c.min_alt_m, backup_of=which)
+    return cfgs
 
 
 def macts(cfgs):
@@ -211,6 +226,9 @@ class ActCtl:
 
     def status(s, ch):
         return s.L.act_status(ctypes.byref(s.a), ch)
+
+    def backup_pending(s):
+        return bool(s.L.act_backup_pending(ctypes.byref(s.a)))
 
     def find(s, fn):
         return s.L.act_find(ctypes.byref(s.a), fn)

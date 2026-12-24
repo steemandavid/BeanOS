@@ -263,7 +263,7 @@ static void act_cfgs_from_store(act_cfg_t *cfgs)
     const cJSON *act                       = cJSON_GetObjectItem(config_store_get(), "act");
     for (int i = 0; i < ACT_CHANNELS; i++)
     {
-        cfgs[i]            = (act_cfg_t){ ACT_FN_OFF, ACT_TRIG_START, 0, 0.0f };
+        cfgs[i]            = (act_cfg_t){ ACT_FN_OFF, ACT_TRIG_START, 0, 0.0f, ACT_BACKUP_DROGUE };
         const cJSON *ch    = cJSON_GetObjectItem(act, chans[i]);
         cfgs[i].fn         = act_fn_of(cJSON_GetObjectItem(ch, "function"));
         cfgs[i].trig       = act_trig_of(cJSON_GetObjectItem(ch, "trigger"));
@@ -273,6 +273,10 @@ static void act_cfgs_from_store(act_cfg_t *cfgs)
         const cJSON *alt = cJSON_GetObjectItem(ch, "min_altitude_m");
         if (cJSON_IsNumber(alt) && alt->valuedouble >= 0.0 && alt->valuedouble <= 1000.0)
             cfgs[i].min_alt_m = (float)alt->valuedouble;
+        // ACT-10: which parachute a back-up backs up. A missing or unknown value is the drogue (the default)
+        const cJSON *of = cJSON_GetObjectItem(ch, "backup_of");
+        cfgs[i].backup_of =
+          cJSON_IsString(of) && strcmp(of->valuestring, "main") == 0 ? ACT_BACKUP_MAIN : ACT_BACKUP_DROGUE;
     }
 }
 
@@ -528,16 +532,16 @@ static act_ctx_t act_context(uint64_t now, bool recovery_active)
     return ctx;
 }
 
-// A recovery charge fired (or was refused): ACT-04, a back-up is due on the first failure and a recovery
-// that succeeds cancels a back-up that did not fire yet
-static void recovery_result(uint64_t now, bool ok)
+// ACT-10 (B24): the drogue or the main fired, or should have fired and could not. Either way every
+// back-up of it is due one second after that moment: when the pulse started, or now when it could not.
+static void recovery_result(bool main, bool ok, uint64_t when_us)
 {
     if (!has_pyros(&active))
     {
-        return; // a logger has no recovery to fail (its apogee ask is refused as a matter of course)
+        return; // a logger has no recovery to follow (its apogee ask is refused as a matter of course)
     }
-    act_ctx_t ctx = act_context(now, false);
-    act_event(&act, &ctx, ok ? ACT_EV_RECOVERY_OK : ACT_EV_RECOVERY_FAIL);
+    act_ctx_t ctx = act_context(when_us, false); // the moment the back-ups count from
+    act_event(&act, &ctx, main ? ACT_EV_MAIN_FIRED : ACT_EV_DROGUE_FIRED);
 }
 
 // Every flight event the act layer waits for (ACT-02): start, burnout, apogee, landing, a false launch and
@@ -599,6 +603,12 @@ static void act_resume(uint64_t now)
     {
         act_event(&act, &ctx, ACT_EV_APOGEE);
     }
+    if (fl.state == FLIGHT_STATE_MAIN)
+    {
+        // The main is not asked again (its state says it fired), so its back-up is told here. The drogue
+        // is asked again by poll_drogue(), which reports its fire with the time of the pulse
+        act_event(&act, &ctx, ACT_EV_MAIN_FIRED);
+    }
 }
 
 // act_run_step lists what to ask of the executor and which pending request to read (act_run.h). Recovery
@@ -607,7 +617,9 @@ static void act_resume(uint64_t now)
 // action are due when the act layer lists them. Servos come with the next increment.
 static void poll_actions(uint64_t now)
 {
-    bool recovery_active = drogue_step != FIRE_IDLE || main_step != FIRE_IDLE;
+    // A back-up counts from the moment its parachute fired: during its second, while its request is
+    // pending, and while the drogue or the main is asked or pending
+    bool recovery_active = drogue_step != FIRE_IDLE || main_step != FIRE_IDLE || act_backup_pending(&act);
     for (int i = 0; i < PYRO_CHANNELS && !recovery_active; i++)
     {
         recovery_active = act_run_waiting(&run, i) && act_cfg_of(&act, i)->fn == ACT_FN_BACKUP;
@@ -676,7 +688,7 @@ static void poll_drogue(uint64_t now)
         recorder_note("pyro at apogee: %s, wait %u ms", pyro_reason_name(r), (unsigned)wait_ms);
         if (drogue_step == FIRE_IDLE)
         {
-            recovery_result(now, false); // refused for good: the first recovery failure (ACT-04)
+            recovery_result(false, false, now); // could not fire: its back-ups still follow (ACT-10)
             return;
         }
     }
@@ -695,11 +707,11 @@ static void poll_drogue(uint64_t now)
     if (r == PYRO_FIRED || r == PYRO_USB)
     { // FL-09 and FL-17 count from the real pulse. PYRO_USB only exists in a bench simulation
         pyro_dual_drogue_fired(&dual, at_us);
-        recovery_result(now, true);
+        recovery_result(false, true, at_us); // its back-ups follow one second after the pulse (ACT-10)
     }
     else
     {
-        recovery_result(now, false); // cancelled: nothing opened the drogue
+        recovery_result(false, false, now);
     }
 }
 
@@ -864,7 +876,7 @@ static void poll_main(uint64_t now)
         if (r != PYRO_PENDING && r != PYRO_ALREADY_FIRED) // already fired: just before a restart
         {
             pyro_dual_main_result(&dual, false);
-            recovery_result(now, false); // refused for good (ACT-04)
+            recovery_result(true, false, now); // could not fire: its back-ups still follow (ACT-10)
             return;
         }
         main_step = FIRE_WAIT;
@@ -882,7 +894,7 @@ static void poll_main(uint64_t now)
     main_step = FIRE_IDLE;
     pyro_dual_main_result(&dual, r == PYRO_FIRED);
     recorder_note("pyro main: %s", pyro_reason_name(r));
-    recovery_result(now, r == PYRO_FIRED || r == PYRO_USB);
+    recovery_result(true, r == PYRO_FIRED || r == PYRO_USB, at_us);
     if (r == PYRO_FIRED)
     {
         main_us             = at_us;

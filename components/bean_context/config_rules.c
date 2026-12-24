@@ -47,6 +47,10 @@ static const rule_t rules[] = {
     { "act.p1.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
     { "act.p2.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
     { "act.p3.function", RULE_OPTION, .options = { "off", "drogue", "main", "backup", "free" } },
+    { "act.p0.backup_of", RULE_OPTION, .options = { "drogue", "main" } },
+    { "act.p1.backup_of", RULE_OPTION, .options = { "drogue", "main" } },
+    { "act.p2.backup_of", RULE_OPTION, .options = { "drogue", "main" } },
+    { "act.p3.backup_of", RULE_OPTION, .options = { "drogue", "main" } },
     { "act.s0.function", RULE_OPTION, .options = { "off", "free" } },
     { "act.s1.function", RULE_OPTION, .options = { "off", "free" } },
     { "act.p0.trigger",
@@ -200,6 +204,8 @@ static bool decides_pyros(const char *path)
     return strcmp(path, "act") == 0 || strcmp(path, "act.p0.function") == 0 || strcmp(path, "act.p1.function") == 0 ||
            strcmp(path, "act.p2.function") == 0 || strcmp(path, "act.p3.function") == 0 ||
            strcmp(path, "act.s0.function") == 0 || strcmp(path, "act.s1.function") == 0 ||
+           strcmp(path, "act.p0.backup_of") == 0 || strcmp(path, "act.p1.backup_of") == 0 ||
+           strcmp(path, "act.p2.backup_of") == 0 || strcmp(path, "act.p3.backup_of") == 0 ||
            strcmp(path, "flight.main_altitude_m") == 0;
 }
 
@@ -514,6 +520,7 @@ static void check_together(work_t *w)
     static const char *channels[] = { "p0", "p1", "p2", "p3", "s0", "s1" };
     cJSON *p                      = (cJSON *)config_find(w->out->config, arm_pyros);
     int drogue = 0, main_par = 0, backup = 0, pyro_free = 0;
+    int backup_of_main[6] = { 0 }; // the channels that are a back-up of the main parachute (ACT-10)
     for (size_t i = 0; i < 6; i++)
     {
         char path[96];
@@ -522,6 +529,13 @@ static void check_together(work_t *w)
         if (fn == NULL || !cJSON_IsString(fn))
         {
             continue;
+        }
+        if (i < 4 && strcmp(fn->valuestring, "backup") == 0)
+        {
+            char of_path[96];
+            snprintf(of_path, sizeof(of_path), "act.%s.backup_of", channels[i]);
+            const cJSON *of   = config_find(w->out->config, of_path);
+            backup_of_main[i] = of != NULL && cJSON_IsString(of) && strcmp(of->valuestring, "main") == 0;
         }
         if (strcmp(fn->valuestring, "drogue") == 0)
         {
@@ -546,6 +560,24 @@ static void check_together(work_t *w)
         if (w->fix)
         {
             set_value(w, p, config_find(w->defaults, arm_pyros));
+        }
+    }
+
+    // ACT-10: a back-up follows the drogue or the main. A back-up of the main needs a main
+    for (size_t i = 0; i < 4; i++)
+    {
+        if (!backup_of_main[i] || main_par > 0)
+        {
+            continue;
+        }
+        char path[96];
+        snprintf(path, sizeof(path), "act.%s.backup_of", channels[i]);
+        add_error(w, path, "needs a channel with the main parachute function");
+        if (w->fix)
+        {
+            char def_path[96];
+            snprintf(def_path, sizeof(def_path), "act.%s.backup_of", channels[i]);
+            set_value(w, (cJSON *)config_find(w->out->config, path), config_find(w->defaults, def_path));
         }
     }
 

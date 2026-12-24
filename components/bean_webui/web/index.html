@@ -488,6 +488,8 @@ function connectWs() {
    [path, label, unit, explanation, extra] */
 const PARACHUTE_FUNCTIONS = { off: 'Off', drogue: 'Drogue', main: 'Main parachute', backup: 'Back-up', free: 'Free action' };
 const SERVOS = { off: 'Off', free: 'Free action' };
+const BACKUP_OF = { drogue: 'The drogue', main: 'The main parachute' };
+const BACKUP_HELP = 'For a back-up: the parachute it follows. A back-up always fires, 1 s after that parachute fired or should have fired, also when that parachute opened.';
 const FREE_TRIGGERS = { start: 'At start', burnout: 'After burnout', apogee: 'At the highest point',
   altitude_up: 'At a height while climbing', altitude_down: 'At a height while falling', landing: 'After landing' };
 const BASIC = [
@@ -498,6 +500,10 @@ const BASIC = [
   ['act.p1.function', 'P1 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
   ['act.p2.function', 'P2 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
   ['act.p3.function', 'P3 function', '', 'Off, a drogue, the main parachute, a back-up of one of them, or a free action.', PARACHUTE_FUNCTIONS],
+  ['act.p0.backup_of', 'P0 back-up of', '', BACKUP_HELP, BACKUP_OF],
+  ['act.p1.backup_of', 'P1 back-up of', '', BACKUP_HELP, BACKUP_OF],
+  ['act.p2.backup_of', 'P2 back-up of', '', BACKUP_HELP, BACKUP_OF],
+  ['act.p3.backup_of', 'P3 back-up of', '', BACKUP_HELP, BACKUP_OF],
   ['act.s0.function', 'S0 function', '', 'The servo: off, or a free action.', SERVOS],
   ['act.s1.function', 'S1 function', '', 'The servo: off, or a free action.', SERVOS],
   ['flight.main_altitude_m', 'Main parachute height', 'm', 'The main parachute opens below this height.'],
@@ -637,7 +643,7 @@ function parachuteOverview() {
     const fn = v('act.' + ch + '.function'), n = ch.toUpperCase();
     if (fn === 'drogue') lines.push(n + ': drogue, after the highest point');
     else if (fn === 'main') lines.push(n + ': main parachute, below ' + (v('flight.main_altitude_m') || '?') + ' m');
-    else if (fn === 'backup') lines.push(n + ': back-up parachute');
+    else if (fn === 'backup') lines.push(n + ': back-up of ' + (v('act.' + ch + '.backup_of') === 'main' ? 'the main parachute' : 'the drogue') + ', 1 s later');
     else if (fn === 'free') {
       const t = v('act.' + ch + '.trigger');
       let line = n + ': free action ' + (when[t] ?? 'at ' + t);

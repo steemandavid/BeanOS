@@ -51,6 +51,17 @@ class Rules(unittest.TestCase):
         s.assertEqual(update({**V, "act": {"p0": {"function": "backup"}, "p2": {"function": "free"}}})["warnings"], ["a back-up function without a drogue or main parachute to back up", no_drogue])
         s.assertEqual(update({**V, "act": {"p0": {"function": "drogue"}, "p2": {"function": "free"}}})["warnings"], [])
         s.assertEqual(update({**V, "act": {"s0": {"function": "free"}}})["warnings"], [])   # a servo is no pyro
+    def test_back_up_of_needs_its_parachute(s):                         # ACT-10
+        p = "act.p2.backup_of"; two = lambda a, b: update({**V, "act": {"p0": {"function": a}, "p2": {"function": b, "backup_of": "main"}}})
+        s.assertEqual(DEFAULTS["act"]["p3"]["backup_of"], "drogue")     # a back-up follows the drogue by default
+        s.assertEqual(paths(two("drogue", "backup")), [p])                 # no main anywhere: "needs a channel with the main parachute function"
+        s.assertTrue(two("main", "backup")["ok"])
+        s.assertTrue(update({**V, "act": {"p0": {"function": "main"}, "p1": {"function": "drogue"}, "p2": {"function": "backup", "backup_of": "main"}}})["ok"])
+        s.assertTrue(two("main", "free")["ok"])                          # not a back-up: the value is free
+        s.assertTrue(update({**V, "act": {"p0": {"function": "drogue"}, "p2": {"function": "backup", "backup_of": "drogue"}}})["ok"])
+        for bad in ("both", "", 1, None, True): s.assertEqual(paths(update({**V, "act": {"p2": {"backup_of": bad}}})), [p], bad)
+        u = update({"config_version": 4, "act": {"p0": {"function": "drogue"}, "p2": {"function": "backup", "backup_of": "both"}}}, fix=True); s.assertTrue(u["ok"], u["errors"]); s.assertTrue(u["review"]); s.assertEqual(u["config"]["act"]["p2"]["backup_of"], "drogue")
+        s.assertEqual(update({**V, "act": {"p2": {"function": "backup", "backup_of": "main"}}}, fix=True)["config"]["act"]["p2"]["backup_of"], "drogue")
     def test_main_parachute_settings(s):                                  # FSD 256-265, CFG-05
         s.assertTrue(update({**V, "flight": {"main_altitude_m": 50}})["ok"]); s.assertTrue(update({**V, "flight": {"main_altitude_m": 500}})["ok"])
         s.assertEqual(paths(update({**V, "flight": {"main_altitude_m": 49}})), ["flight.main_altitude_m"])

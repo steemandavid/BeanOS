@@ -11,8 +11,13 @@
 // "motor" function (that arrives with V8, so the enum has no such member and an
 // out-of-range value is rejected instead of guessed at).
 //
+// ACT-10 (B24, David 2026-12-24): a back-up ALWAYS fires, also when the parachute it backs up
+// fired and opened. It follows one second after that parachute fired, or should have fired and
+// could not. Each back-up channel says which parachute it backs up (ACT_BACKUP_DROGUE or
+// ACT_BACKUP_MAIN).
+//
 // This layer decides WHICH channel does WHAT and WHEN. It adds the channel
-// assignment, the backup channel (first recovery failure) and the free actions on
+// assignment, the back-up parachutes (ACT-10) and the free actions on
 // top of the existing recovery windows (FL-08/FL-09/FL-17), which stay in
 // pyro_dual. The glue (the flight task) feeds events, reads the due actions and
 // settles them; the pyro and servo executors carry out the pulses.
@@ -65,11 +70,21 @@ typedef enum
     ACT_EV_BURNOUT,
     ACT_EV_APOGEE,
     ACT_EV_LANDED,
-    ACT_EV_RECOVERY_FAIL, // the recovery window closed without success
-    ACT_EV_RECOVERY_OK, // a recovery fire succeeded
+    ACT_EV_DROGUE_FIRED, // the drogue fired, or should have fired and could not (ACT-10)
+    ACT_EV_MAIN_FIRED, // the main parachute fired, or should have fired and could not (ACT-10)
     ACT_EV_FALSE_LAUNCH, // back to armed: the flight is void
     ACT_EV_DISARM // full reset
 } act_event_t;
+
+// ACT-01, ACT-10: the parachute a back-up channel backs up.
+typedef enum
+{
+    ACT_BACKUP_DROGUE = 0, // follows the drogue (the default)
+    ACT_BACKUP_MAIN // follows the main parachute
+} act_backup_of_t;
+
+// ACT-10: a back-up fires this long after its parachute fired or should have fired.
+#define ACT_BACKUP_DELAY_MS 1000
 
 // The flight phase, as seen by this layer (kept as its own enum so bean_act
 // does not depend on bean_flight).
@@ -85,8 +100,8 @@ typedef enum
 //
 // confirmed: this flight is confirmed (set while it runs; keep it true through
 //            LANDED - a landing of a real flight was a confirmed flight, ACT-03).
-// recovery_active: a recovery fire (drogue/main) is due or still pending; while
-//            true, free actions wait (ACT-04). A backup is the recovery itself.
+// recovery_active: a recovery fire (drogue, main or a back-up) is due or still pending; while
+//            true, free actions wait (ACT-04). A back-up is the recovery itself.
 typedef struct
 {
     uint64_t time_us;
@@ -115,6 +130,7 @@ typedef struct
     act_trigger_t trig;
     uint32_t delay_ms;
     float min_alt_m;
+    act_backup_of_t backup_of; // read for ACT_FN_BACKUP only: the parachute this channel backs up
 } act_cfg_t;
 
 typedef enum
@@ -137,14 +153,13 @@ typedef struct
 typedef struct
 {
     act_ch_t ch[ACT_CHANNELS];
-    bool backup_due; // a recovery failure was reported, a backup is due
 } act_t;
 
 // One due action for the glue to carry out.
 typedef struct
 {
     act_channel_t ch;
-    bool is_backup; // true for a backup rescue, false for a free action
+    bool is_backup; // true for a back-up parachute, false for a free action
 } act_action_t;
 
 // ---------------------------------------------------------------------------
@@ -152,7 +167,8 @@ typedef struct
 // ---------------------------------------------------------------------------
 
 // The field ranges of one channel config: function 0..ACT_FN_FREE (ACT-09 leaves
-// no room for a "motor"), trigger in range, delay 0..60 s, min altitude 0..1000 m.
+// no room for a "motor"), trigger in range, back-up of the drogue or the main, delay 0..60 s, min
+// altitude 0..1000 m.
 bool act_cfg_ok(const act_cfg_t *cfg);
 
 // True for the 0..60 s delay window (ACT-02).
@@ -206,6 +222,10 @@ const act_cfg_t *act_cfg_of(const act_t *a, act_channel_t ch);
 // The current status of one channel (ACT_ST_IDLE when out of range).
 act_status_t act_status(const act_t *a, act_channel_t ch);
 
+// ACT-10: true while a back-up parachute still has to fire (it waits its second, or is due).
+// The glue passes that on as recovery_active, so free actions wait for it (ACT-04).
+bool act_backup_pending(const act_t *a);
+
 // ---------------------------------------------------------------------------
 // The decision session (one launch attempt, from the ground until the reset)
 // ---------------------------------------------------------------------------
@@ -222,7 +242,8 @@ void act_reset(act_t *a);
 void act_event(act_t *a, const act_ctx_t *ctx, act_event_t ev);
 
 // Tick the session: latch altitude crossings, run the delays down to DUE and
-// list the due actions (backup rescues first, ACT-04), honoring the ACT-02/03
+// list the due actions (back-up parachutes first, ACT-04; a back-up is due ACT_BACKUP_DELAY_MS
+// after its event, ACT-10), honoring the ACT-02/03
 // fire gates. The glue carries out the actions it wants and settles them;
 // unsettled actions stay due and are listed again. Returns the number of
 // actions (at most max). NULL-safe.

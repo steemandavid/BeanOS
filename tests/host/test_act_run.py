@@ -5,8 +5,10 @@ the pyro executor and the pyro slots, the same C code the device runs (runlib.py
           and a back-up ever come from this path, and the right channel fires
   ACT-02  a free action fires at its trigger, after its delay
   ACT-03  only in a confirmed flight, at most once, never after a false launch, never on the ground
-  ACT-04  recovery first: a free action waits while a recovery fire is pending, a back-up is
-          due on the first recovery failure and cancelled when the recovery succeeds after all
+  ACT-04  recovery first: a free action waits while a recovery fire is pending and while a
+          back-up still has to fire
+  ACT-10  a back-up always fires, one second after the parachute it backs up, also when that
+          parachute fired and opened, and also when it could not fire
   SAF-03  every refusal of the executor is final for the action; nothing is asked twice
   FL-12   after a reset in flight an action that already fired is not repeated
 
@@ -135,61 +137,82 @@ class Act02Triggers(unittest.TestCase):
 
 
 class Act04RecoveryFirst(unittest.TestCase):
-    """ACT-04: recovery has the right of way; a back-up is due on the first recovery failure."""
+    """ACT-04: recovery has the right of way. ACT-10 (B24): a back-up always fires, one second
+    after the parachute it backs up."""
 
     def test_a_free_action_waits_for_a_pending_recovery(s):
         b = Board(with_free(FN_DROGUE, FN_MAIN, FN_FREE, FN_BACKUP, FN_OFF, FN_OFF, trig=TRIG_APOGEE))
         b.event(EV_APOGEE, t_us=0, h=150, phase=PHASE_DESCENT)
-        # The drogue fire is asked and pending: the free action waits, the back-up is not due
+        # The drogue fire is asked and pending: the free action waits, the back-up is not due yet
         s.assertEqual(b.tick(1 * S, h=140, phase=PHASE_DESCENT, recovery_active=True), [])
         s.assertEqual(b.status(CH_P2), ST_DUE)
-        s.assertEqual(b.status(CH_P3), ST_IDLE)
+        s.assertEqual((b.status(CH_P3), b.recovery_active()), (ST_IDLE, False))
         # The drogue fired: the free action goes
         s.assertEqual(b.tick(2 * S, h=130, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
         s.assertEqual(b.tick(2 * S + 10_000, h=130, phase=PHASE_DESCENT), [(CH_P2, OP_POLL, ANS_FIRED)])
 
-    def test_a_waiting_back_up_blocks_the_free_actions(s):
+    def test_a_free_action_waits_while_a_back_up_still_has_to_fire(s):
         b = Board(with_free(FN_DROGUE, FN_MAIN, FN_FREE, FN_BACKUP, FN_OFF, FN_OFF, trig=TRIG_APOGEE))
         b.event(EV_APOGEE, t_us=0, h=150, phase=PHASE_DESCENT)
-        b.event(EV_RECOVERY_FAIL, t_us=1 * S, h=150, phase=PHASE_DESCENT)
-        # The back-up goes first, and alone; the flight task reports it as "recovery active"
-        s.assertEqual(b.tick(1 * S, h=150, phase=PHASE_DESCENT, recovery_active=True), [(CH_P3, OP_ASK, ANS_ACCEPTED)])
-        s.assertTrue(b.waiting(CH_P3))
-        s.assertEqual(b.tick(1 * S + 10_000, h=150, phase=PHASE_DESCENT, recovery_active=True), [(CH_P3, OP_POLL, ANS_FIRED)])
-        s.assertFalse(b.waiting(CH_P3))
-        s.assertEqual(b.tick(2 * S, h=150, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
+        b.tick(1 * S, h=140, phase=PHASE_DESCENT, recovery_active=True)  # drogue pending
+        b.event(EV_DROGUE_FIRED, t_us=1 * S, h=140, phase=PHASE_DESCENT)
+        # One second after the drogue pulse the back-up is due; the free action, due all along, waits
+        s.assertTrue(b.recovery_active())
+        s.assertEqual(b.tick(1 * S + 999_000, h=139, phase=PHASE_DESCENT, recovery_active=b.recovery_active()), [])
+        s.assertEqual(asks(b.tick(2 * S, h=138, phase=PHASE_DESCENT, recovery_active=b.recovery_active())), [CH_P3])
+        s.assertEqual(b.tick(2 * S + 10_000, h=138, phase=PHASE_DESCENT, recovery_active=b.recovery_active()), [(CH_P3, OP_POLL, ANS_FIRED)])
+        s.assertFalse(b.recovery_active())
+        s.assertEqual(asks(b.tick(2 * S + 20_000, h=138, phase=PHASE_DESCENT)), [CH_P2])
+        s.assertEqual(b.tick(2 * S + 30_000, h=138, phase=PHASE_DESCENT), [(CH_P2, OP_POLL, ANS_FIRED)])
+        s.assertEqual(fired_channels(b), [CH_P2, CH_P3])
+        s.assertLess(b.fires[0], b.fires[1])  # the back-up first
 
-    def test_back_up_fires_on_the_first_recovery_failure(s):
-        b = Board(cfg6(DUAL[0], DUAL[1], FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
-        s.assertEqual(b.used, [True, True, True, False])
-        b.event(EV_RECOVERY_FAIL, t_us=5 * S, h=80, phase=PHASE_DESCENT, confirmed=True)
-        s.assertEqual(b.tick(5 * S, h=80, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
-        s.assertEqual(b.tick(5 * S + 10_000, h=80, phase=PHASE_DESCENT), [(CH_P2, OP_POLL, ANS_FIRED)])
-        s.assertEqual(fired_channels(b), [CH_P2])
-        # It is spent: a second failure asks nothing
-        b.event(EV_RECOVERY_FAIL, t_us=6 * S, h=70, phase=PHASE_DESCENT, confirmed=True)
-        s.assertEqual(b.tick(6 * S, h=70, phase=PHASE_DESCENT), [])
+    def test_a_back_up_fires_one_second_after_the_drogue(s):
+        b = Board(cfg6(FN_DROGUE, FN_OFF, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
+        s.assertEqual(b.used, [True, False, True, False])
+        b.event(EV_DROGUE_FIRED, t_us=5 * S, h=80, phase=PHASE_DESCENT)
+        s.assertEqual(b.tick(5 * S + 999_000, h=79, phase=PHASE_DESCENT), [])
+        s.assertEqual(b.tick(6 * S, h=78, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
+        s.assertEqual(b.tick(6 * S + 10_000, h=78, phase=PHASE_DESCENT), [(CH_P2, OP_POLL, ANS_FIRED)])
+        s.assertEqual(b.fires, [(6 * S + 10_000, CH_P2)])
+        s.assertEqual(b.tick(7 * S, h=77, phase=PHASE_DESCENT), [])  # once
         s.assertEqual(b.status(CH_P2), ST_DONE)
 
-    def test_a_recovery_that_succeeds_cancels_the_back_up(s):
-        b = Board(cfg6(DUAL[0], DUAL[1], FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
-        b.event(EV_RECOVERY_FAIL, t_us=5 * S, h=80, phase=PHASE_DESCENT, confirmed=True)
-        b.event(EV_RECOVERY_OK, t_us=5 * S, h=80, phase=PHASE_DESCENT, confirmed=True)  # before the next run
-        s.assertEqual(b.tick(5 * S, h=80, phase=PHASE_DESCENT), [])
-        s.assertEqual(b.status(CH_P2), ST_CANCELLED)
-        s.assertEqual(b.fires, [])
-        # A later failure is a new rescue
-        b.event(EV_RECOVERY_FAIL, t_us=6 * S, h=60, phase=PHASE_DESCENT, confirmed=True)
-        s.assertEqual(b.tick(6 * S, h=60, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
+    def test_a_back_up_of_the_main_waits_for_the_main(s):
+        cfgs = backups(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF), (CH_P2, BACKUP_MAIN))
+        b = Board(cfgs)
+        b.event(EV_DROGUE_FIRED, t_us=5 * S, h=400, phase=PHASE_DESCENT)
+        for t in (5 * S + 999_000, 6 * S, 10 * S):
+            s.assertEqual(b.tick(t, h=300, phase=PHASE_DESCENT), [])
+        b.event(EV_MAIN_FIRED, t_us=20 * S, h=150, phase=PHASE_DESCENT)
+        s.assertEqual(b.tick(20 * S + 999_000, h=149, phase=PHASE_DESCENT), [])
+        s.assertEqual(b.tick(21 * S, h=148, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
+        s.assertEqual(b.tick(21 * S + 10_000, h=148, phase=PHASE_DESCENT), [(CH_P2, OP_POLL, ANS_FIRED)])
+        s.assertEqual(fired_channels(b), [CH_P2])
 
-    def test_nothing_without_a_failure(s):
-        # A back-up that is never needed never fires
-        b = Board(cfg6(DUAL[0], DUAL[1], FN_BACKUP, FN_FREE, FN_OFF, FN_OFF))
-        b.event(EV_RECOVERY_OK, t_us=5 * S, h=80, phase=PHASE_DESCENT, confirmed=True)
-        for t in range(1, 30):
-            b.tick(t * S, h=max(0, 150 - 5 * t), phase=PHASE_DESCENT)
-        s.assertEqual(b.fires, [])
-        s.assertEqual((b.status(CH_P2), b.status(CH_P3)), (ST_IDLE, ST_IDLE))
+    def test_a_back_up_also_follows_a_drogue_that_could_not_fire(s):
+        # The drogue fire was refused: the event is the same, and the back-up still follows (B24)
+        b = Board(cfg6(FN_DROGUE, FN_OFF, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
+        b.event(EV_DROGUE_FIRED, t_us=5 * S, h=80, phase=PHASE_DESCENT)
+        s.assertEqual(b.tick(6 * S, h=78, phase=PHASE_DESCENT), [(CH_P2, OP_ASK, ANS_ACCEPTED)])
+        s.assertEqual(b.tick(6 * S + 10_000, h=78, phase=PHASE_DESCENT), [(CH_P2, OP_POLL, ANS_FIRED)])
+        s.assertFalse(b.fired(CH_P0))
+
+    def test_nothing_before_a_parachute_fired(s):
+        b = Board(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_FREE, FN_OFF, FN_OFF))
+        b.event(EV_START, t_us=0)
+        b.event(EV_BURNOUT, t_us=2 * S, h=80)
+        b.event(EV_APOGEE, t_us=3 * S, h=150)
+        for t in (1 * S, 3 * S, 4 * S, 60 * S):
+            b.tick(t, h=100, phase=PHASE_DESCENT)
+        s.assertEqual(fired_channels(b), [CH_P3])  # only the free action (its trigger is "start")
+        s.assertEqual((b.status(CH_P2), b.recovery_active()), (ST_IDLE, False))
+
+    def test_a_back_up_counts_from_the_pulse_not_from_the_poll(s):
+        # The flight task reads the result up to 10 ms late; the back-up counts from the pulse itself
+        b = Board(cfg6(FN_DROGUE, FN_OFF, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF))
+        b.event(EV_DROGUE_FIRED, t_us=5 * S, h=80, phase=PHASE_DESCENT)  # the pulse started at 5.000 s
+        s.assertEqual(asks(b.tick(6 * S + 9_000, h=78, phase=PHASE_DESCENT)), [CH_P2])
 
 
 class Saf03Refusals(unittest.TestCase):
@@ -323,23 +346,25 @@ class Act01EveryCombination(unittest.TestCase):
                 b.tick(2 * S, h=60)
                 b.tick(2 * S + 10_000, h=61)
                 b.event(EV_APOGEE, t_us=3 * S, h=150)
-                for t in (3 * S, 3 * S + 10_000, 4 * S, 5 * S):
+                b.event(EV_DROGUE_FIRED, t_us=3 * S, h=150, phase=PHASE_DESCENT)  # the drogue pulse started
+                for t in (3 * S, 3 * S + 10_000, 4 * S, 4 * S + 999_000, 4 * S + 1_000_000, 4 * S + 1_010_000, 5 * S):
                     b.tick(t, h=150 - (t - 3 * S) // S, phase=PHASE_DESCENT)
                 b.event(EV_LANDED, t_us=6 * S, h=0, phase=PHASE_LANDED)
                 b.disarm()
                 b.tick(6 * S, h=0, phase=PHASE_LANDED, allowed=False)
-                # SAF-03: a pyro fires only with the recovery set, so a free action on a pyro channel
-                # fires only when one of P0..P3 is the drogue. A servo free action is not a pyro.
+                # SAF-03: a pyro fires only with the recovery set, so a free action and a back-up on a
+                # pyro channel fire only when one of P0..P3 is the drogue. A servo free action is not a pyro.
                 drogue = FN_DROGUE in fns[:4]
-                free_pyros = [i for i in range(4) if fns[i] == FN_FREE]
-                want = sorted(free_pyros) if drogue else []
+                extras = [i for i in range(4) if fns[i] in (FN_FREE, FN_BACKUP)]
+                want = sorted(extras) if drogue else []
                 s.assertEqual(fired_channels(b), want, fns)
-                s.assertTrue(all(t <= 6 * S for t, _ in b.fires), fns)
-                for ch in free_pyros:
+                for ch in extras:  # once each; a back-up one second after the drogue pulse (ACT-10)
                     s.assertEqual(sum(1 for _, c in b.fires if c == ch), 1 if drogue else 0, (fns, ch))
                     s.assertEqual(b.status(ch), ST_DONE if drogue else ST_CANCELLED, (fns, ch))
-                for ch in range(4):  # a back-up is never needed in this flight, a parachute is no act fire
-                    if fns[ch] in (FN_DROGUE, FN_MAIN, FN_BACKUP):
+                    if drogue and fns[ch] == FN_BACKUP:
+                        s.assertEqual([t for t, c in b.fires if c == ch], [4 * S + 999_000], (fns, ch))  # asked at 4 s
+                for ch in range(4):  # a parachute is no act fire: the drogue and the main never come from here
+                    if fns[ch] in (FN_DROGUE, FN_MAIN):
                         s.assertEqual(b.status(ch), ST_IDLE, (fns, ch))
                 n += 1
         s.assertEqual(n, 5**4 * 2**2)

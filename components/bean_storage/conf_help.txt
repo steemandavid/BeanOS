@@ -33,6 +33,10 @@ act                One function per output channel: P0 to P3 for pyro channels, 
   <channel>.function  "off" nothing, "drogue" the drogue parachute, "main" the main parachute,
                       "backup" a back-up of one of them, "free" a free action. S0 and S1 only
                       take "off" or "free". Default "off"
+  <channel>.backup_of For a back-up on P0 to P3: the parachute it backs up, "drogue" or "main".
+                      A back-up always fires, 1 s after that parachute fired or should have
+                      fired, also when that parachute opened. A back-up of the main needs a
+                      channel with the "main" function. Default "drogue"
   <channel>.trigger   When a free action starts: "start" at launch, "burnout" after the motor burns
                       out, "apogee" at the highest point, "altitude_up" at a height while climbing,
                       "altitude_down" at a height while falling, "landing" after landing.

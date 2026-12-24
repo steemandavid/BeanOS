@@ -32,7 +32,9 @@ After a reset in flight both the flight and the pyros continue. The state of the
 
 ## Channel functions (V5)
 
-`components/bean_act/act_logic.c` decides which channel does what and when (FSD 13.1). It is pure C and runs in the PC tests (`tests/host/test_act.py`). Each of the six channels has a function: off, drogue, main, back-up or free action. A free action starts on one trigger (start, burnout, apogee, a height while climbing, a height while falling, landing), then waits its delay of 0 to 60 s. It only fires in a confirmed flight, at most once, and never on the ground. Recovery has the right of way: a free action waits while a recovery fire is pending.
+`components/bean_act/act_logic.c` decides which channel does what and when (FSD 13.1). It is pure C and runs in the PC tests (`tests/host/test_act.py`). Each of the six channels has a function: off, drogue, main, back-up or free action. A free action starts on one trigger (start, burnout, apogee, a height while climbing, a height while falling, landing), then waits its delay of 0 to 60 s. It only fires in a confirmed flight, at most once, and never on the ground. Recovery has the right of way: a free action waits while a recovery fire is pending and while a back-up still has to fire.
+
+A back-up parachute always fires (ACT-10, David's decision of 2026-12-24): the device cannot see whether a charge opened a parachute, and a second charge in an open bay does no harm. Each back-up channel says which parachute it backs up (`backup_of`: drogue, the default, or main) and fires one second after that parachute fired, or should have fired and could not.
 
 `components/bean_pyro/pyro_logic.c` holds one slot per pyro channel, named by its channel number. The drogue, the main, a back-up and a free action each use the slot of their own channel. Every slot has its own armed state and its own "fired in this session" latch. Arming arms every channel with a function, or none.
 
@@ -41,7 +43,8 @@ After a reset in flight both the flight and the pyros continue. The state of the
 Rules that hold in the executor and in the glue:
 
 - A pyro channel is armed only when a pyro flight is selected, so when one of P0 to P3 is the drogue. Without a drogue the flight is a logger and no pyro can fire, also not a free action (SAF-03). The settings page warns about it.
-- A back-up fires when the device could not fire the drogue or the main. A recovery charge that fired cancels a back-up that did not fire yet.
+- A back-up always fires, one second after the drogue or the main it backs up. It counts from the start of that pulse. A back-up of the main needs a main channel; the settings refuse it otherwise.
+- A back-up is one of the recovery fires: while it waits its second or its request is pending, free actions wait.
 - Only the drogue waits inside the executor (the apogee lock and delay). A back-up and a free action are asked when the act layer lists them.
 - The fire task handles one request at a time, so a pulse can only start after the previous one ended. A free action is not asked while the drogue, the main or a back-up is pending.
 - Nothing fires after landing: the landing disarms every pyro. A free action with the landing trigger does nothing on a pyro channel.
