@@ -22,6 +22,7 @@
 #include "bean_flight.h"
 #include "bean_pyro.h"
 #include "bean_servo.h"
+#include "bean_telemetry.h"
 #include "pins.h"
 #include "driver/gpio.h"
 #include "bean_webui.h"
@@ -234,6 +235,10 @@ void app_main()
         ESP_ERROR_CHECK(bean_flight_init(bean_context, imu_ok, baro_ok));
     }
 
+    // V6 telemetry: the config tree is loaded by now, so the task can read telemetry.* and, when
+    // the web UI is off, bring the radio up itself
+    ESP_ERROR_CHECK(bean_telemetry_init(bean_context));
+
     // WiFi follows the flight from here on (ARM-05). A failing web UI must never stop logging, so it only warns
     TickType_t radio_retry_at = xTaskGetTickCount();
     while (1)
@@ -246,7 +251,9 @@ void app_main()
 
         bean_flight_status_t status;
         bean_flight_get_status(&status);
-        bool want = !bean_flight_in_flight(status.state) || (!interrupted && !config_store_live().wifi_off_in_flight);
+        // Telemetry keeps the radio on in flight (O17): the ESP-NOW frames need it
+        bool want = bean_telemetry_enabled() || !bean_flight_in_flight(status.state) ||
+                    (!interrupted && !config_store_live().wifi_off_in_flight);
         if (want && !webui_started)
         {
             webui_started = webui_radio = true;

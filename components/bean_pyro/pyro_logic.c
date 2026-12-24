@@ -255,9 +255,14 @@ static bool authority_parse(const char *value, size_t *host_len_out, unsigned *p
 bool pyro_web_origin_allowed(const char *origin, const char *host)
 {
     // SAF-11 (FSD 485): no Origin header (curl, the ground station, a redirect) is allowed.
-    // With an Origin, it must name the same authority the request arrived on (its Host header);
-    // a different host, a different port, or the "null" origin of a file:// page is refused.
+    // With an Origin, it must name the same authority the request arrived on (its Host header).
+    // B27 (FSD 13.2): the "null" origin of a file:// page is allowed too: that page lives on
+    // the craft's own USB stick, not on a foreign site.
     if (origin == NULL || origin[0] == '\0')
+    {
+        return true;
+    }
+    if (strcmp(origin, "null") == 0)
     {
         return true;
     }

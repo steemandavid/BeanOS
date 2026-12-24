@@ -402,9 +402,9 @@ class Saaf11Origin(unittest.TestCase):
         # Same IP, different port: a different origin, so refused.
         self.assertFalse(web_origin_allowed("http://192.168.4.1:8080", "192.168.4.1"))
 
-    def test_null_origin_refused(self):
-        # "Origin: null" is a file:// (or sandboxed) page: a foreign page.
-        self.assertFalse(web_origin_allowed("null", "192.168.4.1"))
+    def test_null_origin_allowed(self):
+        # B27 (FSD 13.2): "Origin: null" is a file:// page on the craft's own USB stick: allowed.
+        self.assertTrue(web_origin_allowed("null", "192.168.4.1"))
 
     def test_hostname_case_insensitive(self):
         self.assertTrue(web_origin_allowed("http://Skybean.Local", "skybean.local"))

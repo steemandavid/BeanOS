@@ -103,6 +103,12 @@ static const rule_t rules[] = {
     { "bean_battery.low_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
     { "bean_battery.critical_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
     { "bean_battery.shutdown_delay_s", RULE_NUMBER, .whole = true, .min = 5, .max = 60 },
+    // V6 telemetry (FSD 13.2): ESP-NOW broadcast frames to the dongle. hz is live; the rest
+    // needs a restart because the radio peer and the channel are set up at boot
+    { "telemetry.enabled", RULE_BOOL, .restart = true },
+    { "telemetry.hz", RULE_NUMBER, .whole = true, .min = 1, .max = 10 },
+    { "telemetry.channel", RULE_NUMBER, .whole = true, .restart = true, .min = 1, .max = 13 },
+    { "telemetry.key", RULE_PASSWORD, .restart = true, .min = 8, .max = 63 },
 };
 #define RULES (sizeof(rules) / sizeof(rules[0]))
 

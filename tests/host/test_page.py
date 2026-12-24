@@ -42,7 +42,8 @@ class Page(unittest.TestCase):
                "act.s0.rest_us": 900, "act.s0.active_us": 1600, "act.s0.motion_ms": 400, "act.s1.rest_us": 1100, "act.s1.active_us": 1400, "act.s1.motion_ms": 600,
                "bean_webui.enabled": False, "bean_webui.mdns_hostname": "falcon", "bean_webui.sensor_update_hz": 8,
                "bean_webui.wifi.mode": "sta", "bean_webui.wifi.ap.ssid": "Pad", "bean_webui.wifi.ap.password": "pad-password", "bean_webui.wifi.ap.channel": 11, "bean_webui.wifi.ap.max_connections": 3, "bean_webui.wifi.sta.ssid": "Home é", "bean_webui.wifi.sta.password": "home-password",
-               "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6, "bean_battery.shutdown_delay_s": 20}
+               "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6, "bean_battery.shutdown_delay_s": 20,
+               "telemetry.enabled": False, "telemetry.hz": 5, "telemetry.channel": 3, "telemetry.key": "tel-secret"}
         s.assertEqual(set(new), {r["path"] for r in cfg.describe()}); s.more()
         for p, v in new.items():
             q = s.p.locator(I(p)); tag = q.evaluate("e => e.tagName")

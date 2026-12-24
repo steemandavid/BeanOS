@@ -585,6 +585,11 @@ const ADVANCED = [
   ['bean_battery.low_voltage_v', 'Yellow from', 'V', 'Arming is always refused below 3.5 V.'],
   ['bean_battery.critical_voltage_v', 'Red from', 'V', 'Below this the battery is critical, and the device switches itself off before a flight.'],
   ['bean_battery.shutdown_delay_s', 'Off after', 's', 'When the battery is critical and the flight has not started.'],
+  ['Telemetry'],
+  ['telemetry.enabled', 'Telemetry', '', 'Broadcasts ESP-NOW frames while the flight is not pre-launch. Needs a restart.'],
+  ['telemetry.hz', 'Frames per second', 'per s', 'How often the frames go out. 1 to 10. Live: no restart.'],
+  ['telemetry.channel', 'Channel', '', 'The WiFi channel the frames go out on. Needs a restart.'],
+  ['telemetry.key', 'Key', '', 'Encrypts the frames. The dongle needs the same key. Empty: none. Needs a restart.'],
 ];
 const LABELS = new Map([...BASIC, ...ADVANCED].filter((r) => r.length > 1).map((r) => [r[0], r]));
 const PASSWORD_KEEP = Symbol('keep');

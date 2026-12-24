@@ -23,6 +23,7 @@ typedef struct
     int low_mv, critical_mv;
     int64_t shutdown_ms;
     int live_hz;
+    int tel_hz;
 } config_live_t;
 
 esp_err_t bean_context_init(bean_context_t **ctx);

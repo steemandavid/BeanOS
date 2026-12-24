@@ -4,6 +4,7 @@ import base64, hashlib, http.server, json, math, os, secrets, struct, sys, tempf
 from urllib.parse import parse_qs, urlparse
 import configlib as cfg
 PAGE = os.path.join(cfg.ROOT, "components", "bean_webui", "web", "index.html")
+IN_FLIGHT = ("ASCENT", "DESCENT", "DROGUE", "MAIN")                        # bean_flight_in_flight: TEL-09
 
 class Device:
     """State of the device. Tests change it directly"""
@@ -60,8 +61,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def error(s, code, text): s.send(code, text, "text/html")
     def allowed(s):                                                      # require_privilege. Sends the refusal itself
         d = s.dev; origin = s.headers.get("Origin")
-        if origin is not None and (len(origin) >= 127 or origin.lower() not in ("http://" + s.headers["Host"].lower(), "https://" + s.headers["Host"].lower())): s.send(403, {"error": "commands from another page are refused"}); return False
+        if origin is not None and origin != "null" and (len(origin) >= 127 or origin.lower() not in ("http://" + s.headers["Host"].lower(), "https://" + s.headers["Host"].lower())): s.send(403, {"error": "commands from another page are refused"}); return False
         if not d.session or s.headers.get("X-Bean-Session") != d.session or time.time() >= d.expiry: s.send(401, {"error": "login required"}); return False
+        if d.state in IN_FLIGHT: s.send(409, {"error": "the craft is in flight; commands wait for the landing"}); return False  # TEL-09
         return True
     def do_GET(s):
         d = s.dev; u = urlparse(s.path); q = parse_qs(u.query); name = q.get("name", [""])[0]

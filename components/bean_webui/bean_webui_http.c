@@ -168,6 +168,8 @@ static esp_err_t send_privilege_error(httpd_req_t *req, int status, const char *
         st = "401 Unauthorized";
     else if (status == 403)
         st = "403 Forbidden";
+    else if (status == 409)
+        st = "409 Conflict";
     else if (status == 429)
         st = "429 Too Many Requests";
     httpd_resp_set_status(req, st);
@@ -208,6 +210,15 @@ static bool require_privilege(httpd_req_t *req)
     if (!bean_flight_web_session_valid(g_session, t, esp_timer_get_time() / 1000, g_session_expiry_ms))
     {
         send_privilege_error(req, 401, "login required");
+        return false;
+    }
+    // TEL-09 (FSD 13.2): the commands that change the craft wait for the landing. Disarm and the
+    // read endpoints stay open, so the craft can always be stopped and watched from the ground
+    bean_flight_status_t status;
+    bean_flight_get_status(&status);
+    if (bean_flight_in_flight(status.state))
+    {
+        send_privilege_error(req, 409, "the craft is in flight; commands wait for the landing");
         return false;
     }
     return true;

@@ -43,5 +43,11 @@
         "low_voltage_v": 3.5,
         "critical_voltage_v": 3.3,
         "shutdown_delay_s": 20
+    },
+    "telemetry": {
+        "enabled": false,
+        "hz": 5,
+        "channel": 1,
+        "key": ""
     }
 }
