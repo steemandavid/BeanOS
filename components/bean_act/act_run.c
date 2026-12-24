@@ -1,6 +1,7 @@
 // act_run.c — the glue between the act layer and the pyro executor (V5 part 5, FSD 13.1): the back-up
-// of a failed recovery (ACT-04) and the free actions on the pyro channels (ACT-02, ACT-03). Pure C, like
-// act_logic.c and pyro_logic.c, so the PC tests run whole flights over the real decisions.
+// of a failed recovery (ACT-04), the free actions on the pyro channels (ACT-02, ACT-03) and the free
+// actions on the servo channels (the servo half of ACT-03). Pure C, like act_logic.c and pyro_logic.c, so
+// the PC tests run whole flights over the real decisions.
 
 #include "act_run.h"
 
@@ -17,20 +18,35 @@ bool act_run_waiting(const act_run_t *r, int channel)
     return r != NULL && channel >= 0 && channel < ACT_RUN_CHANNELS && r->waiting[channel];
 }
 
-int act_run_step(act_run_t *r, act_t *a, const act_ctx_t *ctx, bool allowed, act_run_cmd_t *out, int max)
+int act_run_step(act_run_t *r,
+                 act_t *a,
+                 const act_ctx_t *ctx,
+                 bool allowed,
+                 bool servo_allowed,
+                 act_run_cmd_t *out,
+                 int max)
 {
     if (r == NULL || out == NULL || max <= 0)
         return 0;
     int n = 0;
-    if (allowed)
+    if (allowed || servo_allowed)
     {
         act_action_t due[ACT_CHANNELS];
         int count = act_step(a, ctx, due, ACT_CHANNELS);
         for (int k = 0; k < count && n < max; k++)
         {
             int ch = due[k].ch;
-            if (act_is_pyro(ch) && !r->waiting[ch]) // one request per channel at a time (SAF-04)
-                out[n++] = (act_run_cmd_t){ ch, ACT_RUN_ASK, due[k].is_backup };
+            if (act_is_pyro(ch))
+            {
+                if (allowed && !r->waiting[ch]) // one request per channel at a time (SAF-04)
+                    out[n++] = (act_run_cmd_t){ ch, ACT_RUN_ASK, due[k].is_backup };
+            }
+            else if (servo_allowed)
+            {
+                // A servo free action runs on its own gate: the servo layer decides per move
+                // (ACT-03/ACT-06), and a servo may move after landing while no pyro may (SAF-03).
+                out[n++] = (act_run_cmd_t){ ch, ACT_RUN_MOVE, false };
+            }
         }
     }
     for (int ch = 0; ch < ACT_RUN_CHANNELS && n < max; ch++)

@@ -5,6 +5,9 @@ the pyro executor and the pyro slots, the same C code the device runs (runlib.py
           and a back-up ever come from this path, and the right channel fires
   ACT-02  a free action fires at its trigger, after its delay
   ACT-03  only in a confirmed flight, at most once, never after a false launch, never on the ground
+          (the servo clause: a servo may move again after landing)
+  ACT-06  a servo free action moves once in a confirmed flight, is refused after a restart in
+          flight, and the refusal is final for the action
   ACT-04  recovery first: a free action waits while a recovery fire is pending and while a
           back-up still has to fire
   ACT-10  a back-up always fires, one second after the parachute it backs up, also when that
@@ -336,6 +339,60 @@ class Fl12ResetInFlight(unittest.TestCase):
         s.assertEqual(b.fires, [])
 
 
+class ServoFreeActions(unittest.TestCase):
+    """The servo half of the run (the servo clause of ACT-03, ACT-06): a free action on S0/S1 comes
+    out of the glue as a MOVE command while the servo gate is open (in flight, or after landing), and
+    the real servo decisions (servo_logic.c) decide whether the servo moved."""
+
+    def board(s):
+        return Board(with_free(FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_FREE, FN_FREE))
+
+    def test_a_servo_moves_once_in_a_confirmed_flight(s):
+        b = s.board()
+        b.event(EV_START, t_us=0)
+        # On the ground the servo gate is closed: nothing moves (the actions are latched, but the
+        # act layer is not even stepped, so they never become due)
+        s.assertEqual(b.tick(1 * S, h=10, confirmed=False, allowed=False), [])
+        s.assertEqual((b.moves, (b.status(CH_S0), b.status(CH_S1))), ([], (ST_LATCHED, ST_LATCHED)))
+        # Confirmed (ASCENT): the gate is open, both servos move, once
+        s.assertEqual(b.tick(2 * S, h=20, servo_allowed=True),
+                        [(CH_S0, OP_MOVE, True), (CH_S1, OP_MOVE, True)])
+        s.assertEqual(b.moves, [(0, SERVO_IF), (1, SERVO_IF)])
+        s.assertEqual((b.status(CH_S0), b.status(CH_S1)), (ST_DONE, ST_DONE))
+        # Once: nothing more, also not in the descent and not after landing
+        for t in range(3, 10):
+            s.assertEqual(b.tick(t * S, h=50, servo_allowed=True), [])
+        s.assertEqual(len(b.moves), 2)
+
+    def test_the_gate_also_opens_after_landing(s):
+        # poll_actions(): servo_allowed = allowed || landed. After landing the flight task is not
+        # allowed anymore, but a servo may still move (ACT-03 servo clause), and the landing is its
+        # trigger here.
+        b = Board(with_free(FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_FREE, FN_OFF, trig=TRIG_LANDED))
+        b.event(EV_START, t_us=0)
+        b.event(EV_LANDED, t_us=6 * S, h=0, phase=PHASE_LANDED, confirmed=True)
+        s.assertEqual(b.tick(6 * S, h=0, phase=PHASE_LANDED, confirmed=True, allowed=False, servo_allowed=True),
+                        [(CH_S0, OP_MOVE, True)])
+        s.assertEqual(b.moves, [(0, SERVO_LANDED)])
+        s.assertEqual(b.status(CH_S0), ST_DONE)
+        s.assertEqual(b.tick(7 * S, h=0, phase=PHASE_LANDED, allowed=False, servo_allowed=True), [])
+
+    def test_a_restart_in_flight_refuses_a_servo_move(s):
+        # ACT-06: after a restart in flight a moved servo does not return. The servo layer refuses the
+        # move in flight, and the refusal is final for the action: the channel is spent.
+        b = s.board()
+        b.new_session(arm=False)
+        b.event(EV_START, t_us=0)
+        s.assertEqual(b.tick(1 * S, h=20, servo_allowed=True),
+                        [(CH_S0, OP_MOVE, False), (CH_S1, OP_MOVE, False)])
+        s.assertEqual(b.moves, [])
+        s.assertEqual((b.status(CH_S0), b.status(CH_S1)), (ST_CANCELLED, ST_CANCELLED))
+        # Final: nothing more, also not after landing (the actions are spent)
+        for t in range(2, 8):
+            s.assertEqual(b.tick(t * S, h=20, servo_allowed=True), [])
+        s.assertEqual(b.moves, [])
+
+
 class Act01EveryCombination(unittest.TestCase):
     """ACT-01 acceptance: every valid combination of the five channel functions flies. Only the free
     actions on pyro channels and a back-up come out of this path, each channel once, the right one."""
@@ -390,7 +447,7 @@ class RunQueries(unittest.TestCase):
         s.assertFalse(L.act_run_waiting(ctypes.byref(r), 4))
         s.assertFalse(L.act_run_waiting(ctypes.byref(r), -1))
         L.act_run_init(None)
-        s.assertEqual(L.act_run_step(None, None, None, True, None, 0), 0)
+        s.assertEqual(L.act_run_step(None, None, None, True, False, None, 0), 0)
 
     def test_a_poll_of_a_channel_without_a_request_is_ignored(s):
         L = build3()

@@ -32,7 +32,7 @@ class Commands(unittest.TestCase):
 class Source(unittest.TestCase):
     def test_every_command_stops_after_a_refusal(s):                     # C1 in the device code itself
         with open(SOURCE, encoding="utf-8") as f: t = f.read()
-        s.assertIn("static bool require_privilege(httpd_req_t *req)", t); s.assertEqual(t.count("require_privilege(req)"), 7)
-        for h in ("h_arm", "h_armcode", "h_config_post", "h_config_reset", "h_config_restore", "h_reboot", "h_log_delete"): s.assertRegex(t, rf"static esp_err_t {h}\(httpd_req_t \*req\)\n{{\n(    //.*\n)*    if \(!require_privilege\(req\)\)\n        return ESP_OK;\n", h)
+        s.assertIn("static bool require_privilege(httpd_req_t *req)", t); s.assertEqual(t.count("require_privilege(req)"), 8)
+        for h in ("h_arm", "h_armcode", "h_config_post", "h_config_reset", "h_config_restore", "h_reboot", "h_servo_test", "h_log_delete"): s.assertRegex(t, rf"static esp_err_t {h}\(httpd_req_t \*req\)\n{{\n(    //.*\n)*    if \(!require_privilege\(req\)\)\n        return ESP_OK;\n", h)
 
 if __name__ == "__main__": unittest.main()

@@ -21,6 +21,7 @@
 #include "bean_context.h"
 #include "bean_flight.h"
 #include "bean_pyro.h"
+#include "bean_servo.h"
 #include "pins.h"
 #include "driver/gpio.h"
 #include "bean_webui.h"
@@ -192,6 +193,10 @@ void app_main()
 
     // FL-12: after a reset in flight there is no time for the melody or USB
     bool interrupted = bean_flight_interrupted();
+    // ACT-05/ACT-06: the servo wrapper must be ready before the flight loads its settings, because
+    // bean_servo_set_cfg() drops the config while the wrapper is not ready. After a restart in flight a
+    // moved servo does not return, so this boot is not fresh.
+    ESP_ERROR_CHECK(bean_servo_init(!interrupted));
     if (interrupted)
     {
         ESP_ERROR_CHECK(bean_flight_init(bean_context, imu_ok, baro_ok));

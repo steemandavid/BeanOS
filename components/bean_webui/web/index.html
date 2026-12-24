@@ -136,6 +136,9 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 
   </div>
   <p id="problems" hidden></p>
   <button id="arm-btn" disabled>…</button>
+  <p id="servo-test" class="note" hidden>ACT-07 servo test, before arming only:
+    <button type="button" id="servo-test-0" class="small">Test S0</button>
+    <button type="button" id="servo-test-1" class="small">Test S1</button></p>
 </section>
 
 <section class="card">
@@ -297,7 +300,27 @@ function updateArmButton() {
   btn.textContent = !state ? '…' : state === 'LANDED' ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
   btn.className = armed ? 'armed' : '';
   btn.disabled = !state || ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN'].includes(state) || (ground && !ready);
+  updateServoTestButtons();
 }
+
+// ACT-07: a servo test runs before arming only; the device refuses any other state (409).
+function updateServoTestButtons() {
+  const pre = state === 'PRELAUNCH';
+  $('servo-test').hidden = !pre;
+  for (const slot of [0, 1]) $('servo-test-' + slot).disabled = !pre;
+}
+
+// ACT-07: test one servo. It goes to its free action position and, after the motion time, back to
+// rest. With the pin drive gated off (FSD 703, O2/O15) this reports the decision instead of moving
+// hardware, so it is safe to try while those are open.
+async function servoTest(slot) {
+  // SAF-11 (FSD 485): moving a servo is a command, so it needs a login.
+  const { res, body } = await postPriv('/api/servo/test?slot=' + slot, null);
+  if (!res) { refreshStatus(); return; }
+  if (!res.ok) { alert(body.error || 'The servo test failed.'); return; }
+  // The servo moves by itself; there is nothing left to confirm.
+}
+for (const slot of [0, 1]) $('servo-test-' + slot).addEventListener('click', () => servoTest(slot));
 
 /* Reading a log keeps the device busy and would hold up a disarm, so it refuses that while armed */
 const logsReadable = () => state === 'PRELAUNCH' || state === 'LANDED';
@@ -542,6 +565,13 @@ const ADVANCED = [
   ['act.s1.trigger', 'S1 free action at', '', 'The moment the S1 free action may start.', FREE_TRIGGERS],
   ['act.s1.delay_s', 'S1 delay', 's', 'Start this long after that moment.'],
   ['act.s1.min_altitude_m', 'S1 not below', 'm', 'The S1 free action does not start below this height.'],
+  ['Servos'],
+  ['act.s0.rest_us', 'S0 rest position', 'µs', 'Where the S0 servo rests on the ground and after a flight.'],
+  ['act.s0.active_us', 'S0 free action position', 'µs', 'Where the S0 servo moves for a free action.'],
+  ['act.s0.motion_ms', 'S0 motion time', 'ms', 'How long the S0 servo takes to move.'],
+  ['act.s1.rest_us', 'S1 rest position', 'µs', 'Where the S1 servo rests on the ground and after a flight.'],
+  ['act.s1.active_us', 'S1 free action position', 'µs', 'Where the S1 servo moves for a free action.'],
+  ['act.s1.motion_ms', 'S1 motion time', 'ms', 'How long the S1 servo takes to move.'],
   ['Own WiFi network'],
   ['bean_webui.wifi.ap.ssid', 'Name', '', 'Empty: Skybean-XXXX.'],
   ['bean_webui.wifi.ap.password', 'Password', '', 'Also the login for arming and settings. Without a password anybody nearby can disarm, and the web page can no longer arm or change settings.'],

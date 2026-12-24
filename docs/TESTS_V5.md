@@ -3,8 +3,8 @@
 Advanced actuation (FSD 13.1), the act layer of V5. What is verified where:
 
 - PC tests over the real C: the per-channel decisions (ACT-01 to ACT-04, ACT-09, `test_act.py`), one pyro
-  slot per channel (`test_pyro.py`) and whole flights over the act layer, the glue and the pyro slots
-  together (`test_act_run.py`).
+  slot per channel (`test_pyro.py`), the servo decisions (ACT-05/06/07, `test_servo.py`) and whole flights
+  over the act layer, the glue and the pyro slots together (`test_act_run.py`).
 - On the device: nothing of part 5 yet. The normal build of part 4 ran since 2026-12-23, and the bench
   flights of 2026-12-24 flew the drogue and the main from the act config (see below). Part 5 is built for
   the device and for the bench simulation, not flashed.
@@ -24,7 +24,10 @@ Advanced actuation (FSD 13.1), the act layer of V5. What is verified where:
 | SAF-04 | One fire per channel per session, one channel at a time | PC (`test_pyro.py`): one slot per channel, so two slots can no longer aim at one channel; every slot fires once; a spent channel refuses the arm when the flight needs it. One channel at a time is the single fire task that handles one request after another: device code, not PC tested |
 | FL-12 | Pyros continue after a reset in flight, a fired channel never fires again | PC (`test_pyro.py`): every slot resumes, a fired slot stays fired, nothing after an outage of more than 10 s. PC (`test_act_run.py`): a free action that fired is not repeated, one that was still waiting continues, nothing fires after a long outage |
 | 13.1 | The flight task no longer reads the removed `flight.recovery` / `apogee_channel` / `main_channel` fields | Device + sim: the channels come from the act group, so a v4 config arms a pyro flight again. Bench 2026-12-24 |
-| Servos | A free action on S0 and S1 | Not carried out yet: the next increment |
+| ACT-05 | Servo rest and active positions (pulse 500 to 2500 µs), motion time (50 to 10000 ms) | PC (`test_servo.py`): the pulse is clamped to the hardware window, the motion time to 50..10000 ms, the six settings accept their defaults and refuse out-of-range values. PC (`test_page.py`): the six settings are on the page. Device: built, not flashed |
+| ACT-06 | The servo rests before start; after a restart in flight a moved servo does not return | PC (`test_servo.py`): a fresh session rests at the configured rest position, a moved servo holds its active position, a restart in flight commands nothing and ignores the moved latch until the next session. PC (`test_act_run.py`): a new session rests the servos again; a restart in flight refuses every move |
+| ACT-07 | A servo test from the web UI, only in PRELAUNCH | PC (`test_servo.py`): allowed in PRELAUNCH, refused in flight and after landing; the test goes to the active position and returns after the motion time. PC (`test_web_auth.py`): the endpoint needs a login. Device: built, not flashed |
+| Servos | A free action on S0 and S1 is carried out | PC (`test_act_run.py`): in a confirmed flight each free servo moves once, the gate also opens after landing, and a restart in flight refuses the move. Built, not flashed; with the pin drive gated off (O2/O15) no pulse reaches the pins |
 
 The drogue and the main fire exactly as before: the drogue at the confirmed apogee, the main on its
 altitude decision (FL-08, FL-09) or on speed (FL-17). The executor changed from two fixed slots to one
@@ -37,7 +40,10 @@ Not tested yet, and why:
   it upright for arming. The procedure is below.
 - **A back-up on the device:** built since David's decision of 2026-12-24 (ACT-10) and not run on the
   device. It is step 8 below.
-- **A free action on the servos:** the next increment, after O2 and O15 are measured.
+- **A free action on the servos:** carried out as a decision and PC-tested (above), but the servo pin
+  drive stays gated off until O2 and O15 are measured, so no pulse reaches the pins. The bench check
+  waits for that; the web-UI servo test (`POST /api/servo/test?slot=0|1`) then only logs what would
+  happen.
 - **The code between the flight states and the act events** (`act_on_event`, `poll_actions` and the rest
   in `bean_flight.c`): device code. The PC tests feed the events as that code derives them.
 

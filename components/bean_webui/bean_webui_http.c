@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 #include "bean_webui_http.h"
 #include "bean_webui_wifi.h"
@@ -6,6 +7,7 @@
 #include "bean_battery.h"
 #include "bean_bits.h"
 #include "bean_flight.h"
+#include "bean_servo.h"
 #include "bean_storage.h"
 #include "cJSON.h"
 #include "esp_app_desc.h"
@@ -607,6 +609,29 @@ static esp_err_t h_reboot(httpd_req_t *req)
     return ret;
 }
 
+// ACT-07: a servo test from the web UI, ?slot=0 or ?slot=1. Only before arming (the servo layer allows
+// the test in PRELAUNCH only). With the pin drive gated off (FSD 703, O2/O15) this reports what would
+// happen, so it is safe to try while those are open.
+static esp_err_t h_servo_test(httpd_req_t *req)
+{
+    // SAF-11 (FSD 485): moving a servo is a command, so it needs a login (a foreign page may not move it).
+    if (!require_privilege(req))
+        return ESP_OK;
+    char query[64], slot_text[8];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "slot", slot_text, sizeof(slot_text)) != ESP_OK)
+        return send_error(req, HTTPD_400_BAD_REQUEST, "the servo test needs ?slot=0 or ?slot=1");
+    char *end = NULL;
+    long slot = strtol(slot_text, &end, 10);
+    if (end == slot_text || *end != '\0' || slot < 0 || slot >= SERVO_CHANNELS)
+        return send_error(req, HTTPD_400_BAD_REQUEST, "the servo test needs ?slot=0 or ?slot=1");
+    if (config_locked())
+        return send_conflict(req, "the servo test runs before arming only");
+    if (!bean_servo_test((int)slot, SERVO_PHASE_PRELAUNCH))
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the servo test did not run");
+    return send_json_text(req, "{\"tested\":true}");
+}
+
 // Rejects anything but a plain filename: no paths, no traversal, no hidden files
 static esp_err_t get_validated_name(httpd_req_t *req, char *name, size_t name_size)
 {
@@ -815,6 +840,7 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
         { .uri = "/api/config/restore", .method = HTTP_POST, .handler = h_config_restore },
         { .uri = "/api/logs/summary", .method = HTTP_GET, .handler = h_log_summary },
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = h_reboot },
+        { .uri = "/api/servo/test", .method = HTTP_POST, .handler = h_servo_test },
         { .uri = "/api/login", .method = HTTP_POST, .handler = h_login },
         { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = h_options },
     };

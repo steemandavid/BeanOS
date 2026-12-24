@@ -83,6 +83,13 @@ static const rule_t rules[] = {
     { "act.p3.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
     { "act.s0.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
     { "act.s1.min_altitude_m", RULE_NUMBER, .whole = true, .min = 0, .max = 1000 },
+    // ACT-05: servo rest position, active (free action) position, and how long a move takes
+    { "act.s0.rest_us", RULE_NUMBER, .whole = true, .min = 500, .max = 2500 },
+    { "act.s0.active_us", RULE_NUMBER, .whole = true, .min = 500, .max = 2500 },
+    { "act.s0.motion_ms", RULE_NUMBER, .whole = true, .min = 50, .max = 10000 },
+    { "act.s1.rest_us", RULE_NUMBER, .whole = true, .min = 500, .max = 2500 },
+    { "act.s1.active_us", RULE_NUMBER, .whole = true, .min = 500, .max = 2500 },
+    { "act.s1.motion_ms", RULE_NUMBER, .whole = true, .min = 50, .max = 10000 },
     { "bean_webui.enabled", RULE_BOOL, .restart = true },
     { "bean_webui.mdns_hostname", RULE_HOSTNAME, .restart = true, .min = 1, .max = 31 },
     { "bean_webui.sensor_update_hz", RULE_NUMBER, .whole = true, .min = 1, .max = 10 },

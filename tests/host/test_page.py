@@ -39,6 +39,7 @@ class Page(unittest.TestCase):
                "act.p0.function": "drogue", "act.p0.backup_of": "drogue", "act.p0.trigger": "apogee", "act.p0.delay_s": 0, "act.p0.min_altitude_m": 0, "act.p1.function": "main", "act.p1.backup_of": "drogue", "act.p1.trigger": "altitude_down", "act.p1.delay_s": 0, "act.p1.min_altitude_m": 200,
                "act.p2.function": "backup", "act.p2.backup_of": "main", "act.p2.trigger": "apogee", "act.p2.delay_s": 3, "act.p2.min_altitude_m": 0, "act.p3.function": "free", "act.p3.backup_of": "drogue", "act.p3.trigger": "altitude_down", "act.p3.delay_s": 5, "act.p3.min_altitude_m": 10,
                "act.s0.function": "free", "act.s0.trigger": "landing", "act.s0.delay_s": 2, "act.s0.min_altitude_m": 0, "act.s1.function": "off", "act.s1.trigger": "landing", "act.s1.delay_s": 0, "act.s1.min_altitude_m": 0,
+               "act.s0.rest_us": 900, "act.s0.active_us": 1600, "act.s0.motion_ms": 400, "act.s1.rest_us": 1100, "act.s1.active_us": 1400, "act.s1.motion_ms": 600,
                "bean_webui.enabled": False, "bean_webui.mdns_hostname": "falcon", "bean_webui.sensor_update_hz": 8,
                "bean_webui.wifi.mode": "sta", "bean_webui.wifi.ap.ssid": "Pad", "bean_webui.wifi.ap.password": "pad-password", "bean_webui.wifi.ap.channel": 11, "bean_webui.wifi.ap.max_connections": 3, "bean_webui.wifi.sta.ssid": "Home é", "bean_webui.wifi.sta.password": "home-password",
                "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6, "bean_battery.shutdown_delay_s": 20}

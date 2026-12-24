@@ -18,8 +18,8 @@
         "p1": { "function": "off", "backup_of": "drogue", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
         "p2": { "function": "off", "backup_of": "drogue", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
         "p3": { "function": "off", "backup_of": "drogue", "trigger": "apogee", "delay_s": 0, "min_altitude_m": 0 },
-        "s0": { "function": "off", "trigger": "landing", "delay_s": 0, "min_altitude_m": 0 },
-        "s1": { "function": "off", "trigger": "landing", "delay_s": 0, "min_altitude_m": 0 }
+        "s0": { "function": "off", "trigger": "landing", "delay_s": 0, "min_altitude_m": 0, "rest_us": 1000, "active_us": 1500, "motion_ms": 500 },
+        "s1": { "function": "off", "trigger": "landing", "delay_s": 0, "min_altitude_m": 0, "rest_us": 1000, "active_us": 1500, "motion_ms": 500 }
     },
     "bean_webui": {
         "enabled": true,

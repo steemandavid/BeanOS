@@ -45,6 +45,11 @@ act                One function per output channel: P0 to P3 for pyro channels, 
   <channel>.delay_s   Seconds to wait after that moment before firing. 0 to 60. Default 0
   <channel>.min_altitude_m  A free action does not start below this height, in m. 0 to 1000. Default 0
                       A free action fires only in a confirmed flight, at most once (ACT-03)
+  <channel>.rest_us   S0 and S1 only: the pulse that holds the servo at rest, in us. 500 to 2500.
+                      Default 1000
+  <channel>.active_us S0 and S1 only: the pulse the servo moves to for a free action, in us.
+                      500 to 2500. Default 1500
+  <channel>.motion_ms S0 and S1 only: how long a move takes, in ms. 50 to 10000. Default 500
 
 bean_webui
   enabled             true or false. Web page and WiFi. After false, only this file can switch them on again

@@ -7,6 +7,7 @@
 #include "bean_bits.h"
 #include "bean_pyro.h"
 #include "bean_imu.h"
+#include "bean_servo.h"
 #include "bean_signals.h"
 #include "bean_storage.h"
 #include "act_logic.h"
@@ -280,6 +281,27 @@ static void act_cfgs_from_store(act_cfg_t *cfgs)
     }
 }
 
+// ACT-05: the servo rest position, the active (free action) position and the motion time, per servo
+// channel. bean_servo_set_cfg clamps, so even a hand-edited conf.json yields a safe position. A
+// missing group, channel or key falls back to the servo defaults. This is dropped while the servo
+// wrapper is not ready yet: main calls bean_servo_init() before bean_flight_init() for that reason.
+static void servo_cfgs_from_store(void)
+{
+    static const char *chans[SERVO_CHANNELS] = { "s0", "s1" };
+    const cJSON *act                         = cJSON_GetObjectItem(config_store_get(), "act");
+    for (int i = 0; i < SERVO_CHANNELS; i++)
+    {
+        const cJSON *ch     = cJSON_GetObjectItem(act, chans[i]);
+        const cJSON *rest   = cJSON_GetObjectItem(ch, "rest_us");
+        const cJSON *active = cJSON_GetObjectItem(ch, "active_us");
+        const cJSON *motion = cJSON_GetObjectItem(ch, "motion_ms");
+        bean_servo_set_cfg(i,
+                           cJSON_IsNumber(rest) ? (int32_t)rest->valuedouble : SERVO_REST_DEFAULT_US,
+                           cJSON_IsNumber(active) ? (int32_t)active->valuedouble : SERVO_ACTIVE_DEFAULT_US,
+                           cJSON_IsNumber(motion) ? (uint32_t)motion->valuedouble : SERVO_MOTION_DEFAULT_MS);
+    }
+}
+
 void bean_flight_load_settings(void)
 {
     settings_t s = {
@@ -325,6 +347,7 @@ void bean_flight_load_settings(void)
     // back-up and the free actions. Any of them makes it a pyro flight (B25, SAF-03).
     memcpy(s.act, act_cfgs, sizeof(s.act));
     act_used_pyros(act_cfgs, s.pyro_used);
+    servo_cfgs_from_store(); // ACT-05: the servo positions and motion time follow the same save
     s.fl17 = cJSON_IsTrue(cJSON_GetObjectItem(section, "fl17")); // FL-17 (FSD 265): default off
     item   = cJSON_GetObjectItem(section, "pulse_ms");
     if (cJSON_IsNumber(item) && item->valueint >= PYRO_PULSE_MIN_MS && item->valueint <= PYRO_PULSE_MAX_MS)
@@ -623,7 +646,17 @@ static void act_resume(uint64_t now)
 // act_run_step lists what to ask of the executor and which pending request to read (act_run.h). Recovery
 // has the right of way (ACT-04): a free action is not even listed while the drogue, the main or a back-up
 // fire is asked or pending. Only the delay of the drogue runs inside the executor; a back-up and a free
-// action are due when the act layer lists them. Servos come with the next increment.
+// action are due when the act layer lists them. Servos move on their own gate (servo_allowed): a servo
+// free action runs in a confirmed flight and after landing (ACT-03), and the servo layer decides per move.
+static servo_phase_t servo_phase_of(flight_state_t state)
+{
+    if (state == FLIGHT_STATE_LANDED)
+        return SERVO_PHASE_LANDED;
+    if (bean_flight_in_flight(state))
+        return SERVO_PHASE_INFLIGHT;
+    return SERVO_PHASE_PRELAUNCH; // defensive: no move is listed on the ground anyway
+}
+
 static void poll_actions(uint64_t now)
 {
     // A back-up counts from the moment its parachute fired: during its second, while its request is
@@ -637,13 +670,33 @@ static void poll_actions(uint64_t now)
     // After a restart nothing fires before the height is fresh, and after landing no pyro fires at all
     // (SAF-03): the landing itself disarms them.
     bool allowed = bean_flight_in_flight(fl.state) && may_fire(now);
-    act_run_cmd_t cmd[2 * ACT_RUN_CHANNELS];
-    int n = act_run_step(&run, &act, &ctx, allowed, cmd, 2 * ACT_RUN_CHANNELS);
+    // A servo may move in a confirmed flight and again after landing (ACT-03). The servo layer
+    // decides per move (ACT-06); the pin drive itself stays gated off (FSD 703, O2/O15).
+    bool servo_allowed = allowed || fl.state == FLIGHT_STATE_LANDED;
+    act_run_cmd_t cmd[2 * ACT_RUN_CHANNELS + SERVO_CHANNELS];
+    int n = act_run_step(&run, &act, &ctx, allowed, servo_allowed, cmd, (int)(sizeof(cmd) / sizeof(cmd[0])));
     for (int k = 0; k < n; k++)
     {
         int ch           = cmd[k].channel;
         const char *what = cmd[k].backup ? "back-up" : "free action";
         act_run_answer_t answer;
+        if (cmd[k].op == ACT_RUN_MOVE)
+        {
+            // A servo free action: the servo layer decides (ACT-03/ACT-06) and reports. A refusal
+            // cannot change for this flight (a restart in flight, or the servo already moved), so
+            // like a refused pyro it consumes the action instead of asking again every sample.
+            bool moved = bean_servo_free_action(ch - ACT_PYRO_CHANNELS, servo_phase_of(fl.state));
+            if (moved)
+            {
+                act_settled(&act, ch, true);
+            }
+            else
+            {
+                act_abandon(&act, ch);
+            }
+            recorder_note("servo S%d %s: %s", ch - ACT_PYRO_CHANNELS, what, moved ? "moved" : "refused");
+            continue;
+        }
         if (cmd[k].op == ACT_RUN_ASK)
         {
             answer = act_run_asked(&run, &act, ch, bean_pyro_fire(ch, has_pyros(&active), 0));
@@ -742,6 +795,7 @@ static void handle_event(uint64_t now)
     {
         recorder_discard();
         end_pyro_session();
+        bean_servo_session_init(); // ACT-06: a new session, the servo rests again before start
         if (e->reason != FLIGHT_REASON_USER)
         { // The flight logic gave up by itself, for example on a failed barometer
             show_refused(0);
@@ -825,6 +879,7 @@ static void handle_request(uint64_t now)
     if (r == REQUEST_DISARM && fl.state == FLIGHT_STATE_LANDED)
     { // Ready for the next flight: measure the pad from zero. Pyros that fired need a restart first
         end_pyro_session();
+        bean_servo_session_init(); // flight_logic_init() raises no event, so the servo session needs its own hook
         flight_logic_init(&fl, &active.logic);
     }
     else if (r == REQUEST_DISARM)

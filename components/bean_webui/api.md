@@ -43,7 +43,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   A fresh random 32-character hex token, valid for 5 minutes. One session at a time: a new login replaces the old token. The session lives in RAM only; a reboot ends it. Errors: `401 {"error":"wrong password"}`, `400` for a missing or unreadable JSON body. After 5 wrong passwords in a row every login gets `429` for 30 seconds; a session that already exists keeps working. An empty saved password (an open access point) never gives a login: then only `conf.json` on the USB stick can change the settings.
 * **A logged-in request** sends the token as the header `X-Bean-Session: <token>`. A missing, wrong, or expired token is refused with `401 {"error":"login required"}`. The 5-minute window runs from the login; it is not extended on use.
 
-**Login is required for:** `POST /api/arm`, `GET /api/armcode`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`.
+**Login is required for:** `POST /api/arm`, `GET /api/armcode`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`, `POST /api/servo/test`.
 
 **Stays open:** `POST /api/disarm` (SAF-05, the safe direction) and every other `GET` (status, logs, settings).
 
@@ -186,19 +186,27 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
 * `flight.main_altitude_m`: the height below which the main opens, 50 to 500 m, default 150 (FL-08, FSD 256).
 * The main follows the drogue at least 2 s later, even if the highest point is below the set altitude (FL-09, FSD 257). Parachutes fire in sequence, never at the same time (SAF-04).
 * `act.<channel>.trigger`: `start`, `burnout`, `apogee`, `altitude_up`, `altitude_down`, and on S0 and S1 also `landing` (default `apogee`, `landing` on S0 and S1). `act.<channel>.delay_s`: 0 to 60 s after that moment. `act.<channel>.min_altitude_m`: 0 to 1000 m, the action does not start below it.
+* On S0 and S1 (ACT-05): `act.<channel>.rest_us` and `act.<channel>.active_us` are the rest and active pulse widths, 500 to 2500 µs; `act.<channel>.motion_ms` is 50 to 10000, how long a move takes. Before start the servo rests; after a restart in flight a servo that already moved does not return (ACT-06).
 * Conflicting but allowed combinations give a warning, not an error (ACT-08): two or more drogues without a back-up function, two or more mains without a back-up function, a back-up without a drogue or a main, or a main without a drogue (it never fires).
 * A back-up of the main needs a channel with the `"main"` function; without one the setting is refused with an error. After landing no back-up fires either.
 * A pyro flight is any flight in which a pyro channel has a function, a free action alone included (SAF-03, David 2026-12-24). Then arming needs the arm code and the switch confirmation, is refused more than 20 degrees from vertical, and the device disarms itself when it is laid down. A main still follows the drogue (FL-08): a main without a drogue is armed but never fires, and the settings warn about it.
 * No pyro fires after landing: the landing disarms every pyro. The trigger `landing` is therefore only accepted on S0 and S1; on P0 to P3 it is an error.
 * Recovery has the right of way over a free action (ACT-04): a free action waits while the drogue, the main or a back-up fire is pending. The drogue, the main, a back-up and the free actions fire one after another, never two at once (SAF-04).
 * The device cannot see whether a charge opened a parachute. That is why a back-up always fires (David, 2026-12-24): a second charge in an open bay does no harm, a missing back-up when the parachute did not open does. FL-17 stays as it is: a drogue that did not open makes the main fire on speed.
-* A free action on S0 and S1 is saved and warned about, but not carried out yet: the servo outputs wait for O2 and O15 (FSD 13.1).
+* A free action on S0 and S1 is carried out as a decision: the servo layer allows the move in a confirmed flight (once per flight; after a restart in flight a moved servo does not return, ACT-06). With the servo pin drive gated off (O2 and O15, FSD 13.1) no pulse reaches the pins yet, but the decision is logged; the web-UI servo test (§2.7.1) works in `PRELAUNCH`.
 * Logging is fast until 3 s after the highest point, slow under the drogue, and fast again from 1 s before to 3 s after the main (FSD 295-303).
 
 ### 2.7 Restart
 * **Endpoint:** `POST /api/reboot`
 * **Login:** required (§2.0); a reboot is a command, so it needs a login and must come from the device's own page.
 * **Success Response (200 OK):** `{"rebooting":true}` — the device restarts ~0.5 s later. Used to apply saved WiFi settings in the field.
+
+### 2.7.1 Servo test (ACT-07)
+* **Endpoint:** `POST /api/servo/test?slot=0|1`
+* **Login:** required (§2.0): moving a servo is a command, so it needs a login and must come from the device's own page.
+* **Success Response (200 OK):** `{"tested":true}` — the servo moves to its active position (`act.s<slot>.active_us`) and returns to its rest position (`act.s<slot>.rest_us`) after `act.s<slot>.motion_ms`.
+* **Errors:** `401` login required, `403` foreign page, `400` missing or invalid slot (it must be `0` or `1`), `409` `{"error":"the servo test runs before arming only"}` when the device is not in `PRELAUNCH` (ACT-07 allows the test only before arming), `500` when the test could not be started.
+* While the servo pin drive is gated off (FSD 703, open questions O2 and O15) no pulse reaches the pins; the device logs what would happen. The test is safe to use while those are open.
 
 ### 2.8 CORS preflight
 * **Endpoint:** `OPTIONS /api/*`
