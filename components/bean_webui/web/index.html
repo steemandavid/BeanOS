@@ -651,7 +651,6 @@ function parachuteOverview() {
       if (d > 0) line += ', ' + d + ' s later';
       const m = Number(v('act.' + ch + '.min_altitude_m'));
       if (m > 0) line += ', not below ' + m + ' m';
-      if (t === 'landing' && ch[0] === 'p') line += ' (a pyro does not fire after landing)';
       lines.push(line);
     }
   }

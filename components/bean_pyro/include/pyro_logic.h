@@ -29,7 +29,7 @@ typedef enum
 // The four external conditions of SAF-03, supplied for every fire check.
 typedef struct
 {
-    bool recovery_set; // a parachute recovery is selected (single or dual), not logger
+    bool recovery_set; // a pyro flight is selected: at least one pyro channel has a function (B25), not a logger
     bool flight_confirmed; // the launch is confirmed, not a false start
     bool usb_powered; // powered from the connector; SAF-02: never fire
     bool at_apogee; // the phase allows a fire: the highest point is reached
@@ -40,7 +40,7 @@ typedef enum
     PYRO_FIRED = 0, // the fire happened
     PYRO_NOT_ARMED, // SAF-03: not armed
     PYRO_BAD_CONFIG, // SAF-03: the armed channel or pulse is out of range
-    PYRO_NO_RECOVERY, // SAF-03: no parachute recovery selected
+    PYRO_NO_RECOVERY, // SAF-03: not a pyro flight (no pyro channel has a function)
     PYRO_NOT_CONFIRMED, // SAF-03: the flight is not confirmed
     PYRO_NOT_APOGEE, // SAF-03: the phase does not allow a fire
     PYRO_ALREADY_FIRED, // SAF-04: this channel already fired in this session

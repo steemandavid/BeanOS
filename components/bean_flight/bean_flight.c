@@ -322,7 +322,7 @@ void bean_flight_load_settings(void)
         s.main_altitude_m = (float)item->valuedouble;
     }
     // V5 part 5: the same six configs decide which pyro channels may fire: the drogue, the main, the
-    // back-up and the free actions. Without a drogue nothing is used (no recovery set, SAF-03).
+    // back-up and the free actions. Any of them makes it a pyro flight (B25, SAF-03).
     memcpy(s.act, act_cfgs, sizeof(s.act));
     act_used_pyros(act_cfgs, s.pyro_used);
     s.fl17 = cJSON_IsTrue(cJSON_GetObjectItem(section, "fl17")); // FL-17 (FSD 265): default off
@@ -443,9 +443,18 @@ static void start_recording(uint64_t now, uint8_t flags)
     recorder_start(&h, ticks(now) - PRE_LAUNCH_US / FLOG_TICK_US);
 }
 
+// B25 (David, 2026-12-24): a pyro flight is any flight in which a pyro channel has a function. A free
+// action alone counts, so every gate of FSD 8 applies to it (arm code, tilt, laid down, auto-arm option).
 static bool has_pyros(const settings_t *s)
 {
-    return s->recovery_single || s->recovery_dual;
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+    {
+        if (s->pyro_used[i])
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Why a flight with these settings may not be armed. Never arm a parachute flight that cannot fire (C2)
@@ -536,9 +545,9 @@ static act_ctx_t act_context(uint64_t now, bool recovery_active)
 // back-up of it is due one second after that moment: when the pulse started, or now when it could not.
 static void recovery_result(bool main, bool ok, uint64_t when_us)
 {
-    if (!has_pyros(&active))
+    if (active.apogee_channel < 0)
     {
-        return; // a logger has no recovery to follow (its apogee ask is refused as a matter of course)
+        return; // no drogue: there is no drogue fire for a back-up to follow
     }
     act_ctx_t ctx = act_context(when_us, false); // the moment the back-ups count from
     act_event(&act, &ctx, main ? ACT_EV_MAIN_FIRED : ACT_EV_DROGUE_FIRED);
@@ -769,9 +778,12 @@ static void handle_event(uint64_t now)
         uint64_t delay_us      = (uint64_t)active.apogee_delay_s * 1000000ULL;
         uint64_t wait_delay_us = (since_apogee_us < delay_us) ? (delay_us - since_apogee_us) : 0;
         uint64_t wait_us       = (wait_lock_us > wait_delay_us) ? wait_lock_us : wait_delay_us;
-        drogue_due_us          = now + wait_us;
-        drogue_step            = FIRE_ASK;
-        poll_drogue(now);
+        if (active.apogee_channel >= 0) // without a drogue (a free action alone, B25) nothing fires here
+        {
+            drogue_due_us = now + wait_us;
+            drogue_step   = FIRE_ASK;
+            poll_drogue(now);
+        }
     }
     else if (e->to == FLIGHT_STATE_LANDED)
     {
@@ -1103,9 +1115,8 @@ static void flight_task(void *arg)
             // SAF-06 (FSD 480): on the auto path the pyro arms only after the craft has been
             // still and upright (<=20 deg) for 30 s; any movement or tilt restarts the hold.
             // "Bewegen herstart de 30 s". The manual path armed already in the ARMED event.
-            if (fl.state == FLIGHT_STATE_ARMED && pyro_arm_auto && active.auto_arm_pyros &&
-                (active.recovery_single || active.recovery_dual) && bean_pyro_state() == PYRO_STATE_SAFE &&
-                s.accel_valid)
+            if (fl.state == FLIGHT_STATE_ARMED && pyro_arm_auto && active.auto_arm_pyros && has_pyros(&active) &&
+                bean_pyro_state() == PYRO_STATE_SAFE && s.accel_valid)
             {
                 const bool still_upright = fl.pending_still && pad_tilt_deg(s.accel) <= TILT_WARN_DEG;
                 if (pyro_auto_arm_sample(&pyro_hold, still_upright, PYRO_HOLD_STEP_US))
@@ -1131,8 +1142,8 @@ static void flight_task(void *arg)
             // auto path is still SAFE, a laid-down craft is handled by SAF-06's own reset instead.
             // "Opnieuw wapenen gebeurt nooit vanzelf": service_task auto-arms at most once per boot
             // (ARM-02), so a self-disarmed craft stays disarmed until the operator arms it again.
-            if (fl.state == FLIGHT_STATE_ARMED && (active.recovery_single || active.recovery_dual) &&
-                bean_pyro_state() == PYRO_STATE_ARMED && s.accel_valid)
+            if (fl.state == FLIGHT_STATE_ARMED && has_pyros(&active) && bean_pyro_state() == PYRO_STATE_ARMED &&
+                s.accel_valid)
             {
                 const bool tilted_still = fl.pending_still && pad_tilt_deg(s.accel) > PYRO_DISARM_TILT_DEG;
                 if (pyro_disarm_hold_sample(&pyro_disarm, tilted_still, PYRO_HOLD_STEP_US))
@@ -1276,7 +1287,7 @@ static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
     // is not refused for tilt, it only warns (BEAN_WARN_TILT stays in status and shows in the text).
     bool recovery_pyro;
     taskENTER_CRITICAL(&lock);
-    recovery_pyro = settings.recovery_single || settings.recovery_dual; // V4: a dual flight flies pyros too
+    recovery_pyro = has_pyros(&settings); // a logger is never refused for tilt
     taskEXIT_CRITICAL(&lock);
     bool tilt_refused = pyro_arm_tilt_refused(recovery_pyro, s.tilt_deg);
     bool first        = !s.refused; // log a repeated refusal once
@@ -1384,8 +1395,7 @@ void bean_flight_arm_code_request(uint16_t *code, int64_t *valid_ms)
 bool bean_flight_arm_code_ok(uint16_t code)
 {
     taskENTER_CRITICAL(&lock);
-    bool ok = !(settings.recovery_single || settings.recovery_dual) ||
-              pyro_arm_code_use(&arm_code, code, esp_timer_get_time() / 1000);
+    bool ok = !has_pyros(&settings) || pyro_arm_code_use(&arm_code, code, esp_timer_get_time() / 1000);
     taskEXIT_CRITICAL(&lock);
     return ok;
 }
@@ -1395,7 +1405,7 @@ bool bean_flight_arm_code_ok(uint16_t code)
 bool bean_flight_web_arm_allowed(const char *ap_password)
 {
     taskENTER_CRITICAL(&lock);
-    bool ok = !(settings.recovery_single || settings.recovery_dual) || !pyro_web_arm_refused_password(ap_password);
+    bool ok = !has_pyros(&settings) || !pyro_web_arm_refused_password(ap_password);
     taskEXIT_CRITICAL(&lock);
     return ok;
 }
@@ -1406,7 +1416,7 @@ bool bean_flight_web_arm_allowed(const char *ap_password)
 bool bean_flight_web_arm_allowed_switch(bool switch_confirmed)
 {
     taskENTER_CRITICAL(&lock);
-    bool ok = !pyro_web_arm_refused_switch(settings.recovery_single || settings.recovery_dual, switch_confirmed);
+    bool ok = !pyro_web_arm_refused_switch(has_pyros(&settings), switch_confirmed);
     taskEXIT_CRITICAL(&lock);
     return ok;
 }

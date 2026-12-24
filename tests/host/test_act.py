@@ -430,25 +430,19 @@ class Act01Deploy(unittest.TestCase):
 
 
 class ActUsedPyros(unittest.TestCase):
-    """V5 part 5: which pyro channels a flight may fire. Every P0..P3 with a function, but only when
-    there is a drogue: SAF-03 lets a pyro fire only with the recovery set."""
+    """V5 part 5: which pyro channels a flight may fire. Every P0..P3 with a function. B25 (David,
+    2026-12-24): a free action alone is a pyro flight too, so nothing needs a drogue to be armed."""
 
-    def test_nothing_without_a_drogue(s):
-        for fns in ((FN_OFF,) * 6, (FN_FREE,) * 4 + (FN_OFF, FN_OFF), (FN_BACKUP,) * 4 + (FN_OFF, FN_OFF),
-                    (FN_MAIN, FN_FREE, FN_BACKUP, FN_FREE, FN_OFF, FN_OFF)):
-            s.assertEqual(used_pyros(cfg6(*fns)), [False] * 4, fns)
-
-    def test_the_drogue_alone(s):
-        s.assertEqual(used_pyros(cfg6(FN_OFF, FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_OFF)), [False, True, False, False])
-
-    def test_every_function_is_used(s):
+    def test_every_function_is_armed_whatever_the_parachutes(s):
         s.assertEqual(used_pyros(cfg6(FN_DROGUE, FN_MAIN, FN_BACKUP, FN_FREE, FN_OFF, FN_OFF)), [True] * 4)
-        # A free action on a servo is not a pyro
-        s.assertEqual(used_pyros(cfg6(FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_FREE, FN_FREE)), [True, False, False, False])
+        s.assertEqual(used_pyros(cfg6(FN_FREE, FN_FREE, FN_FREE, FN_FREE, FN_OFF, FN_OFF)), [True] * 4)  # no parachute at all
+        s.assertEqual(used_pyros(cfg6(FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_OFF)), [True, False, False, False])
+        s.assertEqual(used_pyros(cfg6(FN_MAIN, FN_OFF, FN_FREE, FN_OFF, FN_OFF, FN_OFF)), [True, False, True, False])
 
     def test_off_and_servos_are_not_armed(s):
-        s.assertEqual(used_pyros(cfg6(FN_OFF, FN_OFF, FN_FREE, FN_OFF, FN_FREE, FN_FREE)), [False] * 4)
+        s.assertEqual(used_pyros(cfg6(FN_OFF, FN_OFF, FN_OFF, FN_OFF, FN_FREE, FN_FREE)), [False] * 4)
         s.assertEqual(used_pyros(cfg6(FN_DROGUE, FN_OFF, FN_FREE, FN_OFF, FN_FREE, FN_FREE)), [True, False, True, False])
+        s.assertEqual(used_pyros(cfg6(FN_OFF, FN_DROGUE, FN_OFF, FN_OFF, FN_OFF, FN_OFF)), [False, True, False, False])
 
     def test_null_is_nothing(s):
         s.assertEqual(used_pyros(None), [False] * 4)

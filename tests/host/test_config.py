@@ -39,18 +39,25 @@ class Rules(unittest.TestCase):
     def test_conflicting_but_allowed_combinations_warn(s):               # ACT-08
         two = lambda a, b: update({**V, "act": {"p0": {"function": a}, "p1": {"function": b}}})
         u = two("drogue", "drogue"); s.assertTrue(u["ok"]); s.assertEqual(u["errors"], []); s.assertEqual(u["warnings"], ["more than one drogue without a back-up function"])
-        s.assertEqual(two("main", "main")["warnings"], ["more than one main parachute without a back-up function"])
+        s.assertEqual(two("main", "main")["warnings"], ["more than one main parachute without a back-up function", "a main parachute without a drogue never fires"])
         u = update({**V, "act": {"p0": {"function": "backup"}}}); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], ["a back-up function without a drogue or main parachute to back up"])
         u = update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "drogue"}, "p2": {"function": "backup"}}}); s.assertEqual(u["warnings"], [])
         s.assertEqual(two("drogue", "main")["warnings"], []); s.assertEqual(two("drogue", "free")["warnings"], [])
-    def test_free_pyro_action_needs_a_drogue(s):                       # SAF-03, ACT-08
-        one = lambda a: update({**V, "act": {"p0": {"function": a}}})
-        no_drogue = "a free action on a pyro channel never fires without a drogue parachute"
-        u = one("free"); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], [no_drogue])
-        s.assertEqual(update({**V, "act": {"p1": {"function": "main"}, "p3": {"function": "free"}}})["warnings"], [no_drogue])   # a main without a drogue is no deploy
-        s.assertEqual(update({**V, "act": {"p0": {"function": "backup"}, "p2": {"function": "free"}}})["warnings"], ["a back-up function without a drogue or main parachute to back up", no_drogue])
-        s.assertEqual(update({**V, "act": {"p0": {"function": "drogue"}, "p2": {"function": "free"}}})["warnings"], [])
-        s.assertEqual(update({**V, "act": {"s0": {"function": "free"}}})["warnings"], [])   # a servo is no pyro
+    def test_a_pyro_flight_without_a_drogue(s):                          # B25, SAF-03, ACT-08
+        one = lambda a, **kw: update({**V, "act": {"p0": {"function": a, **kw}}})
+        u = one("free"); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], [])   # a free action alone is a pyro flight
+        s.assertEqual(one("backup")["warnings"], ["a back-up function without a drogue or main parachute to back up"])
+        s.assertEqual(one("main")["warnings"], ["a main parachute without a drogue never fires"])   # FL-08: the main follows the drogue
+        s.assertEqual(update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "main"}, "p2": {"function": "free"}}})["warnings"], [])
+        s.assertEqual(update({**V, "act": {"s0": {"function": "free"}}})["warnings"], [])
+    def test_no_pyro_trigger_at_landing(s):                              # B26, ACT-02
+        for ch in ("p0", "p1", "p2", "p3"):
+            s.assertEqual(paths(update({**V, "act": {ch: {"function": "free", "trigger": "landing"}}})), ["act.%s.trigger" % ch])
+        for ch in ("s0", "s1"):
+            s.assertTrue(update({**V, "act": {ch: {"function": "free", "trigger": "landing"}}})["ok"])
+        for t in ("start", "burnout", "apogee", "altitude_up", "altitude_down"):
+            s.assertTrue(update({**V, "act": {"p0": {"function": "free", "trigger": t}}})["ok"], t)
+        u = update({"config_version": 4, "act": {"p2": {"function": "free", "trigger": "landing"}}}, fix=True); s.assertTrue(u["ok"], u["errors"]); s.assertTrue(u["review"]); s.assertEqual(u["config"]["act"]["p2"]["trigger"], "apogee")
     def test_back_up_of_needs_its_parachute(s):                         # ACT-10
         p = "act.p2.backup_of"; two = lambda a, b: update({**V, "act": {"p0": {"function": a}, "p2": {"function": b, "backup_of": "main"}}})
         s.assertEqual(DEFAULTS["act"]["p3"]["backup_of"], "drogue")     # a back-up follows the drogue by default
@@ -79,7 +86,7 @@ class Rules(unittest.TestCase):
         u = update({**V, "flight": {"main_altitude_m": "150"}}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"])
         s.assertTrue(update({"bean_webui": 1, **{p.split(".")[0]: 1 for p in RULES}, "flight": {"launch_accel_g": 99}}, fix=True)["review"])
         many = {"k%d" % i: {} for i in range(40)}
-        for a in ({}, {"p0": {"function": "off"}}, {"p0": {"function": "backup"}}, {"p1": {"function": "free"}}, {"p0": {"trigger": "landing"}}, many): s.assertFalse(update({**V, "act": a}, fix=True)["review"], a)
+        for a in ({}, {"p0": {"function": "off"}}, {"p0": {"function": "backup"}}, {"p1": {"function": "free"}}, {"p0": {"trigger": "burnout"}}, {"s0": {"trigger": "landing"}}, many): s.assertFalse   # "landing" is valid on a servo only(update({**V, "act": a}, fix=True)["review"], a)
     def test_bad_text(s):                                                # CFG-03
         for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
         s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})

@@ -42,8 +42,8 @@ int act_used_pyros(const act_cfg_t cfgs[ACT_CHANNELS], bool used[ACT_PYRO_CHANNE
         return 0;
     for (int i = 0; i < ACT_PYRO_CHANNELS; i++)
         used[i] = false;
-    if (cfgs == NULL || !act_deploy(cfgs).has_pyros)
-        return 0; // no drogue: no recovery is set, so no pyro may fire (SAF-03)
+    if (cfgs == NULL)
+        return 0;
     int n = 0;
     for (int i = 0; i < ACT_PYRO_CHANNELS; i++)
         if (cfgs[i].fn != ACT_FN_OFF)

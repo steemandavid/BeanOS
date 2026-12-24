@@ -55,16 +55,16 @@ static const rule_t rules[] = {
     { "act.s1.function", RULE_OPTION, .options = { "off", "free" } },
     { "act.p0.trigger",
       RULE_OPTION,
-      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down" } }, // B26: no pyro after landing
     { "act.p1.trigger",
       RULE_OPTION,
-      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down" } }, // B26: no pyro after landing
     { "act.p2.trigger",
       RULE_OPTION,
-      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down" } }, // B26: no pyro after landing
     { "act.p3.trigger",
       RULE_OPTION,
-      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
+      .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down" } }, // B26: no pyro after landing
     { "act.s0.trigger",
       RULE_OPTION,
       .options = { "start", "burnout", "apogee", "altitude_up", "altitude_down", "landing" } },
@@ -198,12 +198,15 @@ static const rule_t *find_rule(const char *path)
     return NULL;
 }
 
-// CFG-03. "act" is the whole group: its values are lost when it is not a group
+// CFG-03. "act" is the whole group: its values are lost when it is not a group. The trigger of a pyro
+// channel decides when a free action fires, so a repaired value needs the same review as a repaired function
 static bool decides_pyros(const char *path)
 {
     return strcmp(path, "act") == 0 || strcmp(path, "act.p0.function") == 0 || strcmp(path, "act.p1.function") == 0 ||
            strcmp(path, "act.p2.function") == 0 || strcmp(path, "act.p3.function") == 0 ||
            strcmp(path, "act.s0.function") == 0 || strcmp(path, "act.s1.function") == 0 ||
+           strcmp(path, "act.p0.trigger") == 0 || strcmp(path, "act.p1.trigger") == 0 ||
+           strcmp(path, "act.p2.trigger") == 0 || strcmp(path, "act.p3.trigger") == 0 ||
            strcmp(path, "act.p0.backup_of") == 0 || strcmp(path, "act.p1.backup_of") == 0 ||
            strcmp(path, "act.p2.backup_of") == 0 || strcmp(path, "act.p3.backup_of") == 0 ||
            strcmp(path, "flight.main_altitude_m") == 0;
@@ -519,7 +522,7 @@ static void check_together(work_t *w)
     static const char arm_pyros[] = "flight.auto_arm_pyros";
     static const char *channels[] = { "p0", "p1", "p2", "p3", "s0", "s1" };
     cJSON *p                      = (cJSON *)config_find(w->out->config, arm_pyros);
-    int drogue = 0, main_par = 0, backup = 0, pyro_free = 0;
+    int drogue = 0, main_par = 0, backup = 0;
     int backup_of_main[6] = { 0 }; // the channels that are a back-up of the main parachute (ACT-10)
     for (size_t i = 0; i < 6; i++)
     {
@@ -548,10 +551,6 @@ static void check_together(work_t *w)
         else if (strcmp(fn->valuestring, "backup") == 0)
         {
             backup++;
-        }
-        else if (strcmp(fn->valuestring, "free") == 0 && i < 4)
-        {
-            pyro_free++;
         }
     }
     if (p != NULL && cJSON_IsTrue(p) && drogue == 0 && main_par == 0)
@@ -594,11 +593,10 @@ static void check_together(work_t *w)
     {
         add_warning(w, "a back-up function without a drogue or main parachute to back up");
     }
-    // SAF-03: a pyro fires only with the recovery set, and a main without a drogue is no deploy. So a free
-    // action on P0 to P3 would be armed never and fire never
-    if (pyro_free > 0 && drogue == 0)
+    // FL-08: the main follows the drogue, so a main without a drogue is armed but never fires
+    if (main_par > 0 && drogue == 0)
     {
-        add_warning(w, "a free action on a pyro channel never fires without a drogue parachute");
+        add_warning(w, "a main parachute without a drogue never fires");
     }
 }
 

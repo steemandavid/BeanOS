@@ -251,16 +251,24 @@ class Saf03Refusals(unittest.TestCase):
             s.assertEqual(b.tick(t * S, h=20), [])
         s.assertEqual(b.fires, [])
 
-    def test_without_a_recovery_set_nothing_fires(s):
-        # SAF-03 in the executor: a pyro needs the recovery, whatever the glue asks
+    def test_a_free_action_alone_is_a_pyro_flight(s):
+        # B25 (David, 2026-12-24): any pyro channel with a function makes it a pyro flight. Without a
+        # drogue the free actions are armed, the flight passes "recovery set" to the executor, and they fire.
         b = Board(with_free(FN_OFF, FN_OFF, FN_FREE, FN_FREE, FN_OFF, FN_OFF))
-        s.assertEqual(b.used, [False] * 4)  # a free action alone is not a pyro flight
-        b.set = PyroSet()
-        s.assertTrue(b.set.arm([True, True, True, True]))  # even with the slots armed by hand
+        s.assertEqual(b.used, [False, False, True, True])
+        s.assertTrue(b.recovery)
         b.event(EV_START, t_us=0)
-        s.assertEqual(b.tick(1 * S, h=50), [(CH_P2, OP_ASK, ANS_REFUSED), (CH_P3, OP_ASK, ANS_REFUSED)])
-        for t in range(2, 20):
-            b.tick(t * S, h=50)
+        s.assertEqual(b.tick(1 * S, h=20), [(CH_P2, OP_ASK, ANS_ACCEPTED), (CH_P3, OP_ASK, ANS_ACCEPTED)])
+        b.tick(1 * S + 10_000, h=21)
+        s.assertEqual(fired_channels(b), [CH_P2, CH_P3])
+
+    def test_the_recovery_gate_of_the_executor_still_counts(s):
+        # SAF-03 in the executor itself: with the flight not a pyro flight (recovery not set), every
+        # ask is refused for good, even with the slots armed by hand
+        b = Board(with_free(FN_DROGUE, FN_OFF, FN_FREE, FN_OFF, FN_OFF, FN_OFF))
+        b.recovery = False
+        b.event(EV_START, t_us=0)
+        s.assertEqual(b.tick(1 * S, h=20), [(CH_P2, OP_ASK, ANS_REFUSED)])
         s.assertEqual(b.fires, [])
 
     def test_a_disarm_cancels_a_fire_that_still_waits(s):
@@ -346,22 +354,24 @@ class Act01EveryCombination(unittest.TestCase):
                 b.tick(2 * S, h=60)
                 b.tick(2 * S + 10_000, h=61)
                 b.event(EV_APOGEE, t_us=3 * S, h=150)
-                b.event(EV_DROGUE_FIRED, t_us=3 * S, h=150, phase=PHASE_DESCENT)  # the drogue pulse started
+                if FN_DROGUE in fns[:4]:
+                    b.event(EV_DROGUE_FIRED, t_us=3 * S, h=150, phase=PHASE_DESCENT)  # the drogue pulse started
                 for t in (3 * S, 3 * S + 10_000, 4 * S, 4 * S + 999_000, 4 * S + 1_000_000, 4 * S + 1_010_000, 5 * S):
                     b.tick(t, h=150 - (t - 3 * S) // S, phase=PHASE_DESCENT)
                 b.event(EV_LANDED, t_us=6 * S, h=0, phase=PHASE_LANDED)
                 b.disarm()
                 b.tick(6 * S, h=0, phase=PHASE_LANDED, allowed=False)
-                # SAF-03: a pyro fires only with the recovery set, so a free action and a back-up on a
-                # pyro channel fire only when one of P0..P3 is the drogue. A servo free action is not a pyro.
+                # B25: every pyro channel with a function is armed and fires once, parachute or not. A back-up
+                # fires one second after the drogue pulse (ACT-10), so only when there is a drogue to fire. A
+                # servo free action is not a pyro.
                 drogue = FN_DROGUE in fns[:4]
                 extras = [i for i in range(4) if fns[i] in (FN_FREE, FN_BACKUP)]
-                want = sorted(extras) if drogue else []
+                want = sorted(i for i in extras if fns[i] == FN_FREE or drogue)
                 s.assertEqual(fired_channels(b), want, fns)
-                for ch in extras:  # once each; a back-up one second after the drogue pulse (ACT-10)
-                    s.assertEqual(sum(1 for _, c in b.fires if c == ch), 1 if drogue else 0, (fns, ch))
-                    s.assertEqual(b.status(ch), ST_DONE if drogue else ST_CANCELLED, (fns, ch))
-                    if drogue and fns[ch] == FN_BACKUP:
+                for ch in extras:
+                    s.assertEqual(sum(1 for _, c in b.fires if c == ch), 1 if ch in want else 0, (fns, ch))
+                    s.assertEqual(b.status(ch), ST_DONE if ch in want else ST_IDLE, (fns, ch))
+                    if fns[ch] == FN_BACKUP and drogue:
                         s.assertEqual([t for t, c in b.fires if c == ch], [4 * S + 999_000], (fns, ch))  # asked at 4 s
                 for ch in range(4):  # a parachute is no act fire: the drogue and the main never come from here
                     if fns[ch] in (FN_DROGUE, FN_MAIN):

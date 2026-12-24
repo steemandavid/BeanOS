@@ -39,7 +39,8 @@ act                One function per output channel: P0 to P3 for pyro channels, 
                       channel with the "main" function. Default "drogue"
   <channel>.trigger   When a free action starts: "start" at launch, "burnout" after the motor burns
                       out, "apogee" at the highest point, "altitude_up" at a height while climbing,
-                      "altitude_down" at a height while falling, "landing" after landing.
+                      "altitude_down" at a height while falling, and on S0 and S1 also "landing"
+                      after landing. No pyro fires after the landing, so P0 to P3 do not take "landing".
                       Default "apogee", and "landing" on S0 and S1
   <channel>.delay_s   Seconds to wait after that moment before firing. 0 to 60. Default 0
   <channel>.min_altitude_m  A free action does not start below this height, in m. 0 to 1000. Default 0

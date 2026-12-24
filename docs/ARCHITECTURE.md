@@ -42,12 +42,12 @@ A back-up parachute always fires (ACT-10, David's decision of 2026-12-24): the d
 
 Rules that hold in the executor and in the glue:
 
-- A pyro channel is armed only when a pyro flight is selected, so when one of P0 to P3 is the drogue. Without a drogue the flight is a logger and no pyro can fire, also not a free action (SAF-03). The settings page warns about it.
+- A pyro flight is any flight in which a pyro channel has a function, a free action alone included (David's decision of 2026-12-24). Then every gate of FSD 8 applies: the arm code, refusal for tilt, the laid-down self-disarm, the separate option for automatic arming and the confirmation of the switch. What fires is another matter: a main still follows the drogue, and the settings warn about a main without one.
 - A back-up always fires, one second after the drogue or the main it backs up. It counts from the start of that pulse. A back-up of the main needs a main channel; the settings refuse it otherwise.
 - A back-up is one of the recovery fires: while it waits its second or its request is pending, free actions wait.
 - Only the drogue waits inside the executor (the apogee lock and delay). A back-up and a free action are asked when the act layer lists them.
 - The fire task handles one request at a time, so a pulse can only start after the previous one ended. A free action is not asked while the drogue, the main or a back-up is pending.
-- Nothing fires after landing: the landing disarms every pyro. A free action with the landing trigger does nothing on a pyro channel.
+- Nothing fires after landing: the landing disarms every pyro. The trigger "landing" is therefore not a choice for a pyro channel, only for a servo.
 - After a reset in flight the decisions start again with the events that already happened. An action that fired is refused as already fired, one that was still waiting continues after its delay.
 
 ## Battery

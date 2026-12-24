@@ -475,7 +475,7 @@ static pyro_reason_t check_gates(const pyro_logic_t *py, const pyro_context_t *c
     }
     if (!ctx->recovery_set)
     {
-        // SAF-03: no parachute recovery selected (logger).
+        // SAF-03: not a pyro flight (logger).
         return PYRO_NO_RECOVERY;
     }
     if (!ctx->flight_confirmed)

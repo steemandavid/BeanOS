@@ -211,8 +211,9 @@ act_deploy_t act_deploy(const act_cfg_t cfgs[ACT_CHANNELS]);
 bool act_is_pyro(act_channel_t ch);
 
 // V5 part 5: the pyro channels this flight may fire, for pyro_set_arm(). Every P0..P3 with a function
-// (drogue, main, back-up or free), but only when there is a drogue: SAF-03 lets a pyro fire only with the
-// recovery set, so a back-up or a free action alone arms nothing (config_rules warns about it, ACT-08).
+// (drogue, main, back-up or free). B25 (David, 2026-12-24): a free action alone is a pyro flight too, so
+// nothing needs a drogue to be armed. What then fires is another matter: a main still follows the drogue
+// (FL-08) and a back-up follows the parachute it backs up (ACT-10).
 // Fills used[4] and returns how many channels are used. NULL-safe: nothing is used.
 int act_used_pyros(const act_cfg_t cfgs[ACT_CHANNELS], bool used[ACT_PYRO_CHANNELS]);
 
