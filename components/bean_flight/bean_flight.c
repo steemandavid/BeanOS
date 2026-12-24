@@ -305,8 +305,8 @@ void bean_flight_load_settings(void)
 
     // V5 (ACT-01): the drogue and main channels come from the per-channel "act" group,
     // not the old flight.recovery fields (removed in config version 4). The drogue is
-    // the apogee slot and the main follows it (FL-08), so a pyro flight needs a drogue;
-    // a main without one is not a deploy and nothing arms (safe).
+    // the apogee slot and the main follows it (FL-08): a main without one is no deploy and never
+    // fires. Any pyro channel with a function makes it a pyro flight (B25), see act_used_pyros().
     act_cfg_t act_cfgs[ACT_CHANNELS];
     act_cfgs_from_store(act_cfgs);
     act_deploy_t deploy = act_deploy(act_cfgs);
