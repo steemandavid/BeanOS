@@ -58,8 +58,9 @@ Now that the drogue and the main are read from the act config, set them there (n
    the main fires about 10 m around the set altitude, at least 2 s after the drogue.
 3. For a single parachute, give only one pyro channel the `drogue` function (the rest off).
    The drogue fires at the top and the craft descends under it.
-4. For FL-17, set `flight.fl17` to true, press `D` so the drogue does not open, then start the
-   flight again. The craft falls fast and the main fires on speed alone.
+4. For FL-17, set `flight.fl17` to true and start the flight with `s`. Only after the flight has
+   started, press `D` to mark the drogue dead: start() resets drogue_dead to 0, so a `D` sent before
+   the start is wiped. The craft then falls fast and the main fires on speed alone.
 
 If no pyro channel has the `drogue` function, the flight arms as a logger and the pyros never
 arm. A `main` without a `drogue` is the same, because the main follows the drogue (FL-08).
