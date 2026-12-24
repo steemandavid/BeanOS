@@ -209,11 +209,21 @@ void act_event(act_t *a, const act_ctx_t *ctx, act_event_t ev)
     case ACT_EV_LANDED:
         // "Landing" is a trigger (ACT-02): those channels latch now. Every other
         // pending pyro is consumed without firing - a pyro must never fire on the
-        // ground (SAF-03). A servo keeps its pending state (ACT-03: a servo may
+        // ground (SAF-03, B26). A servo keeps its pending state (ACT-03: a servo may
         // move again after landing).
         for (int i = 0; i < ACT_CHANNELS; i++)
         {
             act_ch_t *c = &a->ch[i];
+            if (c->cfg.fn == ACT_FN_BACKUP)
+            {
+                // B26: no pyro after landing. A back-up that was still pending (latched
+                // during the 1 s ACT-10 window, or already due) is consumed without
+                // firing, like every other pending pyro. Otherwise it would keep
+                // act_backup_pending() true forever and block the servo free actions.
+                if (c->status == ACT_ST_LATCHED || c->status == ACT_ST_DUE)
+                    c->status = ACT_ST_CANCELLED;
+                continue;
+            }
             if (c->cfg.fn != ACT_FN_FREE)
                 continue;
             if (c->status == ACT_ST_IDLE && c->cfg.trig == ACT_TRIG_LANDED)

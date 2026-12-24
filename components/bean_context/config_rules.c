@@ -530,7 +530,8 @@ static void check_together(work_t *w)
     static const char *channels[] = { "p0", "p1", "p2", "p3", "s0", "s1" };
     cJSON *p                      = (cJSON *)config_find(w->out->config, arm_pyros);
     int drogue = 0, main_par = 0, backup = 0;
-    int backup_of_main[6] = { 0 }; // the channels that are a back-up of the main parachute (ACT-10)
+    int backup_of_main[6]   = { 0 }; // the channels that are a back-up of the main parachute (ACT-10)
+    int backup_of_drogue[6] = { 0 }; // the channels that are a back-up of the drogue parachute (ACT-10)
     for (size_t i = 0; i < 6; i++)
     {
         char path[96];
@@ -544,8 +545,10 @@ static void check_together(work_t *w)
         {
             char of_path[96];
             snprintf(of_path, sizeof(of_path), "act.%s.backup_of", channels[i]);
-            const cJSON *of   = config_find(w->out->config, of_path);
-            backup_of_main[i] = of != NULL && cJSON_IsString(of) && strcmp(of->valuestring, "main") == 0;
+            const cJSON *of     = config_find(w->out->config, of_path);
+            int is_string       = of != NULL && cJSON_IsString(of);
+            backup_of_main[i]   = is_string && strcmp(of->valuestring, "main") == 0;
+            backup_of_drogue[i] = is_string && strcmp(of->valuestring, "drogue") == 0;
         }
         if (strcmp(fn->valuestring, "drogue") == 0)
         {
@@ -604,6 +607,19 @@ static void check_together(work_t *w)
     if (main_par > 0 && drogue == 0)
     {
         add_warning(w, "a main parachute without a drogue never fires");
+    }
+    // ACT-08: a back-up of the drogue with no drogue never fires either. The warning above only
+    // covers a back-up with nothing at all to back up; this one is the targeted case.
+    if (drogue == 0 && main_par > 0)
+    {
+        for (size_t i = 0; i < 4; i++)
+        {
+            if (backup_of_drogue[i])
+            {
+                add_warning(w, "a back-up of the drogue without a drogue never fires");
+                break;
+            }
+        }
     }
 }
 

@@ -214,8 +214,11 @@ class Board:
 
     def recovery_active(s):
         """What the flight task passes while no drogue or main fire is pending: a back-up that still
-        has to fire (its second, or a pending request) keeps the free actions waiting (ACT-04)."""
-        return s.L.act_backup_pending(ctypes.byref(s.a)) or any(s.waiting(ch) for ch in range(4))
+        has to fire (its second, or a pending request) keeps the free actions waiting (ACT-04).
+        The device counts waiting requests only on back-up channels (poll_actions()); match that."""
+        return s.L.act_backup_pending(ctypes.byref(s.a)) or any(
+            s.waiting(ch) for ch in range(4) if s.L.act_cfg_of(ctypes.byref(s.a), ch).contents.fn == FN_BACKUP
+        )
 
     def fired(s, ch):
         return s.set.fired(ch)

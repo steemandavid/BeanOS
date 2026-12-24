@@ -337,6 +337,29 @@ class Act10BackupAlways(unittest.TestCase):
         s.assertFalse(L.act_cfg_ok(mkcfg(fn=FN_BACKUP, backup_of=2)))
         s.assertFalse(L.act_cfg_ok(mkcfg(backup_of=-1)))
 
+    def test_landing_inside_the_backup_second_cancels_it(s):
+        # B26: no pyro after landing. A back-up latched inside its ACT-10 second is consumed
+        # without firing; the free actions (servo landing moves) are no longer held back.
+        c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        c.event(EV_DROGUE_FIRED, t_us=5_000_000, phase=PHASE_DESCENT, confirmed=True)
+        s.assertTrue(c.backup_pending())
+        c.event(EV_LANDED, t_us=5_500_000, phase=PHASE_LANDED, confirmed=True)
+        s.assertFalse(c.backup_pending())
+        s.assertEqual(c.status(CH_P1), ST_CANCELLED)
+        s.assertEqual(c.step(t_us=6_000_000, phase=PHASE_LANDED, confirmed=True), [])
+        s.assertEqual(c.status(CH_P1), ST_CANCELLED)
+
+    def test_landing_after_the_backup_became_due_cancels_it(s):
+        # The same for a back-up whose second already ran and was listed: landing consumes it
+        c = ActCtl(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        c.event(EV_DROGUE_FIRED, t_us=0, phase=PHASE_DESCENT, confirmed=True)
+        s.assertEqual([(a.ch, a.is_backup) for a in c.step(t_us=BACKUP_DELAY_MS * 1000, phase=PHASE_DESCENT, confirmed=True)], [(CH_P1, True)])
+        c.event(EV_LANDED, t_us=BACKUP_DELAY_MS * 1000 + 200_000, phase=PHASE_LANDED, confirmed=True)
+        s.assertFalse(c.backup_pending())
+        s.assertEqual(c.status(CH_P1), ST_CANCELLED)
+        s.assertEqual(c.step(t_us=5_000_000, phase=PHASE_LANDED, confirmed=True), [])
+        s.assertEqual(c.status(CH_P1), ST_CANCELLED)
+
 
 class ActFindAndStatus(unittest.TestCase):
     """The glue reads the drogue/main/backup channel with act_find instead of

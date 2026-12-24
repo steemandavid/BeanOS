@@ -635,10 +635,17 @@ static void act_resume(uint64_t now)
     {
         act_event(&act, &ctx, ACT_EV_APOGEE);
     }
+    if (fl.state >= FLIGHT_STATE_DROGUE && fl.state <= FLIGHT_STATE_MAIN)
+    {
+        // The drogue has already fired in this flight (the state says so), so a back-up of the drogue
+        // is told here. In the DROGUE state poll_drogue() reports the drogue fire again with the time
+        // of the pulse; the second feed is a no-op (only idle back-ups latch). In the MAIN state
+        // poll_drogue() never runs, and without this feed the drogue back-up would never latch.
+        act_event(&act, &ctx, ACT_EV_DROGUE_FIRED);
+    }
     if (fl.state == FLIGHT_STATE_MAIN)
     {
-        // The main is not asked again (its state says it fired), so its back-up is told here. The drogue
-        // is asked again by poll_drogue(), which reports its fire with the time of the pulse
+        // The main is not asked again (its state says it fired), so its back-up is told here
         act_event(&act, &ctx, ACT_EV_MAIN_FIRED);
     }
 }

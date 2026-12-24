@@ -41,6 +41,9 @@ class Rules(unittest.TestCase):
         u = two("drogue", "drogue"); s.assertTrue(u["ok"]); s.assertEqual(u["errors"], []); s.assertEqual(u["warnings"], ["more than one drogue without a back-up function"])
         s.assertEqual(two("main", "main")["warnings"], ["more than one main parachute without a back-up function", "a main parachute without a drogue never fires"])
         u = update({**V, "act": {"p0": {"function": "backup"}}}); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], ["a back-up function without a drogue or main parachute to back up"])
+        # ACT-08: a back-up of the drogue with a main but no drogue is the targeted case
+        s.assertEqual(update({**V, "act": {"p0": {"function": "main"}, "p2": {"function": "backup", "backup_of": "drogue"}}})["warnings"], ["a main parachute without a drogue never fires", "a back-up of the drogue without a drogue never fires"])
+        s.assertTrue(update({**V, "act": {"p0": {"function": "drogue"}, "p2": {"function": "backup", "backup_of": "drogue"}}})["warnings"] == [])
         u = update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "drogue"}, "p2": {"function": "backup"}}}); s.assertEqual(u["warnings"], [])
         s.assertEqual(two("drogue", "main")["warnings"], []); s.assertEqual(two("drogue", "free")["warnings"], [])
     def test_a_pyro_flight_without_a_drogue(s):                          # B25, SAF-03, ACT-08

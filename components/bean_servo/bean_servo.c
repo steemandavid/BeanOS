@@ -92,7 +92,9 @@ void bean_servo_get_cfg(int slot, servo_cfg_t *out)
 {
     if (out == NULL || !servo_ready || slot < 0 || slot >= SERVO_CHANNELS)
         return;
+    xSemaphoreTake(lock, portMAX_DELAY); // a struct copy while set_cfg writes it can tear
     *out = cfg[slot];
+    xSemaphoreGive(lock);
 }
 
 // The single point that would drive a pin. In the gated build it only logs and, in sim,
@@ -176,6 +178,8 @@ void bean_servo_session_init(void)
     if (!servo_ready)
         return;
     xSemaphoreTake(lock, portMAX_DELAY);
+    for (int i = 0; i < SERVO_CHANNELS; i++)
+        esp_timer_stop(test_timer[i]); // a test of the previous session must not drive the new one
     servo_session_begin(state, SERVO_CHANNELS, &boot);
     for (int i = 0; i < SERVO_CHANNELS; i++)
         servo_would_drive(i, servo_position(&cfg[i], &state[i], &boot)); // ACT-06: rest before start

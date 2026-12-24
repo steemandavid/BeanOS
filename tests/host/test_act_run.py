@@ -338,6 +338,20 @@ class Fl12ResetInFlight(unittest.TestCase):
         s.assertEqual(b.tick(1 * S, h=100), [(CH_P2, OP_ASK, ANS_REFUSED)])
         s.assertEqual(b.fires, [])
 
+    def test_a_restart_in_flight_recovers_a_drogue_back_up(s):
+        # The device's act_resume() replays EV_DROGUE_FIRED when the flight state is DROGUE..MAIN,
+        # so a back-up of the drogue still follows its parachute after a reset in flight (B24).
+        b = Board(cfg6(FN_DROGUE, FN_BACKUP, FN_OFF, FN_OFF, FN_OFF, FN_OFF))
+        b.event(EV_DROGUE_FIRED, t_us=5 * S, h=80, phase=PHASE_DESCENT)
+        kept = b.set  # the reset happens with the drogue already fired
+        b.new_session(arm=False)
+        b.set = kept.resume()
+        b.event(EV_DROGUE_FIRED, t_us=6 * S, h=80, phase=PHASE_DESCENT)  # act_resume replays it
+        s.assertEqual(b.tick(6 * S + 999_000, h=79, phase=PHASE_DESCENT), [])  # its second runs again
+        s.assertEqual(b.tick(7 * S, h=78, phase=PHASE_DESCENT), [(CH_P1, OP_ASK, ANS_ACCEPTED)])
+        s.assertEqual(b.tick(7 * S + 10_000, h=78, phase=PHASE_DESCENT), [(CH_P1, OP_POLL, ANS_FIRED)])
+        s.assertEqual(b.fires, [(7 * S + 10_000, CH_P1)])
+
 
 class ServoFreeActions(unittest.TestCase):
     """The servo half of the run (the servo clause of ACT-03, ACT-06): a free action on S0/S1 comes
