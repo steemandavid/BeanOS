@@ -10,3 +10,6 @@ idf_component_register(SRCS "bean_flight.c" "bean_signals.c" "flight_logic.c" "f
 if(BEAN_FLIGHT_SIM)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE BEAN_FLIGHT_SIM=1)
 endif()
+if(BEAN_BATTERY_SIM) # the battery commands of the simulation console
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE BEAN_BATTERY_SIM=1)
+endif()

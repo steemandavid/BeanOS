@@ -59,8 +59,8 @@ answer to an upload was sometimes lost because the restart came too soon.
 Not tested yet, and why:
 
 - **On the device:** the OTA round-trip is verified (2026-12-25 bench, above). Still open: real power cuts
-  during an upload (OTA-06, only resets were done) and the low-battery case of the OTA-03 gate.
+  during an upload (OTA-06, only resets were done).
 - **The ground station uploading an update:** its page asks `?check=1` and shows a refusal (PC,
   `test_groundstation.py`). A whole upload from it to the device is not done yet.
-- **The battery gate (OTA-03) on real hardware:** the 3700 mV threshold is device code; on USB power the
-  reading is about 4.55 V, so the gate only works on the battery. Not tested yet.
+- **The battery gate (OTA-03) with a real battery:** with a simulated voltage 3650 mV is refused and 3750 mV
+  accepted (2026-12-25). On USB power the reading is about 4.55 V, so the gate only works on the battery.

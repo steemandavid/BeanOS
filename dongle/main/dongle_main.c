@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "esp_err.h"
 #include "esp_netif.h"
@@ -107,6 +108,14 @@ static void put_hex(char *p, const uint8_t *data, size_t len)
     *p = '\0';
 }
 
+// A frame line with its line end is 64 bytes, a whole USB packet. The laptop then waits for more, and the line only
+// arrived together with the next one. fsync() also sends the empty packet that ends the transfer
+static void flush_line(void)
+{
+    fflush(stdout);
+    fsync(fileno(stdout));
+}
+
 // One line per good frame, built in one buffer and written with one fwrite so
 // two tasks never interleave mid-line (print_task prints, 'stats' too).
 static void emit_line(const uint8_t *src, const uint8_t *frame)
@@ -127,7 +136,7 @@ static void emit_line(const uint8_t *src, const uint8_t *frame)
     if (out_mutex != NULL)
         xSemaphoreTake(out_mutex, portMAX_DELAY);
     fwrite(buf, 1, (size_t)(p - buf), stdout);
-    fflush(stdout);
+    flush_line();
     if (out_mutex != NULL)
         xSemaphoreGive(out_mutex);
 }
@@ -141,7 +150,7 @@ static void emit_info(const char *fmt, ...)
     if (out_mutex != NULL)
         xSemaphoreTake(out_mutex, portMAX_DELAY);
     vprintf(fmt, ap);
-    fflush(stdout);
+    flush_line();
     if (out_mutex != NULL)
         xSemaphoreGive(out_mutex);
     va_end(ap);

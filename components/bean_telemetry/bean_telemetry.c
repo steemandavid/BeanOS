@@ -49,6 +49,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define TEL_CLOSING_FRAMES 3
+
 static const char *TAG            = "BEAN_TEL";
 static const uint8_t BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
@@ -68,6 +70,7 @@ typedef struct
     uint8_t channel; // telemetry.channel, read once at startup (restart = true)
     bool enabled; // telemetry.enabled at startup (restart = true)
     bool window_open;
+    int closing; // frames still to send after a disarm
     uint16_t seq;
     int prev_state; // flight state of the previous tick, -1 before the first one
     uint16_t latch; // sticky event bits since the window opened
@@ -289,9 +292,10 @@ static void tick(void)
     bean_flight_get_status(&st);
     uint8_t state = (uint8_t)st.state;
 
-    if (state != FLIGHT_STATE_PRELAUNCH && !tel.window_open)
+    if (state != FLIGHT_STATE_PRELAUNCH && (!tel.window_open || tel.closing > 0))
     {
         tel.window_open = true;
+        tel.closing     = 0;
         tel.latch       = 0;
     }
 
@@ -346,10 +350,11 @@ static void tick(void)
     f.channels    = ch;
     f.events      = tel.latch;
 
-    // Send window: frames flow while the window is open, plus the one DISARMED frame that
-    // closes it. Once closed (state back to PRELAUNCH) nothing goes out until the next arm.
-    bool send_now = tel.window_open || (ev & TEL_EVENT_DISARMED) != 0;
-    if (send_now)
+    // Send window: frames flow while the window is open. A disarm closes it after a few more frames: nothing repeats
+    // the DISARMED event later, and one frame can get lost. Then nothing goes out until the next arm.
+    if (ev & TEL_EVENT_DISARMED)
+        tel.closing = TEL_CLOSING_FRAMES;
+    if (tel.window_open)
     {
         uint8_t frame[TEL_FRAME_LEN];
         tel_build_frame(&f, frame);
@@ -365,7 +370,7 @@ static void tick(void)
     }
 
     tel.prev_state = state;
-    if (state == FLIGHT_STATE_PRELAUNCH)
+    if (state == FLIGHT_STATE_PRELAUNCH && (tel.closing == 0 || --tel.closing == 0))
         tel.window_open = false;
 }
 
