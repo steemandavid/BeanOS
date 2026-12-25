@@ -12,8 +12,11 @@
 // to PRELAUNCH (a disarm) sends one final frame carrying the DISARMED event bit, then the
 // window closes and the interface channel is restored to what it was.
 //
-// Encryption (TEL-08): lmk = SHA-256(telemetry.key)[0:16] with tel_sha256.c, the same file
-// the dongle uses, so both sides derive the same key. An empty key means unencrypted.
+// Encryption (TEL-08, B29): lmk = SHA-256(telemetry.key)[0:16] with tel_sha256.c, the same
+// file the dongle uses, so both sides derive the same key. ESP-NOW only encrypts unicast
+// peers, so with a key set the frames go to telemetry.dongle_mac as an encrypted unicast
+// peer. An empty key means unencrypted open broadcast; a key without a valid dongle MAC
+// falls back to open broadcast and sets the CONFIG_WARNING flag, never a silently dead link.
 
 #include "bean_telemetry.h"
 
@@ -47,9 +50,12 @@ typedef struct
     bool wifi_self; // this task brought the radio up
     bool espnow_up;
     char key[64]; // the telemetry.key the current peer was built with
-    bool key_applied; // lmk matches the peer in the ESP-NOW list
+    char mac[18]; // the telemetry.dongle_mac the current peer was built with, empty = none
+    bool peer_applied; // tel.peer_addr is the peer in the ESP-NOW list
     uint8_t lmk[16];
     bool encrypt;
+    uint8_t peer_addr[6]; // where tick() sends: broadcast, or the dongle MAC (B29)
+    bool enc_warning; // key set without a valid dongle_mac: frames go out open (B29)
     uint8_t channel; // telemetry.channel, read once at startup (restart = true)
     uint8_t saved_channel;
     bool saved_channel_valid;
@@ -136,35 +142,60 @@ static esp_err_t radio_up_self(void)
     return ESP_OK;
 }
 
-// The peer for the current key: encrypt when the key is set, lmk = SHA-256(key)[0:16]
+// The peer for the current key and MAC: encrypt when the key is set, lmk = SHA-256(key)[0:16],
+// address = tel.peer_addr (the dongle MAC with a key, broadcast without, B29)
 static void apply_peer(void)
 {
     esp_now_peer_info_t peer = { 0 };
-    memcpy(peer.peer_addr, BROADCAST, sizeof(peer.peer_addr));
+    memcpy(peer.peer_addr, tel.peer_addr, sizeof(peer.peer_addr));
     memcpy(peer.lmk, tel.lmk, sizeof(tel.lmk));
     peer.channel = 0; // the current interface channel
     peer.ifidx   = WIFI_IF_STA;
     peer.encrypt = tel.encrypt;
     if (esp_now_add_peer(&peer) != ESP_OK)
-        ESP_LOGW(TAG, "could not add the broadcast peer");
-    tel.key_applied = true;
+        ESP_LOGW(TAG, "could not add the %s peer", tel.encrypt ? "encrypted unicast" : "broadcast");
+    else if (tel.encrypt)
+        ESP_LOGI(TAG,
+                 "encrypted unicast peer %02X:%02X:%02X:%02X:%02X:%02X",
+                 tel.peer_addr[0],
+                 tel.peer_addr[1],
+                 tel.peer_addr[2],
+                 tel.peer_addr[3],
+                 tel.peer_addr[4],
+                 tel.peer_addr[5]);
+    tel.peer_applied = true;
 }
 
-// telemetry.key changed (or ESP-NOW came up): rebuild the peer. Key changes are restart = true
-// settings, so in practice this happens once per boot; the check keeps a debug build honest.
-static void check_key(void)
+// telemetry.key or telemetry.dongle_mac changed (or ESP-NOW came up): rebuild the peer (B29).
+// ESP-NOW only encrypts unicast peers, so a key without a valid dongle MAC falls back to open
+// broadcast frames with the CONFIG_WARNING flag, never a silently dead link. Key changes are
+// restart = true settings, so in practice this happens once per boot; the check keeps a debug
+// build honest.
+static void check_peer(void)
 {
     char key[sizeof(tel.key)] = { 0 };
-    const cJSON *node         = config_find(config_store_get(), "telemetry.key");
+    char mac[sizeof(tel.mac)] = { 0 };
+    const cJSON *cfg          = config_store_get();
+    const cJSON *node         = config_find(cfg, "telemetry.key");
     if (cJSON_IsString(node))
         snprintf(key, sizeof(key), "%s", node->valuestring);
-    if (strcmp(key, tel.key) == 0 && (!tel.espnow_up || tel.key_applied))
+    const cJSON *mnode = config_find(cfg, "telemetry.dongle_mac");
+    if (cJSON_IsString(mnode))
+        snprintf(mac, sizeof(mac), "%s", mnode->valuestring);
+    if (strcmp(key, tel.key) == 0 && strcmp(mac, tel.mac) == 0 && (!tel.espnow_up || tel.peer_applied))
         return;
+    uint8_t old_addr[6];
+    memcpy(old_addr, tel.peer_addr, sizeof(old_addr));
+    bool had_old = tel.peer_applied;
     snprintf(tel.key, sizeof(tel.key), "%s", key);
+    snprintf(tel.mac, sizeof(tel.mac), "%s", mac);
     if (tel.key[0] == '\0')
     {
+        // No key: open broadcast frames, anyone in range can read them
         memset(tel.lmk, 0, sizeof(tel.lmk));
-        tel.encrypt = false;
+        tel.encrypt     = false;
+        tel.enc_warning = false;
+        memcpy(tel.peer_addr, BROADCAST, sizeof(tel.peer_addr));
     }
     else
     {
@@ -172,11 +203,26 @@ static void check_key(void)
         tel_sha256((const uint8_t *)tel.key, strlen(tel.key), digest);
         memcpy(tel.lmk, digest, sizeof(tel.lmk));
         tel.encrypt = true;
+        if (tel_mac_parse(tel.mac, tel.peer_addr))
+        {
+            tel.enc_warning = false; // B29: encrypted unicast peer to the dongle
+        }
+        else
+        {
+            // Key set without a valid telemetry.dongle_mac: ESP-NOW cannot encrypt broadcast,
+            // so the frames go out open and the CONFIG_WARNING flag says so (TEL-08, B29)
+            memcpy(tel.peer_addr, BROADCAST, sizeof(tel.peer_addr));
+            if (!tel.enc_warning)
+                ESP_LOGW(TAG, "telemetry.key set without a valid telemetry.dongle_mac: frames go out unencrypted");
+            tel.enc_warning = true;
+        }
     }
-    tel.key_applied = false;
+    tel.peer_applied = false;
     if (tel.espnow_up)
     {
-        esp_now_del_peer(BROADCAST); // not found on the first pass: fine
+        if (had_old && memcmp(old_addr, tel.peer_addr, sizeof(old_addr)) != 0)
+            esp_now_del_peer(old_addr); // the address moved: drop the old peer first
+        esp_now_del_peer(tel.peer_addr); // not found on the first pass: fine
         apply_peer();
     }
 }
@@ -259,7 +305,7 @@ static void tick(void)
         flags |= TEL_FLAG_SENSOR_FAULT;
     if (st.problems & BEAN_FAULT_STORAGE)
         flags |= TEL_FLAG_STORAGE_FAULT;
-    if (config_store_needs_review())
+    if (config_store_needs_review() || tel.enc_warning)
         flags |= TEL_FLAG_CONFIG_WARNING;
 
     // Channel map
@@ -294,7 +340,7 @@ static void tick(void)
     {
         uint8_t frame[TEL_FRAME_LEN];
         tel_build_frame(&f, frame);
-        if (tel.espnow_up && esp_now_send(BROADCAST, frame, TEL_FRAME_LEN) != ESP_OK)
+        if (tel.espnow_up && esp_now_send(tel.peer_addr, frame, TEL_FRAME_LEN) != ESP_OK)
             ESP_LOGD(TAG, "ESP-NOW send rejected");
     }
 
@@ -346,7 +392,7 @@ static void tel_task(void *arg)
             {
                 tel.espnow_up = true;
                 esp_now_register_send_cb(on_send);
-                check_key();
+                check_peer();
                 ESP_LOGI(TAG, "ESP-NOW up, broadcasting on channel %d", tel.channel);
             }
             else if ((++failures % 100) == 1)
@@ -354,7 +400,7 @@ static void tel_task(void *arg)
         }
         else
         {
-            check_key();
+            check_peer();
             tick();
         }
         vTaskDelay(pdMS_TO_TICKS(1000 / hz));

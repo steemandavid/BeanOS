@@ -590,6 +590,7 @@ const ADVANCED = [
   ['telemetry.hz', 'Frames per second', 'per s', 'How often the frames go out. 1 to 10. Live: no restart.'],
   ['telemetry.channel', 'Channel', '', 'The WiFi channel the frames go out on. Needs a restart.'],
   ['telemetry.key', 'Key', '', 'Encrypts the frames. The dongle needs the same key. Empty: none. Needs a restart.'],
+  ['telemetry.dongle_mac', 'Dongle MAC', '', 'Where the encrypted frames go (aa:bb:cc:dd:ee:ff). ESP-NOW encrypts unicast only, so with a key set the frames go to this address. Empty: open broadcast. Needs a restart.'],
 ];
 const LABELS = new Map([...BASIC, ...ADVANCED].filter((r) => r.length > 1).map((r) => [r[0], r]));
 const PASSWORD_KEEP = Symbol('keep');

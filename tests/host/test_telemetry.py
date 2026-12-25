@@ -65,5 +65,23 @@ class Frame(unittest.TestCase):
         s.assertEqual(struct.unpack_from("<H", raw, 19)[0], telib.EVENT_LAUNCH | telib.EVENT_APOGEE)
         s.assertEqual(struct.unpack_from("<H", raw, 21)[0], telib.crc16(raw[:21]))                 # CRC little-endian
 
+class MacParse(unittest.TestCase):
+    def test_valid_unicast(self):                                                     # B29: either case, six hex pairs
+        for text, want in [("d0:cf:13:09:b5:c0", "d0cf1309b5c0"), ("44:1B:F6:D3:F9:DC", "441bf6d3f9dc"),
+                           ("02:00:00:00:00:00", "020000000000"), ("fe:fe:fe:fe:fe:fe", "fefefefefefe")]:
+            ok, got = telib.mac_parse(text)
+            self.assertTrue(ok, text); self.assertEqual(got, bytes.fromhex(want), text)
+    def test_rejected(self):
+        for text in ["", "d0:cf:13:09:b5:c", "d0cf1309b5c0", "d0:cf:13:09:b5:c0:11", "d0:cf:13:09:b5:c0 ",
+                     "gg:cf:13:09:b5:c0", "01:02:03:04:05:06", "03:02:03:04:05:06", "ff:ff:ff:ff:ff:ff",
+                     "00:00:00:00:00:00", "d0 :cf:13:09:b5:c0", ":d0:cf:13:09:b5:c0"]:
+            ok, got = telib.mac_parse(text)
+            self.assertFalse(ok, text); self.assertEqual(got, b"")
+    def test_multicast_bit_is_the_first_octet_only(self):                                  # B29: odd first octet is multicast
+        for text in ["01:00:00:00:00:00", "ff:00:00:00:00:00", "01:ff:ff:ff:ff:ff"]:
+            self.assertFalse(telib.mac_parse(text)[0], text)
+        for text in ["00:ff:ff:ff:ff:ff", "02:ff:ff:ff:ff:ff", "fe:ff:ff:ff:ff:ff"]:
+            self.assertTrue(telib.mac_parse(text)[0], text)
+
 if __name__ == "__main__":
     unittest.main()

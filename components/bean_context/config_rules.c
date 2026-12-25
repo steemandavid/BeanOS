@@ -16,6 +16,7 @@ typedef enum
     RULE_TEXT, // min to max bytes
     RULE_HOSTNAME,
     RULE_PASSWORD, // empty, or 8 to 63 characters
+    RULE_MAC, // empty, or aa:bb:cc:dd:ee:ff with a unicast first octet (B29)
 } rule_type_t;
 
 typedef struct
@@ -103,12 +104,15 @@ static const rule_t rules[] = {
     { "bean_battery.low_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
     { "bean_battery.critical_voltage_v", RULE_NUMBER, .min = 3.0, .max = 4.2 },
     { "bean_battery.shutdown_delay_s", RULE_NUMBER, .whole = true, .min = 5, .max = 60 },
-    // V6 telemetry (FSD 13.2): ESP-NOW broadcast frames to the dongle. hz is live; the rest
-    // needs a restart because the radio peer and the channel are set up at boot
+    // V6 telemetry (FSD 13.2): ESP-NOW frames to the dongle. hz is live; the rest needs a
+    // restart because the radio peer and the channel are set up at boot. With telemetry.key
+    // set, frames go to telemetry.dongle_mac as an encrypted unicast peer (B29); an empty
+    // dongle_mac keeps the open broadcast.
     { "telemetry.enabled", RULE_BOOL, .restart = true },
     { "telemetry.hz", RULE_NUMBER, .whole = true, .min = 1, .max = 10 },
     { "telemetry.channel", RULE_NUMBER, .whole = true, .restart = true, .min = 1, .max = 13 },
     { "telemetry.key", RULE_PASSWORD, .restart = true, .min = 8, .max = 63 },
+    { "telemetry.dongle_mac", RULE_MAC, .restart = true },
 };
 #define RULES (sizeof(rules) / sizeof(rules[0]))
 
@@ -304,6 +308,40 @@ static bool hostname_ok(const char *text)
     return n > 0 && text[0] != '-' && text[n - 1] != '-';
 }
 
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+// B29: telemetry.dongle_mac is empty, or a unicast MAC "aa:bb:cc:dd:ee:ff". The multicast
+// bit of the first octet rules out multicast and broadcast addresses, which ESP-NOW cannot
+// encrypt, and the all-zero address is not a destination (same rules as tel_mac_parse).
+static bool mac_ok(const char *text)
+{
+    if (strlen(text) != 17)
+        return false;
+    bool any = false;
+    for (int i = 0; i < 6; i++)
+    {
+        if (i > 0 && text[i * 3 - 1] != ':')
+            return false;
+        int hi = hex_nibble(text[i * 3]);
+        int lo = hex_nibble(text[i * 3 + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        any |= (hi != 0 || lo != 0);
+        if (i == 0 && (lo & 0x1) != 0)
+            return false; // multicast bit of the first octet: not a unicast peer
+    }
+    return any;
+}
+
 // Empty text when the value is allowed
 static void check_value(const rule_t *r, const cJSON *item, char *text, size_t size)
 {
@@ -375,6 +413,12 @@ static void check_value(const rule_t *r, const cJSON *item, char *text, size_t s
         if (length > 0 && (length < r->min || length > r->max || !printable(s, true)))
         {
             snprintf(text, size, "must be empty or %g to %g plain characters", r->min, r->max);
+        }
+        break;
+    case RULE_MAC:
+        if (length > 0 && !mac_ok(s))
+        {
+            snprintf(text, size, "must be empty or a unicast MAC like aa:bb:cc:dd:ee:ff");
         }
         break;
     default:
@@ -627,6 +671,18 @@ static void check_together(work_t *w)
             }
         }
     }
+    // B29: ESP-NOW cannot encrypt broadcast frames, so a telemetry key without a dongle MAC
+    // sends open broadcast frames. Allowed (the link stays alive), but say so in plain words.
+    {
+        static const char key_path[] = "telemetry.key", mac_path[] = "telemetry.dongle_mac";
+        const cJSON *k = config_find(w->out->config, key_path);
+        const cJSON *m = config_find(w->out->config, mac_path);
+        if (k != NULL && cJSON_IsString(k) && k->valuestring[0] != '\0' &&
+            (m == NULL || !cJSON_IsString(m) || m->valuestring[0] == '\0'))
+        {
+            add_warning(w, "a telemetry key without a dongle MAC sends open broadcast frames");
+        }
+    }
 }
 
 // CFG-13: settings that the older file did not have yet
@@ -822,7 +878,7 @@ cJSON *config_without_passwords(const cJSON *config)
 
 static bool describe(cJSON *o, const rule_t *r, const cJSON *config, const cJSON *defaults)
 {
-    static const char *const types[] = { "bool", "number", "option", "text", "hostname", "password" };
+    static const char *const types[] = { "bool", "number", "option", "text", "hostname", "password", "mac" };
     bool ok                          = cJSON_AddStringToObject(o, "path", r->path) != NULL &&
               cJSON_AddStringToObject(o, "type", types[r->type]) != NULL &&
               cJSON_AddBoolToObject(o, "restart", r->restart) != NULL;

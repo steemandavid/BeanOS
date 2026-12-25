@@ -74,3 +74,7 @@ telemetry
   channel             WiFi channel the frames go out on, 1 to 13. Needs a restart
   key                Encrypts the frames with a key the dongle must know: 8 to 63
                       characters, or empty for none. Needs a restart
+  dongle_mac         Where the encrypted frames go (B29): the dongle's MAC as
+                      aa:bb:cc:dd:ee:ff, unicast only. ESP-NOW cannot encrypt
+                      broadcast, so with a key set the frames go to this address as
+                      a unicast peer. Empty: open broadcast, no encryption. Needs a restart

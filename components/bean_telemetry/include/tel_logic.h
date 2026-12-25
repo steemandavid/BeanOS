@@ -88,6 +88,13 @@ extern "C"
     // The ground station uses this to throw away noise from the serial port.
     bool tel_frame_valid(const uint8_t *bytes, size_t len);
 
+    // Parse "aa:bb:cc:dd:ee:ff" (hex, either case) into six bytes. Only a unicast
+    // address is accepted (B29): the multicast bit of the first octet rules out
+    // multicast and broadcast, which ESP-NOW cannot encrypt, and the all-zero address
+    // is not a destination. Returns true and fills out on success, false on any other
+    // text. The same rules as the telemetry.dongle_mac config validation.
+    bool tel_mac_parse(const char *text, uint8_t out[6]);
+
 #ifdef __cplusplus
 }
 #endif

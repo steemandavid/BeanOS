@@ -105,6 +105,8 @@ def build():
     L.tel_frame_valid.restype = ctypes.c_bool
     L.tel_sha256.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
     L.tel_sha256.restype = None
+    L.tel_mac_parse.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    L.tel_mac_parse.restype = ctypes.c_bool
     _lib = L
     return L
 
@@ -140,3 +142,10 @@ def build_frame(frame):
 def frame_valid(bytes_):
     """True when the bytes form a complete, well-formed frame with a matching CRC."""
     return bool(build().tel_frame_valid(bytes_, len(bytes_)))
+
+
+def mac_parse(text):
+    """Parse "aa:bb:cc:dd:ee:ff" (B29); returns (ok, bytes), bytes empty when not ok."""
+    out = ctypes.create_string_buffer(6)
+    ok = build().tel_mac_parse(text.encode() if isinstance(text, str) else text, out)
+    return bool(ok), (out.raw if ok else b"")

@@ -78,3 +78,41 @@ bool tel_frame_valid(const uint8_t *bytes, size_t len)
     uint16_t want = (uint16_t)bytes[TEL_FRAME_LEN - 2] | ((uint16_t)bytes[TEL_FRAME_LEN - 1] << 8);
     return tel_crc16(bytes, TEL_FRAME_LEN - 2) == want;
 }
+static int tel_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+// Parse "aa:bb:cc:dd:ee:ff" into six bytes. Only a unicast address is accepted (B29):
+// the multicast bit of the first octet rules out multicast and broadcast addresses,
+// which ESP-NOW cannot encrypt, and the all-zero address is not a destination either.
+bool tel_mac_parse(const char *text, uint8_t out[6])
+{
+    if (text == NULL || out == NULL || strlen(text) != 17)
+        return false;
+    unsigned long first = 0;
+    bool any            = false;
+    for (int i = 0; i < 6; i++)
+    {
+        if (i > 0 && text[i * 3 - 1] != ':')
+            return false;
+        int hi = tel_hex_nibble(text[i * 3]);
+        int lo = tel_hex_nibble(text[i * 3 + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        unsigned long v = (unsigned long)(hi * 16 + lo);
+        out[i]          = (uint8_t)v;
+        any |= (v != 0);
+        if (i == 0)
+            first = v;
+    }
+    if (!any)
+        return false; // 00:00:00:00:00:00 is not a destination
+    return (first & 0x01u) == 0u; // unicast: the multicast bit is clear
+}

@@ -48,6 +48,7 @@
         "enabled": false,
         "hz": 5,
         "channel": 1,
-        "key": ""
+        "key": "",
+        "dongle_mac": ""
     }
 }

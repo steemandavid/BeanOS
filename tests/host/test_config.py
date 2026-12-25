@@ -29,6 +29,16 @@ class Rules(unittest.TestCase):
             for v in L: u = update({**V, **at(p, v)}); s.assertTrue(u["ok"], (p, v, u["errors"])); s.assertEqual(leaves(u["config"])[p], v)
         for p, L in bad.items():
             for v in L: s.assertEqual(paths(update({**V, **at(p, v)})), [p], v)
+    def test_dongle_mac(s):                                                # B29, TEL-08: empty, or a unicast MAC
+        good = ["", "d0:cf:13:09:b5:c0", "44:1B:F6:D3:F9:DC", "02:00:00:00:00:00", "fe:fe:fe:fe:fe:fe"]
+        bad = ["01:02:03:04:05:06", "03:02:03:04:05:06", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", "d0:cf:13:09:b5:c", "d0cf1309b5c0", "gg:cf:13:09:b5:c0", "d0:cf:13:09:b5:c0:x", "d0:cf:13:09:b5:c0 ", 12345, None, []]
+        for v in good: u = update({**V, **at("telemetry.dongle_mac", v)}); s.assertTrue(u["ok"], (v, u["errors"])); s.assertEqual(leaves(u["config"])["telemetry.dongle_mac"], v)
+        for v in bad: s.assertEqual(paths(update({**V, **at("telemetry.dongle_mac", v)})), ["telemetry.dongle_mac"], v)
+        s.assertEqual(update(at("telemetry.dongle_mac", "ff:ff:ff:ff:ff:ff"), fix=True)["config"]["telemetry"]["dongle_mac"], "")   # fix resets to the default
+    def test_key_without_dongle_mac_warns(s):                                 # B29: ESP-NOW cannot encrypt broadcast
+        s.assertEqual(update({**V, "telemetry": {"key": "s0me-secret"}})["warnings"], ["a telemetry key without a dongle MAC sends open broadcast frames"])
+        s.assertEqual(update({**V, "telemetry": {"key": "s0me-secret", "dongle_mac": "d0:cf:13:09:b5:c0"}})["warnings"], [])
+        s.assertEqual(update({**V, "telemetry": {"dongle_mac": "d0:cf:13:09:b5:c0"}})["warnings"], [])
     def test_voltages_together(s):
         s.assertFalse(update({**V, "bean_battery": {"low_voltage_v": 3.4, "critical_voltage_v": 3.6}})["ok"]); s.assertEqual(paths(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.6}})), ["bean_battery.critical_voltage_v"]); s.assertTrue(update({**V, "bean_battery": {"low_voltage_v": 3.6, "critical_voltage_v": 3.59}})["ok"])   # FSD 7.2: lower
         s.assertEqual(update({"bean_battery": {"low_voltage_v": 3.1}}, fix=True)["config"], DEFAULTS)
