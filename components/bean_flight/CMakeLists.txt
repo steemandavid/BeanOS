@@ -1,4 +1,4 @@
-set(priv_requires "freertos" "bean_IMU" "bean_LED" "bean_beep" "bean_altimeter" "bean_battery" "bean_act" "bean_pyro" "bean_servo" "bean_storage"
+set(priv_requires "freertos" "bean_IMU" "bean_LED" "bean_beep" "bean_altimeter" "bean_battery" "bean_act" "bean_ota" "bean_pyro" "bean_servo" "bean_storage"
                   "esp_timer" "esp_driver_gptimer" "esp_hw_support" "esp_rom" "esp_partition" "esp_system" "esp_app_format" "hal")
 idf_component_register(SRCS "bean_flight.c" "bean_signals.c" "flight_logic.c" "flight_log.c" "flight_recorder.c"
                             "flight_sim.c"

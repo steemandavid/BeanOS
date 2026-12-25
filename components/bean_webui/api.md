@@ -43,7 +43,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   A fresh random 32-character hex token, valid for 5 minutes. One session at a time: a new login replaces the old token. The session lives in RAM only; a reboot ends it. Errors: `401 {"error":"wrong password"}`, `400` for a missing or unreadable JSON body. After 5 wrong passwords in a row every login gets `429` for 30 seconds; a session that already exists keeps working. An empty saved password (an open access point) never gives a login: then only `conf.json` on the USB stick can change the settings.
 * **A logged-in request** sends the token as the header `X-Bean-Session: <token>`. A missing, wrong, or expired token is refused with `401 {"error":"login required"}`. The 5-minute window runs from the login; it is not extended on use.
 
-**Login is required for:** `POST /api/arm`, `GET /api/armcode`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`, `POST /api/servo/test`.
+**Login is required for:** `POST /api/arm`, `GET /api/armcode`, `POST /api/config`, `POST /api/config/reset`, `POST /api/config/restore`, `DELETE /api/logs`, `POST /api/reboot`, `POST /api/servo/test`, `POST /api/ota`.
 
 **Stays open:** `POST /api/disarm` (SAF-05, the safe direction) and every other `GET` (status, logs, settings).
 
@@ -70,6 +70,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "battery_mv": 4120,
     "usb_powered": true,
     "charging": false,
+    "ota_confirm_pending": false,
     "uptime_ms": 123456,
     "fw_version": "6686859",
     "idf_version": "v6.0.1",
@@ -82,6 +83,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   * `config_needs_review`: the settings were repaired or could not be read. Arming is refused until they are checked and saved (`POST /api/config`, also with only `{"config_version":4}`). `problems` then gives the reason.
   * `restart_needed`: saved settings wait for a restart.
   * `slow_only`: armed automatically with less than 150 kB free, so only slow logging.
+  * `ota_confirm_pending`: after a firmware update (V7), auto-arm is suppressed until the settings are saved successfully once (B32). A successful `POST /api/config` clears it.
   * `longest_gap_us`, `missed_samples`, `dropped_records`: since arming.
   * `battery_mv`: `-1` until the first measurement.
 
@@ -207,6 +209,17 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
 * **Success Response (200 OK):** `{"tested":true}` — the servo moves to its active position (`act.s<slot>.active_us`) and returns to its rest position (`act.s<slot>.rest_us`) after `act.s<slot>.motion_ms`.
 * **Errors:** `401` login required, `403` foreign page, `400` missing or invalid slot (it must be `0` or `1`), `409` `{"error":"the servo test runs before arming only"}` when the device is not in `PRELAUNCH` (ACT-07 allows the test only before arming), `500` when the test could not be started.
 * While the servo pin drive is gated off (FSD 703, open questions O2 and O15) no pulse reaches the pins; the device logs what would happen. The test is safe to use while those are open.
+
+### 2.7.2 Firmware update over the network (V7, OTA)
+* **Endpoint:** `POST /api/ota`
+* **Login:** required (§2.0), like every command: an update needs a login and must come from the device's own page, so `401`/`403` refusals come first.
+* **Body:** the raw update file: the app image, then a fixed 64-byte ECDSA P-256 signature (raw `r||s`) behind it. The build machine makes it with `tools/sign_ota.py sign build/BeanOS.bin` (see `docs/SETUP.md`); the page has an upload button for the signed file. The craft checks the image header (ESP32-S3 magic and chip id) and the signature against the public key compiled into the firmware (B31), before anything becomes bootable.
+* **Gates (OTA-03):** the update runs only in `PRELAUNCH` (the same lock as the settings) and on a battery of at least 3700 mV. Any other state gives `409 {"error":"reason"}`. The lock is checked again per chunk, so an arm that arrives while the body is still being received aborts the upload and nothing becomes bootable.
+* **Success Response (200 OK):** `{"updated":true,"rebooting":true}` — the device restarts ~0.5 s later and boots the new firmware from the now-inactive slot. Rollback is on (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`): if the new firmware never marks itself valid, the bootloader returns to the old slot (OTA-05).
+* **Errors:** `401` login required, `403` foreign page, `409` armed or battery too low, `400` empty upload or one too small to hold a signature, `400` "this image is not an ESP32-S3 app image" (bad magic or chip id), `400` "the signature does not match the firmware key", `413` the image is too large for the firmware slot (1.9 MB), `500` no free slot or verification failed.
+* **What stays as it was (OTA-06, OTA-07):** the active slot is never written while uploading, so a power cut at any moment leaves the old firmware bootable; conf.json and the flight logs live on the external flash and are not touched. After an update, auto-arm is suppressed until the settings are saved successfully once (`ota_confirm_pending` in `/api/status`, B32).
+* **Downgrades (B33):** any correctly signed image is accepted, older ones included. After a downgrade the config version check may refuse a newer config file; reset the settings in that case.
+* The craft never fetches anything from the internet (OTA-02): the file is uploaded over the device's own network, by the page or a ground station. The dongle stays a USB-flash device; `/api/ota` is craft-only.
 
 ### 2.8 CORS preflight
 * **Endpoint:** `OPTIONS /api/*`

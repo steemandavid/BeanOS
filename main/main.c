@@ -22,6 +22,7 @@
 #include "bean_flight.h"
 #include "bean_pyro.h"
 #include "bean_servo.h"
+#include "bean_ota.h"
 #include "bean_telemetry.h"
 #include "pins.h"
 #include "driver/gpio.h"
@@ -238,6 +239,10 @@ void app_main()
     // V6 telemetry: the config tree is loaded by now, so the task can read telemetry.* and, when
     // the web UI is off, bring the radio up itself
     ESP_ERROR_CHECK(bean_telemetry_init(bean_context));
+
+    // V7 OTA-05: after an update the bootloader boots the new image with PENDING_VERIFY.
+    // This self-test confirms it (sensors came up) or rolls back to the previous image.
+    bean_ota_boot_check(imu_ok, baro_ok);
 
     // WiFi follows the flight from here on (ARM-05). A failing web UI must never stop logging, so it only warns
     TickType_t radio_retry_at = xTaskGetTickCount();

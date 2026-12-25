@@ -7,6 +7,7 @@
 #include "bean_battery.h"
 #include "bean_bits.h"
 #include "bean_flight.h"
+#include "bean_ota.h"
 #include "bean_servo.h"
 #include "bean_storage.h"
 #include "cJSON.h"
@@ -140,6 +141,7 @@ static esp_err_t send_status_json(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "charging", (bits & BEAN_SYSTEM_BATTERY_CHARGING) != 0);
     cJSON_AddNumberToObject(root, "uptime_ms", (double)(esp_timer_get_time() / 1000));
     cJSON_AddStringToObject(root, "fw_version", esp_app_get_description()->version);
+    cJSON_AddBoolToObject(root, "ota_confirm_pending", bean_ota_confirm_pending()); // B32: after an OTA update, auto-arm stays off until the next config save
     cJSON_AddStringToObject(root, "idf_version", esp_get_idf_version());
     cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
     return send_json(req, root, false);
@@ -489,6 +491,10 @@ static esp_err_t save_and_use(config_update_t *update)
     if (storage_save_config(update->config) != ESP_OK)
         return ESP_FAIL;
     config_store_replace(update);
+    // B32 / OTA-07: saving the settings confirms the firmware that was just updated, so
+    // auto-arm follows the settings from then on. The order matters: the flag is cleared
+    // before the settings are loaded, so the load sees no pending confirmation.
+    bean_ota_confirm_clear();
     bean_flight_load_settings();
     return ESP_OK;
 }
@@ -614,6 +620,77 @@ static esp_err_t h_reboot(httpd_req_t *req)
 
     // Give the response time to flush before restarting
     const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_reboot" };
+    esp_timer_handle_t timer;
+    if (esp_timer_create(&timer_args, &timer) == ESP_OK)
+        esp_timer_start_once(timer, 500 * 1000);
+    return ret;
+}
+
+// V7 OTA (B31): POST /api/ota takes a signed app image, [image][64-byte ECDSA P-256 r||s signature],
+// and streams it into the inactive OTA slot. The signature is checked before anything becomes
+// bootable. Only before arming (the same lock as the settings), on a healthy battery.
+#define OTA_MIN_BATTERY_MV 3700
+
+static esp_err_t h_ota_upload(httpd_req_t *req)
+{
+    // SAF-11 (FSD 485): an update is a command, so it needs a login (and waits for the landing)
+    if (!require_privilege(req))
+        return ESP_OK;
+    if (config_locked())
+        return send_conflict(req, CONFIG_LOCKED_TEXT);
+    if (bean_battery_get_voltage_mv() < OTA_MIN_BATTERY_MV)
+        return send_conflict(req, "battery too low for an update, charge above 3.7 V first");
+    if (req->content_len == 0 || req->content_len <= OTA_SIG_LEN)
+        return send_error(req, HTTPD_400_BAD_REQUEST, "empty upload, or too small to hold a signature");
+
+    bean_ota_upload_t *up = NULL;
+    esp_err_t err = bean_ota_upload_begin(&up, (size_t)req->content_len);
+    if (err == ESP_ERR_NOT_FOUND)
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no free firmware slot");
+    if (err == ESP_ERR_INVALID_SIZE)
+        return send_error(req, HTTPD_413_CONTENT_TOO_LARGE, "the image is too large for the firmware slot");
+    if (err != ESP_OK)
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the update could not start");
+
+    char chunk[WEBUI_DL_CHUNK];
+    size_t received = 0;
+    while (received < (size_t)req->content_len)
+    {
+        int ret = httpd_req_recv(req, chunk, req->content_len - received);
+        if (ret <= 0)
+        {
+            bean_ota_upload_abort(up);
+            return ESP_FAIL; // the client went away mid-upload; nothing became bootable
+        }
+        esp_err_t ferr = bean_ota_upload_feed(up, (const uint8_t *)chunk, (size_t)ret);
+        if (ferr != ESP_OK)
+        {
+            bean_ota_upload_abort(up);
+            return send_error(req, HTTPD_400_BAD_REQUEST,
+                             ferr == ESP_ERR_INVALID_ARG ? "this image is not an ESP32-S3 app image"
+                                                         : "the image could not be written");
+        }
+        received += ret;
+        // Again, because an arm can come while the body is received (n2, OTA-03)
+        if (config_locked())
+        {
+            bean_ota_upload_abort(up);
+            return send_conflict(req, CONFIG_LOCKED_TEXT);
+        }
+    }
+
+    esp_err_t ferr = bean_ota_upload_finish(up);
+    bean_ota_upload_abort(up);
+    if (ferr == ESP_ERR_INVALID_ARG)
+        return send_error(req, HTTPD_400_BAD_REQUEST, "the signature does not match the firmware key");
+    if (ferr != ESP_OK)
+        return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the image did not pass verification");
+
+    ESP_LOGI(TAG, "firmware update received (%d bytes), rebooting into it", req->content_len);
+    esp_err_t ret = send_json_text(req, "{\"updated\":true,\"rebooting\":true}");
+
+    // Give the response time to flush before restarting
+    const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_ota" };
     esp_timer_handle_t timer;
     if (esp_timer_create(&timer_args, &timer) == ESP_OK)
         esp_timer_start_once(timer, 500 * 1000);
@@ -853,6 +930,7 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
         { .uri = "/api/reboot", .method = HTTP_POST, .handler = h_reboot },
         { .uri = "/api/servo/test", .method = HTTP_POST, .handler = h_servo_test },
         { .uri = "/api/login", .method = HTTP_POST, .handler = h_login },
+        { .uri = "/api/ota", .method = HTTP_POST, .handler = h_ota_upload },
         { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = h_options },
     };
     esp_err_t err = ESP_OK;

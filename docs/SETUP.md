@@ -21,3 +21,19 @@ until [ -w "$P" ] && esptool -p "$P" --chip esp32s3 --before default-reset --aft
 ```
 
 With several ESP32 boards connected, compare the MAC in the by-id name before flashing. A device in stick mode does not show its MAC (its USB serial number is `123456`); the kernel log (`journalctl -k`) shows it just before the switch.
+
+## Signing firmware for OTA updates (V7)
+
+Firmware updates over the network (`POST /api/ota`) need an ECDSA P-256 signature behind the image (B31). The tool is `tools/sign_ota.py`:
+
+```bash
+python3 tools/sign_ota.py keygen            # once, on the build machine
+python3 tools/sign_ota.py sign build/BeanOS.bin -o BeanOS-ota.bin
+python3 tools/sign_ota.py verify BeanOS-ota.bin
+```
+
+* `keygen` writes the private key to `~/.bean-ota/ota_private_key.pem` (chmod 600) and the public key to `components/bean_ota/include/ota_public_key.h`, which is committed. It refuses to overwrite an existing key. `BEAN_OTA_KEYDIR` points the tool at another key directory (the tests use it).
+* **Back the private key up.** Without it no update can ever be signed again, and a lost key means re-flashing every craft over USB. It must never be committed or pushed.
+* Upload the signed file from the craft's web page, or with the API: log in (`POST /api/login`), then `POST /api/ota` with the file as the raw body and the `X-Bean-Session` header. The craft only takes the update in `PRELAUNCH` on a battery above 3.7 V, verifies the signature, and reboots into the new slot. Details and error codes: `components/bean_webui/api.md` §2.7.2.
+
+USB flashing (`idf.py flash`) stays possible at any time and remains the recovery route (OTA-08).

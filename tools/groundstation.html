@@ -249,6 +249,20 @@
     <span class="muted" style="margin-left:8px">Needs the login (SAF-11). The page comes back after a few seconds.</span>
   </div>
 
+  <div class="card">
+    <h2>firmware update (V7 OTA)</h2>
+    <p class="muted">Upload a signed image, made with tools/sign_ota.py ([app image] plus a
+      64-byte signature). The craft takes it only before arming and with the battery above 3.7 V,
+      and restarts into it. A bad signature is refused and nothing changes.</p>
+    <p id="ota-confirm" class="warn" hidden>An update is installed: auto-arm stays off until the
+      settings are saved once.</p>
+    <div class="row">
+      <button id="ota-pick" class="ghost" disabled>Choose signed image…</button>
+      <input type="file" id="ota-file" accept=".bin" hidden>
+      <span id="ota-progress" class="muted"></span>
+    </div>
+  </div>
+
 </section>
 </main>
 
@@ -926,6 +940,9 @@ function applyStatus(st) {
   $('conn-state').textContent = 'connected';
   updateArmButton();
   updateCfgLock();
+  // V7 OTA: an update is accepted before arming only, the same lock as the settings
+  $('ota-pick').disabled = state !== 'PRELAUNCH';
+  $('ota-confirm').classList.toggle('hidden', !st.ota_confirm_pending); // B32
 }
 
 function updateArmButton() {
@@ -1285,6 +1302,35 @@ $('reboot-btn').addEventListener('click', async () => {
       await ask('Not restarted', err, []);
     }
   } catch (e) {}
+});
+
+/* V7 OTA (B31): upload a signed firmware image. Same file layout as the craft page:
+   [app image][64-byte ECDSA P-256 r||s signature], from tools/sign_ota.py sign. */
+$('ota-pick').addEventListener('click', () => $('ota-file').click());
+$('ota-file').addEventListener('change', async () => {
+  const file = $('ota-file').files[0];
+  $('ota-file').value = '';
+  if (!file) return;
+  if (file.size <= 64) { alert('That file is too small to hold an image plus a signature.'); return; }
+  if (!confirm(`Install ${file.name} (${file.size} bytes) as the new firmware?\nThe craft restarts into it.`)) return;
+  const prog = $('ota-progress');
+  prog.textContent = 'uploading…';
+  try {
+    // SAF-11 (FSD 485): an update is a command, so it needs a login.
+    const res = await privilegedFetch('/api/ota', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file
+    });
+    if (!res) { prog.textContent = ''; return; }
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (!res.ok) { prog.textContent = ''; alert(body.error || 'The craft refused the update.'); return; }
+    prog.textContent = 'update accepted; the craft is restarting into it…';
+  } catch (e) {
+    prog.textContent = '';
+    alert('No answer from the craft. Check the connection.');
+  }
 });
 
 /* ================================================================ tabs */

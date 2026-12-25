@@ -7,6 +7,7 @@
 #include "bean_bits.h"
 #include "bean_pyro.h"
 #include "bean_imu.h"
+#include "bean_ota.h"
 #include "bean_servo.h"
 #include "bean_signals.h"
 #include "bean_storage.h"
@@ -365,6 +366,15 @@ void bean_flight_load_settings(void)
         s.apogee_delay_s = item->valueint;
     }
     s.auto_arm_pyros = cJSON_IsTrue(cJSON_GetObjectItem(section, "auto_arm_pyros"));
+
+    // B32 / OTA-07: after an OTA update the confirm flag is pending, so auto-arm stays
+    // off for this boot no matter what the settings say. The first settings save clears
+    // the flag (save_and_use), after which auto-arm follows the settings again.
+    if (bean_ota_confirm_pending())
+    {
+        s.auto_arm       = false;
+        s.auto_arm_pyros = false;
+    }
 
     taskENTER_CRITICAL(&lock);
     settings = s;

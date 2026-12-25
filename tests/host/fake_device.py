@@ -1,16 +1,26 @@
 """The web page without a device: the real page and the real settings code, with calculated flights.
 Usage: python3 fake_device.py [port]      then open http://localhost:8000"""
-import base64, hashlib, http.server, json, math, os, secrets, struct, sys, tempfile, threading, time
+import base64, hashlib, http.server, json, math, os, re, secrets, struct, sys, tempfile, threading, time
 from urllib.parse import parse_qs, urlparse
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 import configlib as cfg
 PAGE = os.path.join(cfg.ROOT, "components", "bean_webui", "web", "index.html")
+OTA_PUBKEY_HEADER = os.path.join(cfg.ROOT, "components", "bean_ota", "include", "ota_public_key.h")
 IN_FLIGHT = ("ASCENT", "DESCENT", "DROGUE", "MAIN")                        # bean_flight_in_flight: TEL-09
+
+def ota_public_key():
+    """The ECDSA P-256 key the craft firmware accepts, read from the committed header."""
+    with open(OTA_PUBKEY_HEADER, encoding="utf8") as f:
+        der = bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", f.read()))
+    return serialization.load_der_public_key(der)
 
 class Device:
     """State of the device. Tests change it directly"""
     def __init__(s):
         s.dir = tempfile.mkdtemp(); s.config = cfg.DEFAULTS; cfg.save(s.dir, s.config); s.state = "PRELAUNCH"; s.restart = False; s.warnings = ""; s.posts = []; s.boot = time.time(); s.files = {}; s.reboots = 0
         s.session = None; s.expiry = 0; s.wrong = 0; s.closed = 0; s.running = s.password(); s.code = None; s.code_until = 0; s.attempts = 0; s.review = False
+        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0                 # V7 OTA (B31/B32)
     def password(s): return s.config["bean_webui"]["wifi"]["ap"]["password"]
     def recovery(s): return any(v.get("function") in ("drogue", "main") for v in s.config.get("act", {}).values())
     def ground(s): return s.state in ("PRELAUNCH", "LANDED")
@@ -45,11 +55,25 @@ class Device:
         s.state = "ARMED"; return 200, s.status()
     def status(s):
         return dict(armed=s.state == "ARMED", flight_state=s.state, ready=not s.review, problems="settings were damaged or repaired, check and save them first" if s.review else "", config_warnings=s.warnings, config_needs_review=s.review, restart_needed=s.restart, slow_only=False, free_kb=1936, max_height_m=0, longest_gap_us=3000,
-                    missed_samples=0, dropped_records=0, battery_mv=3950, usb_powered=False, charging=False, uptime_ms=int((time.time()-s.boot)*1000), fw_version="fake", idf_version="-", free_heap=90000)
+                    missed_samples=0, dropped_records=0, battery_mv=3950, usb_powered=False, charging=False, uptime_ms=int((time.time()-s.boot)*1000), fw_version="fake", idf_version="-", free_heap=90000,
+                    ota_confirm_pending=s.ota_pending)
     def update(s, incoming, check):
         u = cfg.update(incoming, s.config); ok = u["ok"]
-        if ok and not check: cfg.save(s.dir, u["config"]); s.config = u["config"]; s.restart |= u["restart"]; s.warnings = ""; s.review = False
+        if ok and not check: cfg.save(s.dir, u["config"]); s.config = u["config"]; s.restart |= u["restart"]; s.warnings = ""; s.review = False; s.ota_pending = False  # save_and_use clears the OTA confirm flag (B32)
         return 200 if ok else 400, dict(ok=ok, saved=ok and not check, restart=u["restart"], errors=u["errors"], changes=u["changes"], notes=u["notes"], warnings=u["warnings"])
+    def verify_ota(s, image, sig):
+        """The real check: raw r||s -> DER, ECDSA P-256 SHA-256 verify with the committed key."""
+        if s.ota_pub is None: s.ota_pub = ota_public_key()
+        try:
+            s.ota_pub.verify(utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")), image, ec.ECDSA(hashes.SHA256()))
+            return True
+        except Exception:
+            return False
+    def ota(s, body):                                                    # V7 OTA (B31): [image][64-byte r||s]
+        if s.state != "PRELAUNCH": return 409, {"error": "settings can only change before arming"}
+        if len(body) <= 64: return 400, {"error": "empty upload, or too small to hold a signature"}
+        if not s.verify_ota(body[:-64], body[-64:]): return 400, {"error": "the signature does not match the firmware key"}
+        s.ota_pending = True; s.ota_accepted += 1; s.reboots += 1; return 200, {"updated": True, "rebooting": True}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"; dev = None
@@ -85,9 +109,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if u.path == "/api/disarm": d.state = "PRELAUNCH"; s.send(200, d.status()); return
         if u.path == "/api/login": s.send(*d.login(body)); return
         if not s.allowed(): return
-        d.posts.append((s.path, body.decode()))                          # only the commands that passed the login
+        d.posts.append((s.path, body.decode("utf-8", "replace")))          # only the commands that passed the login; an OTA upload is binary
         if u.path == "/api/arm": s.send(*d.arm(body))
         elif u.path == "/api/reboot": d.restart = False; d.session = None; d.running = d.password(); d.reboots += 1; s.send(200, {"rebooting": True})
+        elif u.path == "/api/ota": s.send(*d.ota(body))
         elif not u.path.startswith("/api/config"): s.error(404, "not found")
         elif d.state != "PRELAUNCH": s.send(409, {"error": "settings can only change before arming"})
         elif u.path == "/api/config": j = cfg.parse(body); s.error(400, "this is not a readable JSON file") if j is None else s.send(*d.update(body, check))

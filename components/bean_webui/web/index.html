@@ -205,6 +205,20 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 
     <button type="button" id="reboot-btn" class="small">Restart now</button></p>
 </section>
 
+<section class="card">
+  <h2>Firmware update</h2>
+  <p class="note">V7 OTA: upload a signed image, made with tools/sign_ota.py ([app image] plus a
+    64-byte signature). The craft takes it only before arming and with the battery above 3.7 V, and
+    restarts into it. A bad signature is refused and nothing changes.</p>
+  <p id="ota-confirm" class="note warn" hidden>An update is installed: auto-arm stays off until the
+    settings are saved once.</p>
+  <p class="buttons">
+    <button type="button" id="ota-pick">Choose signed image…</button>
+    <input type="file" id="ota-file" accept=".bin" hidden>
+  </p>
+  <p id="ota-progress" class="note"></p>
+</section>
+
 </main>
 
 <dialog id="dlg">
@@ -291,6 +305,7 @@ function applyStatus(st) {
   $('fw').textContent = st.fw_version;
   $('uptime').textContent = fmtUptime(st.uptime_ms);
   if (st.restart_needed !== undefined) $('restart-note').hidden = !st.restart_needed;
+  if (st.ota_confirm_pending !== undefined) $('ota-confirm').hidden = !st.ota_confirm_pending; // B32
   updateLock();
   $('heap').textContent = Math.round(st.free_heap / 1024) + ' kB';
 }
@@ -867,6 +882,38 @@ $('reboot-btn').addEventListener('click', async () => {
     const res = await privilegedFetch('/api/reboot', { method: 'POST' });
     if (res && !res.ok) { let err = 'The device refused.'; try { err = (await res.json()).error; } catch (e) {} ask('Not restarted', err, []); }
   } catch (e) {}
+});
+
+/* ---------- V7 OTA (B31): firmware update over WiFi ---------- */
+
+// The upload is [app image][64-byte ECDSA P-256 r||s signature], as tools/sign_ota.py sign
+// produces it. The craft verifies the signature before anything becomes bootable, and rolls
+// back by itself if the new image does not pass its boot self-test.
+$('ota-pick').addEventListener('click', () => $('ota-file').click());
+$('ota-file').addEventListener('change', async () => {
+  const file = $('ota-file').files[0];
+  $('ota-file').value = '';
+  if (!file) return;
+  if (file.size <= 64) { alert('That file is too small to hold an image plus a signature.'); return; }
+  if (!confirm(`Install ${file.name} (${file.size} bytes) as the new firmware?\nThe craft restarts into it.`)) return;
+  const prog = $('ota-progress');
+  prog.textContent = 'uploading…';
+  try {
+    // SAF-11 (FSD 485): an update is a command, so it needs a login.
+    const res = await privilegedFetch('/api/ota', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file
+    });
+    if (!res) { prog.textContent = ''; return; }
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (!res.ok) { prog.textContent = ''; alert(body.error || 'The device refused the update.'); return; }
+    prog.textContent = 'update accepted; the craft is restarting into it…';
+  } catch (e) {
+    prog.textContent = '';
+    alert('No answer from the device. Check the connection.');
+  }
 });
 
 /* ---------- flight result ---------- */
