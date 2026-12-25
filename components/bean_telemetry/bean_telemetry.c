@@ -3,8 +3,10 @@
 //
 // Radio ownership: when bean_webui.enabled is false nobody else brings the radio up, so this
 // task does it once (netif, wifi driver in STA mode, start). When the web UI is enabled the
-// main loop's want-logic keeps the radio on (bean_telemetry_enabled()), and esp_now_init is
-// simply retried until the driver is up.
+// main loop's want-logic keeps the radio on (bean_telemetry_enabled()). Either way esp_now_init
+// only runs once the WiFi driver has posted its first event: esp_now_init dereferences the
+// driver, so calling it before the driver exists faults (this task can preempt app_main before
+// bean_webui_init has run, which is exactly how the V6 boot loop happened).
 //
 // Send window: state != PRELAUNCH. Frames flow from ARMED through LANDED. The transition back
 // to PRELAUNCH (a disarm) sends one final frame carrying the DISARMED event bit, then the
@@ -21,6 +23,7 @@
 #include "bean_flight.h"
 #include "bean_pyro.h"
 #include "bean_servo.h"
+#include "esp_event.h"
 #include "esp_log.h"
 #include "esp_now.h"
 #include "esp_system.h"
@@ -59,6 +62,19 @@ typedef struct
 } tel_state_t;
 
 static tel_state_t tel;
+
+// Set by the first WIFI_EVENT: proves the WiFi driver is initialized and started, so
+// esp_now_init may run. Written from the event loop task, read by tel_task.
+static volatile bool wifi_driver_up = false;
+
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    (void)id;
+    (void)data;
+    wifi_driver_up = true;
+}
 
 static void on_send(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
@@ -316,6 +332,15 @@ static void tel_task(void *arg)
                 }
                 tel.wifi_self = true;
             }
+            // esp_now_init dereferences the WiFi driver: it may only run once the driver is
+            // actually up. The first WIFI_EVENT is the signal, whoever brought the radio up.
+            if (!wifi_driver_up)
+            {
+                if ((++failures % 100) == 1)
+                    ESP_LOGW(TAG, "WiFi driver not up yet, waiting");
+                vTaskDelay(pdMS_TO_TICKS(1000 / hz));
+                continue;
+            }
             esp_err_t err = esp_now_init();
             if (err == ESP_OK)
             {
@@ -346,11 +371,12 @@ esp_err_t bean_telemetry_init(bean_context_t *ctx)
 {
     tel.ctx = ctx;
 
-    // Does the web UI own the radio? Same read as bean_webui_init: missing or true means on
+    // Does the web UI own the radio? Same read as bean_webui_init: it starts the driver only
+    // when the bean_webui node exists and enabled is not false
     const cJSON *config  = config_store_get();
     const cJSON *webui   = config ? cJSON_GetObjectItem(config, "bean_webui") : NULL;
     const cJSON *enabled = webui ? cJSON_GetObjectItem(webui, "enabled") : NULL;
-    tel.webui_on         = !(cJSON_IsBool(enabled) && !cJSON_IsTrue(enabled));
+    tel.webui_on         = (webui != NULL) && !(cJSON_IsBool(enabled) && !cJSON_IsTrue(enabled));
 
     const cJSON *channel = config_find(config, "telemetry.channel");
     tel.channel          = cJSON_IsNumber(channel) ? channel->valueint : 1;
@@ -361,6 +387,14 @@ esp_err_t bean_telemetry_init(bean_context_t *ctx)
     {
         ESP_LOGI(TAG, "telemetry disabled by configuration");
         return ESP_OK;
+    }
+    // Watch the WiFi events before anything can start the driver: the first event is the signal
+    // that esp_now_init may run. app_main creates the default event loop before calling this,
+    // so the registration always lands before bean_webui_init can bring the radio up.
+    if (esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "could not register the WiFi event handler");
+        return ESP_FAIL;
     }
     if (xTaskCreatePinnedToCore(tel_task, "telemetry", 4096, NULL, 3, NULL, 0) != pdPASS)
     {
