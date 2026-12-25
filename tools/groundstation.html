@@ -1,0 +1,1304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyBean ground station</title>
+<!--
+  SkyBean ground station (FSD 13.2, B17, TEL-01..TEL-11): one HTML file, no install, no internet.
+  Two modes in this one file:
+    Flight mode   — live V6 telemetry frames from the craft over the telemetry dongle (ESP-NOW →
+                    USB serial), received with Web Serial (Chrome/Edge only).
+    Platform mode — the craft's own HTTP API over WiFi, with the same controls as the web UI:
+                    login (SAF-11), two-step arm (TEL-07/SAF-12), settings (TEL-06), reboot.
+  The frame decoder and CRC live in the script block with id="gs-core"; they are the same
+  CRC-16/CCITT-FALSE as tel_logic.c, and tests/host/test_groundstation.py checks the two
+  against each other. Open this file straight from disk (file://); nothing is loaded from
+  anywhere else (TEL-10).
+-->
+<style>
+  :root { --bg: #14181f; --card: #1d232d; --text: #e6e9ee; --muted: #8b94a3;
+          --accent: #4da3ff; --armed: #e5484d; --safe: #46a758; --warn: #d9a514; --line: #2c3442; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+           padding: 10px 14px; border-bottom: 1px solid var(--line); position: sticky; top: 0;
+           background: var(--bg); z-index: 5; }
+  h1 { font-size: 17px; margin: 0 8px 0 0; }
+  .tabs { display: flex; gap: 6px; }
+  .tab { background: var(--card); color: var(--text); border: 1px solid var(--line);
+         border-radius: 8px; padding: 6px 14px; cursor: pointer; font: inherit; }
+  .tab.active { border-color: var(--accent); color: var(--accent); }
+  main { padding: 14px; max-width: 1000px; margin: 0 auto; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          padding: 12px 14px; margin-bottom: 12px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em;
+             color: var(--muted); margin: 0 0 8px; }
+  button { background: var(--accent); color: #0b1220; border: 0; border-radius: 8px;
+           padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.ghost { background: none; color: var(--text); border: 1px solid var(--line); }
+  button.danger { background: var(--armed); color: #fff; }
+  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--line);
+                  border-radius: 6px; padding: 6px 8px; font: inherit; }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
+  .muted { color: var(--muted); }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 700;
+           background: #2a3140; }
+  .badge.armed { background: var(--armed); color: #fff; }
+  .badge.safe { background: var(--safe); color: #fff; }
+  .badge.warn { background: var(--warn); color: #201800; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .stat { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .stat .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .stat .v.small { font-size: 16px; }
+  .stat.stale .v { color: var(--warn); }
+  .stat.staled .v { color: var(--armed); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line);
+          font-size: 13px; color: var(--muted); background: var(--bg); }
+  .chip.on { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+  .chip.bad { border-color: var(--armed); color: var(--armed); font-weight: 700; }
+  canvas { width: 100%; height: 180px; display: block; }
+  .chart-title { font-size: 13px; color: var(--muted); margin: 6px 0 2px; }
+  ol#events-list { margin: 0; padding-left: 22px; max-height: 180px; overflow-y: auto; }
+  ol#events-list li { font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 3px; }
+  .field .bad { color: var(--armed); font-size: 13px; margin: 3px 0 0; }
+  .field.changed label { color: var(--accent); }
+  dialog { background: var(--card); color: var(--text); border: 1px solid var(--line);
+           border-radius: 10px; max-width: 480px; width: 92%; }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog h3 { margin: 0 0 8px; }
+  dialog ul { margin: 8px 0; padding-left: 20px; }
+  .hidden { display: none; }
+  footer { color: var(--muted); font-size: 12px; padding: 4px 14px 18px; text-align: center; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>SkyBean ground station</h1>
+  <nav class="tabs">
+    <button id="tab-flight" class="tab active">Flight (dongle)</button>
+    <button id="tab-platform" class="tab">Platform (WiFi)</button>
+  </nav>
+  <span id="hdr-note" class="muted"></span>
+</header>
+
+<main>
+<!-- ============================== FLIGHT MODE ============================== -->
+<section id="page-flight">
+
+  <div class="card">
+    <h2>Telemetry dongle</h2>
+    <div class="row">
+      <button id="serial-btn">Connect dongle</button>
+      <span id="serial-state" class="muted">not connected</span>
+      <label class="row muted" style="margin-left:auto"><input type="checkbox" id="accept-all">
+        accept all senders (off: lock to the first sender seen, TEL-08)</label>
+    </div>
+    <p id="serial-note" class="muted"></p>
+    <div class="row muted" style="font-size:13px">
+      <span>sender: <b id="sender-mac">–</b></span>
+      <span>frames: <b id="stat-ok">0</b></span>
+      <span>lost: <b id="stat-lost">0</b></span>
+      <span>bad CRC: <b id="stat-badcrc">0</b></span>
+      <span>bad length: <b id="stat-badlen">0</b></span>
+      <span>filtered: <b id="stat-filtered">0</b></span>
+      <span>rate: <b id="stat-rate">–</b></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Live telemetry (TEL-03)</h2>
+    <div class="grid" id="live-grid">
+      <div class="stat"><div class="k">fase</div><div class="v small"><span id="v-state" class="badge">–</span></div></div>
+      <div class="stat" id="st-age"><div class="k">age of last frame</div><div class="v" id="v-age">–</div></div>
+      <div class="stat"><div class="k">height</div><div class="v" id="v-height">–</div></div>
+      <div class="stat"><div class="k">vertical speed</div><div class="v" id="v-vz">–</div></div>
+      <div class="stat"><div class="k">acceleration</div><div class="v" id="v-accel">–</div></div>
+      <div class="stat"><div class="k">tilt</div><div class="v" id="v-tilt">–</div></div>
+      <div class="stat"><div class="k">battery</div><div class="v" id="v-batt">–</div></div>
+      <div class="stat"><div class="k">seq / tBoot</div><div class="v small" id="v-seq">–</div></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <span class="muted" style="font-size:13px">channels:</span>
+      <span class="chips" id="chan-chips"></span>
+      <span class="muted" style="font-size:13px;margin-left:10px">flags:</span>
+      <span class="chips" id="flag-chips"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Highest measured values</h2>
+    <div class="grid" id="max-grid">
+      <div class="stat"><div class="k">max height</div><div class="v" id="x-height">–</div></div>
+      <div class="stat"><div class="k">max climb</div><div class="v" id="x-vzup">–</div></div>
+      <div class="stat"><div class="k">max fall</div><div class="v" id="x-vzdn">–</div></div>
+      <div class="stat"><div class="k">max acceleration</div><div class="v" id="x-accel">–</div></div>
+      <div class="stat"><div class="k">max tilt</div><div class="v" id="x-tilt">–</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Height and vertical speed over time (TEL-04)</h2>
+    <div class="chart-title">height (m)</div>
+    <canvas id="chart-h"></canvas>
+    <div class="chart-title">vertical speed (m/s)</div>
+    <canvas id="chart-v"></canvas>
+    <p class="muted" style="font-size:13px;margin:6px 0 0">Dashed lines mark events. Playback of a recorded file
+    draws here too, so a past flight can be reviewed (TEL-04).</p>
+  </div>
+
+  <div class="card">
+    <h2>Events</h2>
+    <ol id="events-list"></ol>
+    <p id="events-empty" class="muted">No events yet.</p>
+  </div>
+
+  <div class="card">
+    <h2>Recording (TEL-05, B6)</h2>
+    <div class="row">
+      <button id="rec-start">Start recording</button>
+      <button id="rec-stop" disabled>Stop</button>
+      <button id="rec-csv" class="ghost" disabled>Download CSV</button>
+      <button id="rec-bin" class="ghost" disabled>Download binary</button>
+      <label class="ghost" style="padding:8px 16px;border-radius:8px;cursor:pointer">
+        Play a recorded file…<input type="file" id="rec-file" accept=".bin" hidden></label>
+    </div>
+    <p id="rec-status" class="muted"></p>
+    <p class="muted" style="font-size:13px">The recording is the raw binary frames, 23 bytes each
+    (the same bytes the craft sends). Chrome/Edge append straight to the chosen file, so the log
+    survives closing the browser; other browsers keep it in memory and download it on request.
+    The CSV button converts what is in memory to CSV at download (B6).</p>
+  </div>
+
+</section>
+
+<!-- ============================== PLATFORM MODE ============================== -->
+<section id="page-platform" class="hidden">
+
+  <div class="card">
+    <h2>Connect to the craft</h2>
+    <div class="row">
+      <input id="host-input" placeholder="192.168.1.114 or skybean.local" size="28">
+      <button id="connect-btn">Connect</button>
+      <button id="disconnect-btn" class="ghost" disabled>Disconnect</button>
+      <span id="conn-state" class="muted">not connected</span>
+    </div>
+    <p class="muted" style="font-size:13px">This page talks to the craft's own HTTP API over WiFi,
+    with the same controls as the web page on the craft: login for the commands that change the
+    craft (SAF-11), a two-step arm with the code the craft shows (TEL-07, SAF-12), and settings
+    with the same checks as the web UI (TEL-06). Works from file:// too (B27).</p>
+  </div>
+
+  <div class="card">
+    <h2>craft status</h2>
+    <div class="grid">
+      <div class="stat"><div class="k">flight state</div><div class="v small"><span id="p-state" class="badge">–</span>
+        <span id="p-armed" class="badge safe">not armed</span></div></div>
+      <div class="stat"><div class="k">height</div><div class="v" id="p-height">–</div></div>
+      <div class="stat"><div class="k">tilt</div><div class="v" id="p-tilt">–</div></div>
+      <div class="stat"><div class="k">acceleration (z)</div><div class="v" id="p-acc">–</div></div>
+      <div class="stat"><div class="k">pressure</div><div class="v" id="p-press">–</div></div>
+      <div class="stat"><div class="k">temperature</div><div class="v" id="p-temp">–</div></div>
+      <div class="stat"><div class="k">battery</div><div class="v" id="p-batt">–</div></div>
+      <div class="stat"><div class="k">power</div><div class="v small" id="p-power">–</div></div>
+      <div class="stat"><div class="k">free storage</div><div class="v small" id="p-free">–</div></div>
+      <div class="stat"><div class="k">firmware</div><div class="v small" id="p-fw">–</div></div>
+      <div class="stat"><div class="k">uptime</div><div class="v small" id="p-uptime">–</div></div>
+      <div class="stat"><div class="k">free heap</div><div class="v small" id="p-heap">–</div></div>
+    </div>
+    <p id="p-problems" class="bad hidden"></p>
+  </div>
+
+  <div class="card">
+    <h2>arm / disarm (TEL-07)</h2>
+    <div class="row">
+      <button id="arm-btn" disabled>…</button>
+      <span id="arm-note" class="muted">Settings can only change before arming (CFG-06); the craft
+      refuses configuration changes in flight (TEL-09).</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>settings (TEL-06)</h2>
+    <p id="cfg-state" class="muted"></p>
+    <form id="cfg-form" class="hidden">
+      <div id="cfg-basic"></div>
+      <details id="cfg-more"><summary>Advanced</summary><div id="cfg-advanced"></div></details>
+      <div class="row" style="margin-top:10px">
+        <button type="submit" id="cfg-save" disabled>Save settings</button>
+        <button type="button" id="cfg-export" class="ghost" disabled>Export</button>
+        <button type="button" id="cfg-import" class="ghost" disabled>Import…</button>
+        <input type="file" id="cfg-file" accept=".json" hidden>
+        <button type="button" id="cfg-restore" class="ghost" disabled>Previous settings</button>
+        <button type="button" id="cfg-reset" class="ghost danger" disabled>Reset to defaults</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>restart</h2>
+    <button id="reboot-btn" class="ghost" disabled>Restart the craft</button>
+    <span class="muted" style="margin-left:8px">Needs the login (SAF-11). The page comes back after a few seconds.</span>
+  </div>
+
+</section>
+</main>
+
+<footer>One file, no install, no internet (TEL-10). Frames: magic 0xA1 · seq u16 · tBoot u32 · staat · vlaggen ·
+batterij · hoogte · vz · versnelling · helling · kanalen · gebeurtenissen · CRC-16/CCITT-FALSE.</footer>
+
+<dialog id="dlg">
+  <h3 id="dlg-title"></h3>
+  <p id="dlg-text"></p>
+  <ul id="dlg-list"></ul>
+  <div class="row" style="justify-content:flex-end">
+    <button id="dlg-yes"></button>
+    <button id="dlg-no" class="ghost"></button>
+  </div>
+</dialog>
+
+<!-- ====================================================================== -->
+<script id="gs-core">
+/* The pure part: frame decode, CRC, dongle line parsing. No DOM in here, so the
+   node test (tests/host/test_groundstation.py) can load exactly this code and
+   check it against the C implementation in components/bean_telemetry/tel_logic.c. */
+
+// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, MSB-first, no reflection, no final xor.
+// The same routine as tel_crc16() in tel_logic.c and in the dongle firmware.
+function crc16(data, len) {
+  if (len === undefined) len = data.length;
+  let crc = 0xFFFF;
+  for (let i = 0; i < len; i++) {
+    crc ^= data[i] << 8;
+    for (let bit = 0; bit < 8; bit++)
+      crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+  }
+  return crc;
+}
+
+function hexToBytes(hex) {
+  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) return null;
+  const b = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < b.length; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return b;
+}
+
+function bytesToHex(bytes) {
+  let s = '';
+  for (const b of bytes) s += b.toString(16).padStart(2, '0');
+  return s;
+}
+
+// magic + version byte: 0xA0 marker, version in the low 5 bits (tel_logic.h).
+function magicVersionByte() { return 0xA0 | 1; }
+
+// True when the bytes are a complete, well-formed V6 frame with a matching CRC.
+function frameValid(bytes) {
+  if (!bytes || bytes.length !== 23) return false;
+  if (bytes[0] !== magicVersionByte()) return false;
+  const want = bytes[21] | (bytes[22] << 8);
+  return crc16(bytes, 21) === want;
+}
+
+const le16 = (b, i) => b[i] | (b[i + 1] << 8);
+const le32 = (b, i) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
+const i16 = (v) => (v << 16) >> 16;
+
+// Decode one 23-byte frame. Null when it is not a valid frame (TEL-08: throw broken
+// frames away without looking further).
+function decodeFrame(bytes) {
+  if (!frameValid(bytes)) return null;
+  return {
+    seq: le16(bytes, 1),
+    tboot_ms: le32(bytes, 3),
+    state: bytes[7],
+    flags: bytes[8],
+    batt_mv: le16(bytes, 9),
+    height_dm: i16(le16(bytes, 11)),
+    vz_dm_s: i16(le16(bytes, 13)),
+    accel_dm_s2: le16(bytes, 15),
+    tilt_deg: bytes[17],
+    channels: bytes[18],
+    events: le16(bytes, 19)
+  };
+}
+
+const STATES = ['PRELAUNCH', 'ARMED', 'LAUNCH', 'ASCENT', 'DESCENT', 'DROGUE', 'MAIN', 'LANDED'];
+const stateName = (i) => (i >= 0 && i < STATES.length) ? STATES[i] : 'state ' + i;
+
+const EVENT_NAMES = [[1, 'LAUNCH'], [2, 'APOGEE'], [4, 'DROGUE'], [8, 'MAIN'],
+                     [16, 'LANDED'], [32, 'FALSE START'], [64, 'DISARMED'], [128, 'BACKUP']];
+const FLAG_NAMES = [[1, 'ARMED'], [2, 'USB power'], [4, 'charging'],
+                    [8, 'sensor fault'], [16, 'storage fault'], [32, 'config warning']];
+const CH_NAMES = [[1, 'P0 fired'], [2, 'P1 fired'], [4, 'P2 fired'], [8, 'P3 fired'],
+                  [16, 'S0 moved'], [32, 'S1 moved']];
+const namesOf = (bits, table) => table.filter(([bit]) => bits & bit).map(([, name]) => name);
+
+// One line of the dongle's USB output (dongle/README.md):
+//   T <sender mac 12 hex> <payload 42 hex> <crc 4 hex>     a telemetry frame
+//   # ...                                                    an info line from the dongle
+// The payload is the first 21 bytes of the frame; the crc field is the frame's own
+// CRC-16 over those bytes, so it is checked here too. Returns
+//   {kind:'frame', mac, bytes} | {kind:'info', text} | {kind:'bad', why}.
+function parseDongleLine(line) {
+  if (!line) return { kind: 'bad', why: 'empty' };
+  const s = line.replace(/\r$/, '');
+  if (s.startsWith('#')) return { kind: 'info', text: s.slice(1).trim() };
+  if (!s.startsWith('T ')) return { kind: 'bad', why: 'not a telemetry line' };
+  const parts = s.slice(2).trim().split(/\s+/);
+  if (parts.length !== 3) return { kind: 'bad', why: 'wrong number of fields' };
+  const [mac, payload, crc] = parts;
+  if (mac.length !== 12 || !/^[0-9a-fA-F]{12}$/.test(mac)) return { kind: 'bad', why: 'bad sender address' };
+  if (payload.length !== 42) return { kind: 'bad', why: 'bad payload length' };
+  if (crc.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(crc)) return { kind: 'bad', why: 'bad CRC field' };
+  const bytes = hexToBytes(payload);
+  if (!bytes) return { kind: 'bad', why: 'bad payload hex' };
+  const crcBytes = new Uint8Array(2);
+  crcBytes[0] = parseInt(crc.substr(2, 2), 16); // the CRC field is the frame's own little-endian value
+  crcBytes[1] = parseInt(crc.substr(0, 2), 16);
+  const frame = new Uint8Array(23);
+  frame.set(bytes, 0);
+  frame.set(crcBytes, 21);
+  if (!frameValid(frame)) return { kind: 'bad', why: 'CRC mismatch' };
+  return { kind: 'frame', mac: mac.toUpperCase().match(/../g).join(':'), bytes: frame };
+}
+
+// The CSV rows of the decoded frames, B6: CSV at download.
+const CSV_HEADER = 'seq,tboot_ms,t_s,state,flags,battery_mv,height_m,vz_ms,accel_ms2,tilt_deg,channels,events';
+function csvRow(f) {
+  return [f.seq, f.tboot_ms, f.t === undefined ? '' : f.t.toFixed(3), f.state, f.flags,
+          f.batt_mv, (f.height_dm / 10).toFixed(1), (f.vz_dm_s / 10).toFixed(1),
+          (f.accel_dm_s2 / 10).toFixed(1), f.tilt_deg, f.channels, f.events].join(',');
+}
+function framesToCsv(frames) {
+  return CSV_HEADER + '\n' + frames.map(csvRow).join('\n') + '\n';
+}
+
+// Exported for the node test only; the page itself uses the functions above directly.
+if (typeof module !== 'undefined' && module.exports)
+  module.exports = { crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
+                     parseDongleLine, framesToCsv, csvRow, CSV_HEADER, STATES, stateName,
+                     EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf };
+</script>
+
+<script>
+'use strict';
+/* ---------------------------------------------------------------- helpers */
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const getPath = (o, path) => path.split('.').reduce((x, k) => (x == null ? undefined : x[k]), o);
+function setPath(o, path, v) {
+  const keys = path.split('.'), last = keys.pop();
+  for (const k of keys) o = o[k] ??= {};
+  o[last] = v;
+}
+const PASSWORD_KEEP = Symbol('keep'); // a password field left untouched
+
+function ask(title, text, items, yes, danger) {
+  $('dlg-title').textContent = title;
+  $('dlg-text').textContent = text;
+  $('dlg-list').replaceChildren(...(items || []).map((t) => el('li', { textContent: t })));
+  $('dlg-yes').hidden = !yes;
+  $('dlg-yes').textContent = yes || '';
+  $('dlg-yes').className = danger ? 'danger' : '';
+  $('dlg-no').textContent = yes ? 'Cancel' : 'Close';
+  const dlg = $('dlg');
+  dlg.returnValue = '';
+  dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'yes'), { once: true }));
+}
+$('dlg-yes').addEventListener('click', () => $('dlg').close('yes'));
+$('dlg-no').addEventListener('click', () => $('dlg').close(''));
+
+const fmtUptime = (ms) => {
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
+};
+
+/* ================================================================ flight mode */
+
+const STALE_WARN_S = 3;    // TEL-03: warn when no frame for this long
+const STALE_BAD_S = 10;    // and call it out loudly after this
+
+const store = [];           // decoded frames, in arrival order; .t = flight seconds
+let t0 = null;              // tBoot of the first frame, so x = (tBoot - t0)/1000
+let lastSeq = null;
+const recv = { ok: 0, lost: 0, badcrc: 0, badlen: 0, filtered: 0 };
+const macs = new Map();     // sender mac -> frame count
+let lockMac = null;         // TEL-08: locked sender address, null = accept all
+let versionWarned = false;
+let lastGoodAt = null;
+const frameTimes = [];      // performance.now() of recent frames, for the rate display
+const eventsSeen = new Set();
+const maxima = { height: -Infinity, vzup: -Infinity, vzdn: Infinity, accel: -Infinity, tilt: -Infinity };
+
+// recording state
+let recWriter = null, recHandle = null, memLog = null, recFrames = 0, recBad = 0, recBusy = Promise.resolve();
+let playbackMode = false; // true while parsing a recorded file: those frames are not recorded again
+
+/* ---- dongle line parsing and frame intake ---- */
+
+let lineBuf = '';
+function feedText(text) {
+  lineBuf += text;
+  let idx;
+  while ((idx = lineBuf.indexOf('\n')) >= 0) {
+    const line = lineBuf.slice(0, idx);
+    lineBuf = lineBuf.slice(idx + 1);
+    if (line.trim()) handleDongleLine(line);
+  }
+  if (lineBuf.length > 8192) lineBuf = ''; // a broken stream must not grow forever
+}
+
+function handleDongleLine(line) {
+  const r = parseDongleLine(line);
+  if (r.kind === 'info') {
+    $('serial-state').textContent = 'dongle says: ' + r.text;
+    return;
+  }
+  if (r.kind === 'bad') {
+    if (r.why === 'CRC mismatch') { recv.badcrc++; $('stat-badcrc').textContent = recv.badcrc; }
+    else { recv.badlen++; $('stat-badlen').textContent = recv.badlen; }
+    return;
+  }
+  // r.kind === 'frame'
+  const b = r.bytes;
+  if ((b[0] & 0x1F) !== 1 && !versionWarned) {
+    versionWarned = true;
+    $('serial-note').textContent = 'Warning: telemetry version ' + (b[0] & 0x1F) +
+      ' is not version 1; the fields may not match this page.';
+  }
+  if (lockMac && r.mac !== lockMac) {
+    recv.filtered++;
+    $('stat-filtered').textContent = recv.filtered;
+    return;
+  }
+  if (!lockMac && $('accept-all').checked === false) {
+    lockMac = r.mac; // lock to the first sender, like the dongle's "mac auto"
+    $('serial-note').textContent = 'Locked to sender ' + lockMac +
+      '. Tick "accept all senders" to hear other crafts too.';
+  }
+  macs.set(r.mac, (macs.get(r.mac) || 0) + 1);
+  $('sender-mac').textContent = [...macs.keys()].join(' ');
+  addFrame(decodeFrame(b), b);
+}
+
+function addFrame(f, raw) {
+  if (!f) { recv.badcrc++; $('stat-badcrc').textContent = recv.badcrc; return; }
+  recv.ok++;
+  if (lastSeq !== null) {
+    const diff = (f.seq - lastSeq - 1) & 0xFFFF;
+    if (diff > 0 && diff < 1000) recv.lost += diff; // a jump means dropped frames; a big one means a reboot
+  }
+  lastSeq = f.seq;
+  f.t = t0 === null ? 0 : (f.tboot_ms - t0) / 1000;
+  if (t0 === null) t0 = f.tboot_ms;
+  store.push(f);
+  frameTimes.push(performance.now());
+  while (frameTimes.length && performance.now() - frameTimes[0] > 2000) frameTimes.shift();
+  for (const [bit, name] of EVENT_NAMES) if (f.events & bit && !eventsSeen.has(bit)) { eventsSeen.add(bit); addEvent(f.t, name, bit); }
+  trackMaxima(f);
+  lastGoodAt = performance.now();
+  if (recWriter || memLog) recordFrame(raw);
+  scheduleRender();
+  if (recv.ok === 1) recStatus(); // the CSV button becomes useful with the first frame
+}
+
+function trackMaxima(f) {
+  if (f.height_dm > maxima.height) maxima.height = f.height_dm;
+  if (f.vz_dm_s > maxima.vzup) maxima.vzup = f.vz_dm_s;
+  if (f.vz_dm_s < maxima.vzdn) maxima.vzdn = f.vz_dm_s;
+  if (f.accel_dm_s2 > maxima.accel) maxima.accel = f.accel_dm_s2;
+  if (f.tilt_deg > maxima.tilt) maxima.tilt = f.tilt_deg;
+}
+
+const markerT = new Map(); // event bit -> flight seconds of its first frame, for the chart markers
+function addEvent(t, name, bit) {
+  $('events-list').append(el('li', { textContent: `t+${t.toFixed(1)} s — ${name}` }));
+  $('events-list').scrollTop = 1e9;
+  $('events-empty').classList.add('hidden');
+  if (!markerT.has(bit)) markerT.set(bit, t);
+  dirtyCharts = true;
+}
+
+/* ---- rendering ---- */
+
+let dirtyCharts = false;
+function renderLive() {
+  const f = store[store.length - 1];
+  if (!f) return;
+  const badge = $('v-state');
+  badge.textContent = stateName(f.state);
+  badge.className = 'badge ' + (f.flags & 1 ? 'armed' : 'safe');
+  $('v-height').textContent = (f.height_dm / 10).toFixed(1) + ' m';
+  $('v-vz').textContent = (f.vz_dm_s / 10).toFixed(1) + ' m/s';
+  const a = f.accel_dm_s2 / 10;
+  $('v-accel').textContent = a.toFixed(1) + ' m/s² (' + (a / 9.80665).toFixed(2) + ' g)';
+  $('v-tilt').textContent = f.tilt_deg + '°';
+  $('v-batt').textContent = f.batt_mv < 0 ? '–' : (f.batt_mv / 1000).toFixed(2) + ' V';
+  $('v-seq').textContent = f.seq + ' / ' + (f.tboot_ms / 1000).toFixed(1) + ' s';
+  const chips = (host, bits, table, badBits) => {
+    host.replaceChildren(...table.map(([bit, name]) => {
+      const on = bits & bit;
+      return el('span', { className: 'chip' + (on ? (badBits && badBits.includes(bit) ? ' bad' : ' on') : '') , textContent: name });
+    }));
+  };
+  chips($('chan-chips'), f.channels, CH_NAMES, []);
+  chips($('flag-chips'), f.flags, FLAG_NAMES, [8, 16, 32]);
+  $('stat-ok').textContent = recv.ok;
+  $('stat-lost').textContent = recv.lost;
+  const finite = (v) => v !== -Infinity && v !== Infinity;
+  $('x-height').textContent = finite(maxima.height) ? (maxima.height / 10).toFixed(1) + ' m' : '–';
+  $('x-vzup').textContent = finite(maxima.vzup) ? (maxima.vzup / 10).toFixed(1) + ' m/s' : '–';
+  $('x-vzdn').textContent = finite(maxima.vzdn) ? (maxima.vzdn / 10).toFixed(1) + ' m/s' : '–';
+  $('x-accel').textContent = finite(maxima.accel) ? (maxima.accel / 10).toFixed(1) + ' m/s²' : '–';
+  $('x-tilt').textContent = finite(maxima.tilt) ? maxima.tilt + '°' : '–';
+  if (frameTimes.length > 2) $('stat-rate').textContent = (frameTimes.length / 2).toFixed(1) + ' Hz';
+}
+
+function renderAge() {
+  const box = $('st-age'), v = $('v-age');
+  if (lastGoodAt === null) { v.textContent = '–'; box.className = 'stat'; return; }
+  const age = (performance.now() - lastGoodAt) / 1000;
+  v.textContent = age.toFixed(1) + ' s';
+  box.className = 'stat' + (age > STALE_BAD_S ? ' staled' : age > STALE_WARN_S ? ' stale' : '');
+}
+setInterval(renderAge, 250);
+
+let renderPending = false;
+function scheduleRender() {
+  if (renderPending) return;
+  renderPending = true;
+  requestAnimationFrame(() => {
+    renderPending = false;
+    renderLive();
+    if (dirtyCharts) { dirtyCharts = false; drawCharts(); }
+  });
+}
+
+/* ---- the two hand-drawn charts (TEL-04) ---- */
+
+function drawChart(canvas, frames, pick, color, label) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 600, h = 180;
+  if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const pad = { l: 46, r: 10, t: 8, b: 18 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  g.font = '11px system-ui, sans-serif';
+  if (!frames.length) {
+    g.fillStyle = '#8b94a3';
+    g.fillText('no data yet', pad.l + 8, h / 2);
+    return;
+  }
+  let xmin = 0, xmax = Math.max(1, frames[frames.length - 1].t);
+  let vmin = Infinity, vmax = -Infinity;
+  for (const f of frames) {
+    const v = pick(f);
+    if (v < vmin) vmin = v;
+    if (v > vmax) vmax = v;
+  }
+  if (vmax - vmin < 1e-9) { vmax += 1; vmin -= 1; }
+  const padV = (vmax - vmin) * 0.08;
+  vmin -= padV; vmax += padV;
+  const X = (t) => pad.l + (t - xmin) / (xmax - xmin) * pw;
+  const Y = (v) => pad.t + (vmax - v) / (vmax - vmin) * ph;
+  // grid: y ticks on nice steps, x ticks on nice second steps
+  const niceStep = (range, target) => {
+    const raw = range / target, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const n = raw / mag;
+    return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
+  };
+  g.strokeStyle = '#2c3442'; g.fillStyle = '#8b94a3'; g.lineWidth = 1;
+  const ys = niceStep(vmax - vmin, 4);
+  for (let v = Math.ceil(vmin / ys) * ys; v <= vmax; v += ys) {
+    const y = Y(v);
+    g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
+    g.textAlign = 'right';
+    g.fillText(Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1), pad.l - 5, y + 3);
+  }
+  const xs = niceStep(xmax - xmin, 8);
+  for (let t = 0; t <= xmax; t += xs) {
+    const x = X(t);
+    g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, h - pad.b); g.stroke();
+    g.textAlign = 'center';
+    g.fillText(t.toFixed(xs < 1 ? 1 : 0) + ' s', x, h - 5);
+  }
+  g.textAlign = 'left';
+  g.fillText(label, pad.l + 4, pad.t + 10);
+  // the data itself; stride when there are more points than pixels
+  const stride = Math.max(1, Math.floor(frames.length / (pw * 2)));
+  g.strokeStyle = color; g.lineWidth = 1.6;
+  g.beginPath();
+  for (let i = 0; i < frames.length; i += stride) {
+    const x = X(frames[i].t), y = Y(pick(frames[i]));
+    i === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+  }
+  const last = frames[frames.length - 1];
+  g.lineTo(X(last.t), Y(pick(last)));
+  g.stroke();
+  // event markers: dashed vertical line and a label, alternating heights to reduce overlap
+  let k = 0;
+  for (const [bit, t] of markerT) {
+    const name = EVENT_NAMES.find(([b]) => b === bit)[1];
+    if (t < xmin || t > xmax) continue;
+    const x = X(t);
+    g.strokeStyle = '#8b94a3'; g.setLineDash([3, 3]);
+    g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, h - pad.b); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = '#e6e9ee';
+    g.textAlign = 'center';
+    g.fillText(name, Math.min(Math.max(x, pad.l + 20), w - pad.r - 20), pad.t + 10 + (k++ % 2) * 11);
+  }
+}
+
+function drawCharts() {
+  drawChart($('chart-h'), store, (f) => f.height_dm / 10, '#4da3ff', 'height (m)');
+  drawChart($('chart-v'), store, (f) => f.vz_dm_s / 10, '#46a758', 'vertical speed (m/s)');
+}
+window.addEventListener('resize', () => { dirtyCharts = true; scheduleRender(); });
+
+/* ---- Web Serial ---- */
+
+let port = null, reader = null, serialDec = null;
+const hasSerial = 'serial' in navigator;
+if (!hasSerial) {
+  $('serial-btn').disabled = true;
+  $('serial-note').textContent = 'This browser has no Web Serial. Use Chrome or Edge for the dongle (B17); platform mode works everywhere.';
+}
+
+async function connectSerial() {
+  if (!hasSerial) return;
+  try {
+    port = await navigator.serial.requestPort();
+  } catch (e) {
+    $('serial-note').textContent = 'No dongle chosen: ' + (e && e.message ? e.message : e);
+    return;
+  }
+  try {
+    await port.open({ baudRate: 115200 });
+  } catch (e) {
+    $('serial-note').textContent = 'Could not open the dongle: ' + (e && e.message ? e.message : e);
+    port = null;
+    return;
+  }
+  serialDec = new TextDecoder();
+  lineBuf = '';
+  $('serial-btn').textContent = 'Disconnect dongle';
+  $('serial-state').textContent = 'connected';
+  $('serial-note').textContent = '';
+  readLoop();
+}
+
+async function readLoop() {
+  reader = port.readable.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      feedText(serialDec.decode(value, { stream: true }));
+    }
+  } catch (e) {
+    // the dongle was unplugged or the port went away
+  } finally {
+    try { reader.releaseLock(); } catch (e) {}
+    reader = null;
+    port = null;
+    $('serial-btn').textContent = 'Connect dongle';
+    $('serial-state').textContent = 'disconnected';
+    $('serial-note').textContent = 'The dongle went away. Plug it in and connect again.';
+  }
+}
+
+$('serial-btn').addEventListener('click', () => {
+  if (port) { const r = reader; port = null; if (r) r.cancel().catch(() => {}); }
+  else connectSerial();
+});
+$('accept-all').addEventListener('change', () => {
+  if ($('accept-all').checked) lockMac = null;
+});
+
+/* ---- recording and playback (TEL-05, B6) ---- */
+
+const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+function recStatus() {
+  $('rec-csv').disabled = !(memLog || store.length);
+  $('rec-bin').disabled = !(memLog && memLog.length);
+  if (recWriter) $('rec-status').textContent = `Recording to ${recHandle.name || 'the chosen file'}: ${recFrames} frames, ${recBad} bad dropped.`;
+  else if (memLog) $('rec-status').textContent = `${memLog.length} frames in memory. Use "Download binary" for the raw file, "Download CSV" for a spreadsheet.`;
+  // otherwise the last message stays, so playback and stop notes survive
+}
+
+$('rec-start').addEventListener('click', async () => {
+  if (recWriter) return;
+  recFrames = 0; recBad = 0;
+  if (window.showSaveFilePicker) {
+    try {
+      recHandle = await showSaveFilePicker({
+        suggestedName: `groundstation_${stamp()}.bin`,
+        types: [{ description: 'binary frame log', accept: { 'application/octet-stream': ['.bin'] } }]
+      });
+      recWriter = await recHandle.createWritable();
+      memLog = null;
+      $('rec-start').disabled = true;
+      $('rec-stop').disabled = false;
+      recStatus();
+      return;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return; // the user cancelled
+      // fall through to memory mode
+    }
+  }
+  memLog = [];
+  recWriter = null;
+  $('rec-start').disabled = true;
+  $('rec-stop').disabled = false;
+  $('rec-status').textContent = 'This browser cannot append to a file directly, so frames are kept in memory. Download them when the flight is over.';
+});
+
+function recordFrame(raw) {
+  if (playbackMode) return;
+  if (recWriter) {
+    recFrames++;
+    recBusy = recBusy.then(() => recWriter.write(raw)).catch(() => {});
+  }
+  if (memLog) {
+    memLog.push(raw.slice());
+    recFrames = memLog.length;
+  }
+  recStatus();
+}
+
+$('rec-stop').addEventListener('click', async () => {
+  if (recWriter) {
+    try { await recBusy; await recWriter.close(); } catch (e) {}
+    recWriter = null;
+    const name = recHandle && recHandle.name;
+    recHandle = null;
+    $('rec-status').textContent = `Recorded ${recFrames} frames to ${name || 'file'}. The CSV button converts what this page has in memory.`;
+  }
+  $('rec-start').disabled = false;
+  $('rec-stop').disabled = true;
+  recStatus();
+});
+
+function downloadBlob(text, name, type) {
+  const url = URL.createObjectURL(new Blob([text], { type: type || 'text/plain' }));
+  const a = el('a', { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+$('rec-csv').addEventListener('click', () => {
+  const frames = memLog ? memLog.map((raw) => decodeFrame(raw)).filter(Boolean) : store;
+  if (!frames.length) return;
+  downloadBlob(framesToCsv(frames), `groundstation_${stamp()}.csv`, 'text/csv');
+});
+
+$('rec-bin').addEventListener('click', () => {
+  if (!memLog || !memLog.length) return;
+  const all = new Uint8Array(memLog.length * 23);
+  memLog.forEach((raw, i) => all.set(raw, i * 23));
+  downloadBlob(all, `groundstation_${stamp()}.bin`, 'application/octet-stream');
+});
+
+$('rec-file').addEventListener('change', async () => {
+  const input = $('rec-file');
+  const file = input.files[0];
+  input.value = '';
+  if (!file) return;
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const n = Math.floor(buf.length / 23);
+  // Playback: replace what is on screen with the recorded flight (TEL-04).
+  store.length = 0;
+  t0 = null; lastSeq = null;
+  for (const k of Object.keys(maxima)) maxima[k] = -Infinity;
+  maxima.vzdn = Infinity;
+  eventsSeen.clear();
+  markerT.clear();
+  frameTimes.length = 0;
+  playbackMode = true;
+  $('events-list').replaceChildren();
+  $('events-empty').classList.remove('hidden');
+  recv.ok = 0; recv.lost = 0; recv.badcrc = 0; recv.badlen = 0; recv.filtered = 0;
+  for (let i = 0; i < n * 23; i += 23) {
+    const f = decodeFrame(buf.slice(i, i + 23));
+    if (f) addFrame(f, buf.slice(i, i + 23));
+    else recv.badcrc++;
+  }
+  playbackMode = false;
+  $('serial-note').textContent = '';
+  $('rec-status').textContent = `Playing back ${file.name}: ${store.length} of ${n} frames had a good CRC.`;
+  $('stat-ok').textContent = recv.ok;
+  $('stat-badcrc').textContent = recv.badcrc;
+  recStatus();
+  renderLive();
+  drawCharts();
+});
+
+/* ================================================================ platform mode */
+
+let host = '';
+let armed = false, ready = false, state = '', needsReview = false;
+let ws = null, wsBackoff = 1000, statusTimer = null;
+let sessionToken = null; // SAF-11
+let cfg = null;
+const fields = new Map(); // path -> {read, rule, box, error}
+
+const api = (path) => `http://${host}${path}`;
+
+try { host = localStorage.getItem('skybean_gs_host_v1') || ''; } catch (e) {}
+$('host-input').value = host;
+
+$('connect-btn').addEventListener('click', () => {
+  const h = $('host-input').value.trim();
+  if (!h) { $('host-input').focus(); return; }
+  host = h;
+  try { localStorage.setItem('skybean_gs_host_v1', host); } catch (e) {}
+  $('conn-state').textContent = 'connecting…';
+  $('disconnect-btn').disabled = false;
+  wsBackoff = 1000;
+  if (ws) ws.close(); else connectWs();
+  refreshStatus();
+  statusTimer = setInterval(refreshStatus, 1000);
+  loadSettings();
+});
+
+$('disconnect-btn').addEventListener('click', () => {
+  host = '';
+  if (ws) { const w = ws; ws = null; w.onclose = null; w.close(); }
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+  $('conn-state').textContent = 'not connected';
+  $('disconnect-btn').disabled = true;
+  $('cfg-form').classList.add('hidden');
+  updateArmButton();
+});
+
+/* ---- status and websocket ---- */
+
+async function refreshStatus() {
+  if (!host) return;
+  try {
+    applyStatus(await (await fetch(api('/api/status'))).json());
+  } catch (e) {
+    ready = false; // no arming without a fresh status, but disarm must stay usable (SAF-05)
+    updateArmButton();
+  }
+}
+
+function applyStatus(st) {
+  armed = st.armed;
+  state = st.flight_state;
+  ready = st.ready;
+  needsReview = !!st.config_needs_review;
+  const badge = $('p-state');
+  badge.textContent = st.flight_state;
+  badge.className = 'badge ' + (armed ? 'armed' : 'safe');
+  $('p-armed').textContent = armed ? 'ARMED' : 'not armed';
+  $('p-armed').className = 'badge ' + (armed ? 'armed' : 'safe');
+  $('p-free').textContent = st.free_kb + ' kB';
+  $('p-batt').textContent = st.battery_mv < 0 ? '–' : (st.battery_mv / 1000).toFixed(2) + ' V';
+  $('p-power').textContent = st.usb_powered ? (st.charging ? 'USB, charging' : 'USB') : 'battery';
+  $('p-fw').textContent = st.fw_version;
+  $('p-uptime').textContent = fmtUptime(st.uptime_ms);
+  $('p-heap').textContent = Math.round(st.free_heap / 1024) + ' kB';
+  const notes = [st.problems, st.config_warnings, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
+  $('p-problems').textContent = notes.join('; ');
+  $('p-problems').classList.toggle('hidden', !notes.length);
+  $('conn-state').textContent = 'connected';
+  updateArmButton();
+  updateCfgLock();
+}
+
+function updateArmButton() {
+  const btn = $('arm-btn');
+  const ground = state === 'PRELAUNCH';
+  btn.textContent = !state ? '…' : state === 'LANDED' ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
+  btn.className = armed ? 'danger' : '';
+  btn.disabled = !state || ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN'].includes(state) || (ground && !ready);
+  $('reboot-btn').disabled = !state;
+}
+
+$('arm-btn').addEventListener('click', async () => {
+  const btn = $('arm-btn');
+  btn.disabled = true;
+  try {
+    if (state !== 'PRELAUNCH') {
+      // SAF-05: disarm stays one-click.
+      if (state === 'ARMED' && !confirm('Disarm the craft?')) { btn.disabled = false; return; }
+      const { res, body } = await postJson('/api/disarm', null);
+      if (!res.ok) { alert(body.error); refreshStatus(); return; }
+      applyStatus(body);
+      return;
+    }
+    // SAF-11 (FSD 485): arming is a command, so it needs a login first.
+    const first = await postPriv('/api/arm', null);
+    if (!first.res) { refreshStatus(); return; }
+    // SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays. A logger
+    // flight has no pyros, so the first post already succeeds and we are done.
+    if (first.res.ok) { applyStatus(first.body); return; }
+    if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
+    // SAF-09 (FSD 483): before arming the pyros, confirm the mechanical safety switch is in place.
+    if (!confirm('Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.')) { refreshStatus(); return; }
+    // A code works once and only a few attempts are allowed, so every attempt starts with a fresh code
+    for (;;) {
+      const code = await askArmCode();
+      if (code === null) { refreshStatus(); return; }
+      const second = await postPriv('/api/arm', { code, switch_confirmed: true });
+      if (!second.res) { refreshStatus(); return; }
+      if (second.res.ok) { applyStatus(second.body); return; }
+      alert(second.body.error);
+      if (second.body.error !== 'arm code wrong or expired') { refreshStatus(); return; }
+    }
+  } catch (e) {
+    alert('No answer from the craft. Check the connection and try again.');
+    refreshStatus();
+  }
+});
+
+// POST a JSON body (or none) and return {res, body}, body always parsed to an object.
+async function postJson(path, obj) {
+  const res = await fetch(api(path), {
+    method: 'POST',
+    headers: obj ? { 'Content-Type': 'application/json' } : {},
+    body: obj ? JSON.stringify(obj) : null
+  });
+  let body;
+  try { body = await res.json(); } catch (e) { body = {}; }
+  return { res, body };
+}
+
+// SAF-11 (FSD 485): a post for a command that needs a login. Disarm stays open (SAF-05),
+// so it keeps using postJson without a session.
+async function postPriv(path, obj) {
+  const res = await privilegedFetch(path, {
+    method: 'POST',
+    headers: obj ? { 'Content-Type': 'application/json' } : {},
+    body: obj ? JSON.stringify(obj) : null
+  });
+  if (!res) return { res: null, body: {} };
+  let body;
+  try { body = await res.json(); } catch (e) { body = {}; }
+  return { res, body };
+}
+
+// SAF-12 (FSD 486): fetch a fresh code from the craft (this needs the login) and have the
+// operator type it back. null: cancelled, or no code.
+async function askArmCode() {
+  for (;;) {
+    const res = await privilegedFetch('/api/armcode', {});
+    if (!res) return null;
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (!res.ok || !body.code) { alert(body.error || 'Could not read the arm code from the craft.'); return null; }
+    const typed = prompt('Type the 4-digit arm code shown by the craft:\n' + body.code);
+    if (typed === null) return null;
+    const n = Number(typed.trim());
+    if (Number.isInteger(n) && n >= 1000 && n <= 9999) return n;
+    alert('That is not a 4-digit code. You get a fresh one.');
+  }
+}
+
+/* ---- SAF-11 (FSD 485): login for the commands that change the craft ---- */
+
+async function askLogin() {
+  const pw = prompt('Enter the WiFi password to log in');
+  if (pw === null) return false;
+  try {
+    const res = await fetch(api('/api/login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pw })
+    });
+    let body = {};
+    try { body = await res.json(); } catch (e) {}
+    if (res.ok && body.session) {
+      sessionToken = body.session;
+      return true;
+    }
+    await ask('Login refused', body.error || 'The craft refused the login.', []);
+  } catch (e) {
+    await ask('Login', 'No answer from the craft. Check the connection.', []);
+  }
+  return false;
+}
+
+// A request with the login header. After a 401 (the session is gone) it logs in once more and
+// retries the same request. Returns the Response, or null when the login itself did not work.
+async function privilegedFetch(path, init) {
+  if (!sessionToken && !(await askLogin())) return null;
+  const withToken = () => ({ ...init, headers: Object.assign({}, init.headers, { 'X-Bean-Session': sessionToken }) });
+  let res = await fetch(api(path), withToken());
+  if (res.status === 401) {
+    sessionToken = null;
+    if (!(await askLogin())) return null; // askLogin already said why
+    res = await fetch(api(path), withToken());
+  }
+  return res;
+}
+
+/* ---- live values over websocket ---- */
+
+function connectWs() {
+  if (!host) return;
+  ws = new WebSocket(`ws://${host}/ws`);
+  ws.onopen = () => { wsBackoff = 1000; $('conn-state').textContent = 'connected'; };
+  ws.onmessage = (ev) => {
+    let d;
+    try { d = JSON.parse(ev.data); } catch (e) { return; }
+    $('p-height').textContent = d.h.toFixed(1) + ' m';
+    $('p-tilt').textContent = d.tilt.toFixed(0) + '°';
+    $('p-press').textContent = (d.p / 100).toFixed(2) + ' hPa';
+    $('p-temp').textContent = d.tc.toFixed(2) + ' °C';
+    $('p-acc').textContent = d.az.toFixed(2);
+    if (d.state !== undefined && d.state !== state) {
+      state = d.state;
+      armed = d.armed;
+      ready = false; // until the status arrives
+      updateArmButton();
+      updateCfgLock();
+      refreshStatus();
+    }
+  };
+  ws.onclose = () => {
+    ws = null;
+    if (host) {
+      $('conn-state').textContent = 'websocket down, retrying…';
+      setTimeout(connectWs, wsBackoff);
+      wsBackoff = Math.min(wsBackoff * 2, 8000);
+    }
+  };
+}
+
+/* ---- settings (TEL-06): built from the craft's own rules, same endpoints as the web UI ---- */
+
+async function loadSettings() {
+  if (!host) return;
+  let rules;
+  try {
+    [cfg, rules] = await Promise.all(['/api/config', '/api/config/rules'].map(async (p) => {
+      const res = await fetch(api(p));
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }));
+  } catch (e) {
+    cfg = null;
+    $('cfg-form').classList.add('hidden');
+    $('cfg-state').textContent = 'The settings could not be loaded. Trying again.';
+    setTimeout(loadSettings, 3000);
+    return;
+  }
+  fields.clear();
+  $('cfg-basic').replaceChildren();
+  $('cfg-advanced').replaceChildren();
+  const byPath = new Map(rules.map((r) => [r.path, r]));
+  for (const r of rules) addField(r);
+  $('cfg-form').classList.remove('hidden');
+  updateCfgLock();
+}
+
+function addField(rule) {
+  const path = rule.path;
+  const basic = !(path.startsWith('bean_webui.wifi') || path.startsWith('flight.wifi') ||
+                  rule.type === 'password' || rule.type === 'hostname');
+  const parent = basic ? $('cfg-basic') : $('cfg-advanced');
+  const saved = getPath(cfg, path);
+  const box = el('div', { className: 'field setting' });
+  const error = el('p', { className: 'bad', hidden: true });
+  let input, read;
+  if (rule.type === 'bool') {
+    input = el('input', { type: 'checkbox', checked: !!saved });
+    read = () => input.checked;
+  } else if (rule.options) {
+    input = el('select', {}, ...rule.options.map((o) => el('option', { value: o, textContent: String(o) })));
+    input.value = saved;
+    read = () => (rule.type === 'number' ? Number(input.value) : input.value);
+  } else if (rule.type === 'password') {
+    input = el('input', { type: 'password', autocomplete: 'new-password', placeholder: rule.set ? 'unchanged' : 'none' });
+    const clear = el('input', { type: 'checkbox' });
+    read = () => (clear.checked ? '' : input.value || PASSWORD_KEEP);
+    clear.addEventListener('change', () => { input.disabled = clear.checked; changed(); });
+    if (rule.set) box.append(el('div', {}, clear, el('label', { textContent: ' No password' })));
+  } else {
+    // A text field for numbers too: some keyboards write a comma, and number fields then return nothing
+    input = el('input', { type: 'text', value: saved, inputMode: rule.type === 'number' ? 'decimal' : 'text', spellcheck: false, autocapitalize: 'off' });
+    read = () => {
+      if (rule.type !== 'number') return input.value;
+      const t = input.value.trim().replace(',', '.');
+      return t === '' || isNaN(t) ? input.value : Number(t);
+    };
+  }
+  input.id = 'c-' + path.replace(/\W/g, '-');
+  input.addEventListener('input', changed);
+  if (rule.type === 'number' && rule.min !== undefined) {
+    input.placeholder = `${rule.min} to ${rule.max}${rule.whole ? ', whole' : ''}`;
+  }
+  box.append(el('label', { htmlFor: input.id, textContent: path }), el('div', {}, input), error);
+  parent.append(box);
+  fields.set(path, { read, rule, box, error });
+}
+
+function changed() {
+  for (const f of fields.values()) f.error.hidden = true;
+  updateCfgLock();
+}
+
+// CFG-06 / TEL-09: settings change only before arming; the craft refuses in flight.
+function updateCfgLock() {
+  if (!cfg) return;
+  const free = state === 'PRELAUNCH';
+  const dirty = formChanges() !== null;
+  $('cfg-save').disabled = !free || !(dirty || needsReview);
+  for (const id of ['cfg-import', 'cfg-restore', 'cfg-reset']) $(id).disabled = !free;
+  $('cfg-export').disabled = false;
+  $('cfg-state').textContent = free
+    ? (dirty ? 'Changes are not saved yet.' : needsReview ? 'The craft repaired its settings. Check them and press Save settings.' : '')
+    : state === 'LANDED' ? 'Press "Ready for next flight" to change settings.' : 'Disarm to change settings.';
+}
+
+// Only what differs from the craft, so nothing else can be overwritten
+function formChanges() {
+  const body = { config_version: cfg.config_version };
+  let n = 0;
+  for (const [path, f] of fields) {
+    const v = f.read();
+    const same = v === PASSWORD_KEEP || (f.rule.type !== 'password' && v === getPath(cfg, path));
+    f.box.classList.toggle('changed', !same);
+    if (!same) { setPath(body, path, v); n++; }
+  }
+  return n ? body : null;
+}
+
+// -> the answer of the craft, or null after showing what went wrong. SAF-11: saving,
+// restoring and resetting settings are commands, so they need a login.
+async function postConfig(path, body) {
+  try {
+    const res = await privilegedFetch(path, { method: 'POST', body });
+    if (!res) return null;
+    const text = await res.text();
+    let answer = null;
+    try { answer = JSON.parse(text); } catch (e) {}
+    if (answer && answer.errors) return answer;
+    await ask('Not saved', (answer && answer.error) || text || 'The craft refused.', []);
+  } catch (e) {
+    await ask('Not saved', 'No answer from the craft. Check the connection, and look at the settings before you try again.', []);
+  }
+  return null;
+}
+
+const errorLines = (a) => a.errors.map((e) => (e.path ? e.path + ': ' : '') + e.text);
+const changeLines = (a) => a.changes.map((c) => ('to' in c ? `${c.path}: ${JSON.stringify(c.from)} → ${JSON.stringify(c.to)}` : `${c.path}: changes`));
+
+$('cfg-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  // Saving without a change confirms repaired settings
+  const body = formChanges() ?? (needsReview ? { config_version: cfg.config_version } : null);
+  if (!body) return;
+  $('cfg-save').disabled = true;
+  // CFG-10: check on the craft first, show the differences, save after confirmation
+  const check = await postConfig('/api/config?check=1', JSON.stringify(body));
+  if (!check) { updateCfgLock(); return; }
+  if (!check.ok) {
+    for (const e of check.errors) {
+      const f = fields.get(e.path);
+      if (f) { f.error.textContent = e.text; f.error.hidden = false; }
+    }
+    await ask('This file has errors', 'Nothing was changed. Correct these lines and try again.',
+      [...errorLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w)]);
+    updateCfgLock();
+    return;
+  }
+  if (check.changes.length) {
+    const lines = [...changeLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w), ...(check.notes || []).map((n) => 'Note: ' + n)];
+    if (!await ask('These settings change.', check.restart ? 'Some need a restart.' : '', lines, 'Save')) { updateCfgLock(); return; }
+  }
+  const answer = await postConfig('/api/config', JSON.stringify(body));
+  if (answer && answer.ok) { saved(answer); return; }
+  updateCfgLock();
+});
+
+function saved(answer) {
+  loadSettings();
+  refreshStatus();
+  if ((answer.warnings || []).length) ask('Saved', 'Saved, but check these warnings:', answer.warnings.map((w) => 'Warning: ' + w));
+}
+
+$('cfg-export').addEventListener('click', () => { if (host) location.href = api('/api/config?download=1'); });
+$('cfg-import').addEventListener('click', () => $('cfg-file').click());
+$('cfg-file').addEventListener('change', async () => {
+  const file = $('cfg-file').files[0];
+  $('cfg-file').value = '';
+  if (!file) return;
+  if (file.size > 16384) { await ask('Not a settings file', 'A settings file is smaller than 16 kB.', []); return; }
+  const text = (await file.text()).replace(/^﻿/, '');
+  let body;
+  try { body = JSON.stringify(JSON.parse(text)); } catch (e) { await ask('This file cannot be read', 'It is not valid JSON. Nothing was changed.', [e.message]); return; }
+  const check = await postConfig('/api/config?check=1', body);
+  if (!check) return;
+  if (!check.ok) { await ask('This file has errors', 'Nothing was changed. Correct these lines and try again.', errorLines(check)); return; }
+  const lines = [...changeLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w)];
+  if (!check.changes.length) { await ask('Import settings', 'These settings are the same as on the craft.', lines); return; }
+  if (!await ask('Import settings', check.restart ? 'These settings change. Some need a restart.' : 'These settings change.', lines, 'Save')) return;
+  const answer = await postConfig('/api/config', body);
+  if (answer && answer.ok) saved(answer);
+});
+$('cfg-restore').addEventListener('click', async () => {
+  const check = await postConfig('/api/config/restore?check=1', undefined);
+  if (!check) return;
+  if (!check.ok) { await ask('Cannot restore', 'The craft refused.', errorLines(check)); return; }
+  const lines = [...changeLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w)];
+  if (!check.changes.length) { await ask('Previous settings', 'These settings are the same as on the craft.', lines); return; }
+  if (!await ask('Previous settings', check.restart ? 'Some settings need a restart.' : '', lines, 'Restore')) return;
+  const answer = await postConfig('/api/config/restore', undefined);
+  if (answer && answer.ok) saved(answer);
+});
+$('cfg-reset').addEventListener('click', async () => {
+  if (!await ask('Back to all defaults?', 'Everything becomes as on a new craft, including WiFi. After a restart the craft has its own network again, with the standard password. "Previous settings" brings back what you have now.', [], 'Reset', true)) return;
+  const answer = await postConfig('/api/config/reset', undefined);
+  if (answer && answer.ok) saved(answer);
+});
+$('reboot-btn').addEventListener('click', async () => {
+  if (!await ask('Restart the SkyBean?', 'The page comes back after a few seconds. With other WiFi settings, connect to the new network first.', [], 'Restart')) return;
+  try {
+    const res = await privilegedFetch('/api/reboot', { method: 'POST' });
+    if (res && !res.ok) {
+      let err = 'The craft refused.';
+      try { err = (await res.json()).error; } catch (e) {}
+      await ask('Not restarted', err, []);
+    }
+  } catch (e) {}
+});
+
+/* ================================================================ tabs */
+
+function showTab(which) {
+  $('tab-flight').classList.toggle('active', which === 'flight');
+  $('tab-platform').classList.toggle('active', which === 'platform');
+  $('page-flight').classList.toggle('hidden', which !== 'flight');
+  $('page-platform').classList.toggle('hidden', which !== 'platform');
+  if (which === 'flight') { dirtyCharts = true; scheduleRender(); } // the canvas was hidden, so it has no size yet
+}
+$('tab-flight').addEventListener('click', () => showTab('flight'));
+$('tab-platform').addEventListener('click', () => showTab('platform'));
+drawCharts(); // "no data yet" until the first frame
+</script>
+</body>
+</html>
