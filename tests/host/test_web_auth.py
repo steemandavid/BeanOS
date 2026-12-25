@@ -42,6 +42,10 @@ class Commands(unittest.TestCase):
         s.dev.update({"config_version": 4, "act": {"p2": {"function": "free"}}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}, False); s.dev.running = "pad-password"; s.login(); s.assertEqual(s.call("POST", "/api/arm")[1]["error"], "arm code required")
 
 class Source(unittest.TestCase):
+    def test_live_data_and_eviction_cannot_starve_the_server(s):         # found on the device 2026-12-25: lost queue items leaked memory, and the purge of ESP-IDF closed new connections
+        with open(SOURCE, encoding="utf-8") as f: t = f.read()
+        with open(os.path.join(os.path.dirname(SOURCE), "bean_webui_ws.c"), encoding="utf-8") as f: w = f.read()
+        s.assertIn("lru_purge_enable  = false", t); s.assertIn("= session_opened;", t); s.assertNotIn("malloc(", w); s.assertNotIn("httpd_sess_trigger_close(server", t + w)
     def test_an_unread_body_never_holds_up_the_server(s):                # SAF-05: a refused upload blocked a disarm for its whole duration
         with open(SOURCE, encoding="utf-8") as f: t = f.read()
         s.assertEqual(t.count("httpd_req_recv(req,"), 1); s.assertIn("uri.handler     = dispatch;", t); s.assertEqual(t.count("httpd_register_uri_handler(server, &uri)"), 1)

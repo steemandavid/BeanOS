@@ -61,6 +61,19 @@ Normal build `c460793` (IDF 6.0.1, not the simulation), flashed over USB. All fo
 
 Not tested: arming, any pyro output, a simulated flight, running on the battery.
 
+## Simulated flights with resets on the device (2026-12-25)
+
+Simulation build, `p0 = drogue`, `p1 = main` at 150 m, `p2 = backup` of the drogue, `p3 = free` with `altitude_down` and
+200 m. The simulation also keeps the device upright and drives no pin. Highest point 439 m.
+
+| Flight | Result |
+|---|---|
+| No reset | P0 at the top, P2 1.0 s later, P3 at 199.7 m, P1 at 146.5 m, landing detected (steps 5 and 8 below, the back-up of the main not) |
+| Reset while the back-up waits, under the drogue, while climbing, under the main; a crash under the drogue; two resets within 1.5 s | Every channel fired once, P3 at 199 to 200 m and P1 at 146 to 147 m. The flight went on about 1.2 s after the reset |
+| Power loss under the drogue (RTC memory ignored) | All pyros safe, `PRELAUNCH`, the log was recovered |
+
+Not shown: that the RTC memory survives a real voltage dip.
+
 ## The bench simulation
 
 The simulation build gives a calculated rocket, so a whole flight runs over USB with no air. The

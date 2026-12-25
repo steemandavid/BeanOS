@@ -42,14 +42,25 @@ reset it on the success path, so every *accepted* image answered HTTP 500. A thi
 `h_ota_upload` asked `httpd_req_recv()` for more than its 2048-byte stack chunk could hold (a 1 MB upload
 would overflow it mid-body).
 
+Second bench session (2026-12-25, SkyBean on USB, updates over the home network):
+
+| What | Result |
+|---|---|
+| OTA-05, self-test fails | An image whose self-test always fails: back on the old firmware 7 s after the upload. The slot table shows the image as ABORTED, the old one as VALID |
+| OTA-05, crash at the start | An image that aborts before the self-test: the same |
+| OTA-06 | Ten chip resets at 1 to 16 s into an upload (which takes about 16 s): always back on the old firmware, settings and logs unchanged. These were resets, not power cuts |
+| Disarm during an upload | A client that stops sending holds up a disarm by about 2 s at most. A refused upload does not hold it up |
+| Login from a `file://` page | The answers carry `Access-Control-Allow-Origin: null`; another page gets none |
+
+The session found three more faults, all fixed: the web server closed new connections by mistake (up to 8 of 10
+requests right after saving the settings), live data leaked memory until the device had no network any more, and the
+answer to an upload was sometimes lost because the restart came too soon.
+
 Not tested yet, and why:
 
-- **On the device:** the OTA round-trip is verified (2026-12-25 bench, above). Still open: the rollback check
-  (an intentionally broken image, OTA-05) and ten power cuts during an upload (OTA-06), plus the low-battery
-  case of the OTA-03 gate. Needs David's go-ahead before flashing.
+- **On the device:** the OTA round-trip is verified (2026-12-25 bench, above). Still open: real power cuts
+  during an upload (OTA-06, only resets were done) and the low-battery case of the OTA-03 gate.
 - **The ground station uploading an update:** its page asks `?check=1` and shows a refusal (PC,
   `test_groundstation.py`). A whole upload from it to the device is not done yet.
 - **The battery gate (OTA-03) on real hardware:** the 3700 mV threshold is device code; on USB power the
   reading is about 4.55 V, so the gate only works on the battery. Not tested yet.
-- **The fixes of the review of 2026-12-25** (first start check before the start melody, an update with a sensor fault rolls back,
-  the update flag written before the switch): built and partly PC-tested, not run on the device.

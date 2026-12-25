@@ -70,7 +70,7 @@ As a USB stick the device does nothing else. When USB has been unplugged for 2 s
 
 There is one radio, and one radio has one channel. With telemetry on, the access point therefore uses `telemetry.channel`, and it goes off in a confirmed flight whatever `wifi_off_in_flight` says. A home network can pull the radio to its own channel on the bench; the status then shows it in `telemetry_problem` (B30). In flight the device never searches for a home network.
 
-The web server is one task, so one slow request would hold up a disarm. All handlers go through `dispatch()` in `bean_webui_http.c`, which never waits long for a body and closes the connection when much of it is unread.
+The web server is one task, so one slow request would hold up a disarm. All handlers go through `dispatch()` in `bean_webui_http.c`, which never waits long for a body and closes the connection when much of it is unread. Two rules keep it alive with several pages open: `session_opened()` always keeps one connection free by closing the one that was idle longest, and the live data uses one fixed buffer with at most one queued job (`bean_webui_ws.c`). The queue of the server drops jobs without an error when it is full, so a job may never own memory.
 
 `components/bean_ota` writes an update to the other firmware slot. `app_main` calls `bean_ota_boot_check()` at the first start of a new firmware: sensors, storage and settings must work, otherwise the old firmware comes back. Automatic arming stays off until the settings are saved once (B32).
 

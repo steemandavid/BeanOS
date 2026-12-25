@@ -1,6 +1,8 @@
 #include <string.h>
 #include "bean_webui_ws.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 #include "lwip/sockets.h"
 
 // Must cover httpd max_open_sockets (6) set in bean_webui_http.c
@@ -15,16 +17,15 @@ static const char *TAG = "BEAN_WEBUI_WS";
 
 static httpd_handle_t server_handle = NULL;
 
-// Sockets whose session is being closed, one bit per descriptor. Only used in the httpd task
-static uint64_t closing;
-#define FD_BIT(fd) (1ULL << ((fd) & 63))
-
-typedef struct
-{
-    int fd;
-    size_t len;
-    char data[];
-} ws_async_send_t;
+// The newest message, for all clients. One buffer and at most one queued job: a queued job can be lost without an error
+// when the server is busy (its control socket holds only a few). With memory allocated per message, that memory was lost
+// too, until the device had no network any more
+#define WEBUI_WS_LOST_MS 3000 // a job that did not run after this was lost
+static char latest[WEBUI_WS_MAX_MESSAGE];
+static size_t latest_len;
+static bool job_queued;
+static int64_t job_queued_ms;
+static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 
 // In IDF 6 the /ws uri handler is NOT invoked on handshake (only for incoming
 // data frames), so clients cannot be tracked by registration. Instead httpd
@@ -51,56 +52,52 @@ bool bean_webui_ws_has_clients(void)
     return ws_client_fds(fds, WEBUI_WS_SCAN_FDS) > 0;
 }
 
-// Runs after the close that was queued just before it; the descriptor can now be used again
-static void ws_close_done(void *arg)
-{
-    closing &= ~FD_BIT((intptr_t)arg);
-}
-
 // Runs in the httpd task via httpd_queue_work, the safe context for socket writes
-static void ws_async_send(void *arg)
+static void ws_send_latest(void *arg)
 {
-    ws_async_send_t *msg = (ws_async_send_t *)arg;
-    if (!(closing & FD_BIT(msg->fd)) && httpd_ws_get_fd_info(server_handle, msg->fd) == HTTPD_WS_CLIENT_WEBSOCKET)
+    (void)arg;
+    char data[WEBUI_WS_MAX_MESSAGE];
+    taskENTER_CRITICAL(&lock);
+    size_t len = latest_len;
+    memcpy(data, latest, len);
+    job_queued = false;
+    taskEXIT_CRITICAL(&lock);
+
+    int fds[WEBUI_WS_SCAN_FDS];
+    size_t n = ws_client_fds(fds, WEBUI_WS_SCAN_FDS);
+    for (size_t i = 0; i < n; i++)
     {
         const struct timeval timeout = { .tv_usec = WEBUI_WS_SEND_TIMEOUT_MS * 1000 };
-        setsockopt(msg->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        httpd_ws_frame_t frame = { .type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)msg->data, .len = msg->len };
-        esp_err_t err          = httpd_ws_send_frame_async(server_handle, msg->fd, &frame);
+        setsockopt(fds[i], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        httpd_ws_frame_t frame = { .type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)data, .len = len };
+        esp_err_t err          = httpd_ws_send_frame_async(server_handle, fds[i], &frame);
         if (err != ESP_OK)
         {
             // Close at once: every next message would wait for the timeout again. The page connects again by itself.
-            // Messages that are still in the queue for this client are skipped until the close is done
-            ESP_LOGW(TAG, "Send to fd %d failed (%s), closing it", msg->fd, esp_err_to_name(err));
-            closing |= FD_BIT(msg->fd);
-            if (httpd_sess_trigger_close(server_handle, msg->fd) != ESP_OK ||
-                httpd_queue_work(server_handle, ws_close_done, (void *)(intptr_t)msg->fd) != ESP_OK)
-                closing &= ~FD_BIT(msg->fd); // the next failure tries again
+            // Not httpd_sess_trigger_close(): that can hit a new client in the same place (see session_opened)
+            ESP_LOGW(TAG, "Send to fd %d failed (%s), closing it", fds[i], esp_err_to_name(err));
+            shutdown(fds[i], SHUT_RDWR);
         }
     }
-    free(msg);
 }
 
 void bean_webui_ws_broadcast(const char *json, size_t len)
 {
-    int fds[WEBUI_WS_SCAN_FDS];
-    size_t n = ws_client_fds(fds, WEBUI_WS_SCAN_FDS);
-
-    for (size_t i = 0; i < n; i++)
+    if (len > sizeof(latest) || server_handle == NULL)
+        return;
+    int64_t now = esp_timer_get_time() / 1000;
+    taskENTER_CRITICAL(&lock);
+    memcpy(latest, json, len);
+    latest_len = len;
+    bool queue = !job_queued || now - job_queued_ms > WEBUI_WS_LOST_MS;
+    if (queue)
     {
-        ws_async_send_t *msg = malloc(sizeof(ws_async_send_t) + len);
-        if (msg == NULL)
-            return;
-        msg->fd  = fds[i];
-        msg->len = len;
-        memcpy(msg->data, json, len);
-        esp_err_t err = httpd_queue_work(server_handle, ws_async_send, msg);
-        if (err != ESP_OK)
-        {
-            ESP_LOGW(TAG, "httpd_queue_work failed (%s), frame dropped", esp_err_to_name(err));
-            free(msg);
-        }
+        job_queued    = true;
+        job_queued_ms = now;
     }
+    taskEXIT_CRITICAL(&lock);
+    if (queue && httpd_queue_work(server_handle, ws_send_latest, NULL) != ESP_OK)
+        ESP_LOGW(TAG, "Live data could not be queued, trying again later");
 }
 
 // Only called for incoming data frames; telemetry is push-only and commands go

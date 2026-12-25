@@ -13,7 +13,7 @@ static TaskHandle_t sampler_task_handle = NULL;
 
 static void vtask_webui_sampler(void *pvParameter)
 {
-    static char msg[320];
+    static char msg[WEBUI_WS_MAX_MESSAGE];
     TickType_t last_wake = xTaskGetTickCount();
 
     while (1)

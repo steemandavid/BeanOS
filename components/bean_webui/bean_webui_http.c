@@ -16,6 +16,7 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "lwip/sockets.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -109,11 +110,55 @@ static bool receive_all(httpd_req_t *req, char *data, int64_t limit_ms)
     return true;
 }
 
+// Browsers keep connections open that they do not use. Without a free place a new one, maybe a disarm, has to wait. The
+// purge of ESP-IDF (lru_purge_enable) queues the close of the oldest one and can then hit the new client that got its
+// place meanwhile: measured, most requests right after saving the settings failed. So one place is always kept free here,
+// by closing the connection that was idle longest, and a live data connection only when there is nothing else.
+// shutdown() makes the server clean it up by itself. Only used in the httpd task
+#define WEBUI_SESSIONS 6
+static uint32_t last_used[CONFIG_LWIP_MAX_SOCKETS], use_count;
+
+static void session_used(int fd)
+{
+    int i = fd - LWIP_SOCKET_OFFSET;
+    if (i >= 0 && i < CONFIG_LWIP_MAX_SOCKETS)
+        last_used[i] = ++use_count;
+}
+
+static esp_err_t session_opened(httpd_handle_t handle, int new_fd)
+{
+    session_used(new_fd);
+    int fds[WEBUI_SESSIONS];
+    size_t count = WEBUI_SESSIONS;
+    if (httpd_get_client_list(handle, &count, fds) != ESP_OK || count < WEBUI_SESSIONS)
+        return ESP_OK;
+    int oldest         = -1;
+    uint64_t oldest_at = UINT64_MAX;
+    for (size_t k = 0; k < count; k++)
+    {
+        int i = fds[k] - LWIP_SOCKET_OFFSET;
+        if (fds[k] == new_fd || i < 0 || i >= CONFIG_LWIP_MAX_SOCKETS)
+            continue;
+        uint64_t at = last_used[i];
+        if (httpd_ws_get_fd_info(handle, fds[k]) == HTTPD_WS_CLIENT_WEBSOCKET)
+            at += 1ULL << 32;
+        if (at < oldest_at)
+        {
+            oldest_at = at;
+            oldest    = fds[k];
+        }
+    }
+    if (oldest >= 0)
+        shutdown(oldest, SHUT_RDWR);
+    return ESP_OK;
+}
+
 // Every request comes through here, with its real handler in user_ctx. When a handler has answered without reading the
 // body (a refusal), the server would first read all of it, and nothing else could be done meanwhile: a refused firmware
 // upload blocked a disarm for its whole duration (SAF-05). A small rest is read, otherwise the connection is closed
 static esp_err_t dispatch(httpd_req_t *req)
 {
+    session_used(httpd_req_to_sockfd(req));
     body_received = 0;
     esp_err_t ret = ((esp_err_t(*)(httpd_req_t *))req->user_ctx)(req);
     if (ret != ESP_OK || body_received >= req->content_len)
@@ -679,7 +724,8 @@ static void restart_soon(void)
 {
     const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_restart" };
     esp_timer_handle_t timer;
-    if (esp_timer_create(&timer_args, &timer) != ESP_OK || esp_timer_start_once(timer, 500 * 1000) != ESP_OK)
+    // Long enough for the answer to arrive over a weak connection: at 0.5 s it was lost sometimes
+    if (esp_timer_create(&timer_args, &timer) != ESP_OK || esp_timer_start_once(timer, 1500 * 1000) != ESP_OK)
         esp_restart(); // arming is blocked, so it must happen
 }
 
@@ -990,9 +1036,10 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
 
     httpd_config_t config    = HTTPD_DEFAULT_CONFIG();
     config.stack_size        = WEBUI_HTTPD_STACK;
-    config.max_open_sockets  = 6;
+    config.max_open_sockets  = WEBUI_SESSIONS;
     config.max_uri_handlers  = 20;
-    config.lru_purge_enable  = true;
+    config.lru_purge_enable  = false; // session_opened() does this
+    config.open_fn           = session_opened;
     config.send_wait_timeout = 2; // s. A phone out of range must not hold up a disarm for long (S1)
     config.recv_wait_timeout = WEBUI_RECV_TIMEOUT_S;
     config.uri_match_fn      = httpd_uri_match_wildcard; // exact URIs still match; needed for OPTIONS /api/*

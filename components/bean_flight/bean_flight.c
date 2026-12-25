@@ -147,6 +147,7 @@ typedef enum
 } fire_step_t;
 static fire_step_t drogue_step, main_step; // only the flight task touches these
 static uint64_t drogue_due_us;
+static bool drogue_before, main_before; // it fired before a restart: the log must not show a second pulse
 
 static uint32_t launch_tick;
 static uint32_t tick_offset; // after a restart the log continues on the clock of before
@@ -780,7 +781,8 @@ static void poll_drogue(uint64_t now)
             return; // again on the next run
         }
         // Already fired: before a restart. The result tells when, so the main can follow
-        drogue_step = r == PYRO_PENDING || r == PYRO_ALREADY_FIRED ? FIRE_WAIT : FIRE_IDLE;
+        drogue_step   = r == PYRO_PENDING || r == PYRO_ALREADY_FIRED ? FIRE_WAIT : FIRE_IDLE;
+        drogue_before = r == PYRO_ALREADY_FIRED;
         recorder_note("pyro at apogee: %s, wait %u ms", pyro_reason_name(r), (unsigned)wait_ms);
         if (drogue_step == FIRE_IDLE)
         {
@@ -799,9 +801,10 @@ static void poll_drogue(uint64_t now)
     {
         return;
     }
-    drogue_step = FIRE_IDLE;
-    recorder_note("pyro drogue: %s", pyro_reason_name(r));
-    log_pyro(active.apogee_channel, ACT_FN_DROGUE, r, now);
+    drogue_step                = FIRE_IDLE;
+    const pyro_reason_t report = drogue_before ? PYRO_ALREADY_FIRED : r;
+    recorder_note("pyro drogue: %s", pyro_reason_name(report));
+    log_pyro(active.apogee_channel, ACT_FN_DROGUE, report, now);
     if (r == PYRO_FIRED || r == PYRO_USB)
     { // FL-09 and FL-17 count from the real pulse. PYRO_USB only exists in a bench simulation
         pyro_dual_drogue_fired(&dual, at_us);
@@ -983,7 +986,8 @@ static void poll_main(uint64_t now)
             recovery_result(true, false, now); // could not fire: its back-ups still follow (ACT-10)
             return;
         }
-        main_step = FIRE_WAIT;
+        main_step   = FIRE_WAIT;
+        main_before = r == PYRO_ALREADY_FIRED;
     }
     if (main_step != FIRE_WAIT)
     {
@@ -997,8 +1001,9 @@ static void poll_main(uint64_t now)
     }
     main_step = FIRE_IDLE;
     pyro_dual_main_result(&dual, r == PYRO_FIRED);
-    log_pyro(active.main_channel, ACT_FN_MAIN, r, now);
-    recorder_note("pyro main: %s", pyro_reason_name(r));
+    const pyro_reason_t report = main_before ? PYRO_ALREADY_FIRED : r;
+    log_pyro(active.main_channel, ACT_FN_MAIN, report, now);
+    recorder_note("pyro main: %s", pyro_reason_name(report));
     recovery_result(true, r == PYRO_FIRED || r == PYRO_USB, at_us);
     if (r == PYRO_FIRED)
     {

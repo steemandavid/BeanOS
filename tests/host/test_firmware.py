@@ -13,6 +13,8 @@ class Normal(unittest.TestCase):
         s.assertAlmostEqual(f.fire(2) - f.fire(0), 1, delta=.03); s.assertAlmostEqual(f.fire(3) - f.fire(1), 1, delta=.03)
     def test_the_log_says_what_fired(s):                                 # LOG-01: (channel, function, result), 0 = fired
         s.assertEqual(Flight(DUAL, HIGH).log, [(0, 1, 0), (1, 2, 0)])
+    def test_the_log_shows_no_second_pulse_after_a_restart(s):           # 6 = already fired
+        s.assertEqual(Flight(DUAL, HIGH, reset=20).log, [(0, 1, 0), (0, 1, 6), (1, 2, 0)])
 
 class Restart(unittest.TestCase):                                        # FL-12, SAF-08, B20
     def test_dual_deploy_in_every_phase(s):
