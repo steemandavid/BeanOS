@@ -656,7 +656,10 @@ static esp_err_t h_ota_upload(httpd_req_t *req)
     size_t received = 0;
     while (received < (size_t)req->content_len)
     {
-        int ret = httpd_req_recv(req, chunk, req->content_len - received);
+        // httpd_req_recv only clamps the length to the declared content length, not to
+        // our buffer: ask for at most one chunk per call, never more (a 1 MB upload would
+        // otherwise overflow this stack buffer and crash the craft mid-body).
+        int ret = httpd_req_recv(req, chunk, sizeof(chunk));
         if (ret <= 0)
         {
             bean_ota_upload_abort(up);

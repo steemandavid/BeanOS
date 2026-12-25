@@ -74,7 +74,11 @@ static int ota_commit_cb(const uint8_t *data, size_t len, void *arg)
     struct bean_ota_upload *up = arg;
     if (esp_ota_write(up->ota, data, len) != ESP_OK)
         return ESP_FAIL;
-    mbedtls_md_update(&up->md, data, len);
+    if (mbedtls_md_update(&up->md, data, len) != 0)
+    {
+        ESP_LOGE(TAG, "SHA-256 update failed mid-upload");
+        return ESP_FAIL;
+    }
     up->image_bytes += len;
     return 0;
 }
@@ -99,9 +103,29 @@ esp_err_t bean_ota_upload_begin(bean_ota_upload_t **out, size_t expected_total)
         return ESP_ERR_NO_MEM;
     up->target = target;
     const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (md_info == NULL || mbedtls_md_setup(&up->md, md_info, 0) != 0)
+    // Mbed TLS 4.0 (IDF 6) requires mbedtls_md_init() before mbedtls_md_setup();
+    // skipping it leaves the context half-initialized and the digest nondeterministic.
+    if (md_info == NULL)
     {
         ESP_LOGE(TAG, "SHA-256 is not available in this build");
+        free(up);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    mbedtls_md_init(&up->md);
+    if (mbedtls_md_setup(&up->md, md_info, 0) != 0)
+    {
+        ESP_LOGE(TAG, "SHA-256 setup failed in this build");
+        free(up);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    // Mbed TLS 4.0 (IDF 6): mbedtls_md_setup() only binds the algorithm; the digest
+    // operation itself is started by mbedtls_md_starts(). Without it every
+    // mbedtls_md_update() fails on the inactive PSA operation and the digest buffer
+    // is never written, so the signature check would run on stack garbage.
+    if (mbedtls_md_starts(&up->md) != 0)
+    {
+        ESP_LOGE(TAG, "SHA-256 could not be started");
+        mbedtls_md_free(&up->md);
         free(up);
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -144,12 +168,20 @@ esp_err_t bean_ota_upload_finish(bean_ota_upload_t *up)
         return ESP_ERR_INVALID_SIZE;
     }
     if (rc != OTA_OK)
+    {
         return ESP_ERR_INVALID_ARG; // the header check failed; feed already logged it
+    }
 
     uint8_t hash[32];
     uint8_t der[80];
     size_t der_len;
-    mbedtls_md_finish(&up->md, hash);
+    if (mbedtls_md_finish(&up->md, hash) != 0)
+    {
+        ESP_LOGE(TAG, "SHA-256 finish failed");
+        mbedtls_md_free(&up->md);
+        up->md_ready = false;
+        return ESP_ERR_INVALID_ARG;
+    }
     mbedtls_md_free(&up->md);
     up->md_ready = false;
     if (bean_ota_rs_to_der(sig, der, sizeof(der), &der_len) != 0)
@@ -160,10 +192,14 @@ esp_err_t bean_ota_upload_finish(bean_ota_upload_t *up)
 
     mbedtls_pk_context pk;
     mbedtls_pk_init(&pk);
-    esp_err_t err = ESP_FAIL;
+    // err starts as ESP_OK: only a failed parse or a failed verify sets it. (The
+    // committed version initialised it to ESP_FAIL and only ever assigned it on
+    // failure paths, so a successful signature verification returned ESP_FAIL.)
+    esp_err_t err = ESP_OK;
     if (mbedtls_pk_parse_public_key(&pk, OTA_PUBLIC_KEY_DER, sizeof(OTA_PUBLIC_KEY_DER)) != 0)
     {
         ESP_LOGE(TAG, "the built-in public key does not parse");
+        err = ESP_FAIL;
     }
     else if (mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), der, der_len) != 0)
     {
