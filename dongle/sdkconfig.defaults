@@ -1,0 +1,8 @@
+# BeanOS telemetry dongle (FSD 13.2, B28): ESP32-S3 or ESP32-C3, native USB.
+#
+# The console is the chip's own USB-Serial-JTAG, so the T lines and the '#'
+# lines arrive on the board's USB connector on both targets, no UART bridge
+# needed. (The craft firmware keeps UART0 primary; the dongle is a pure USB
+# device, so it goes the other way.) The secondary console then drops out by
+# itself: it depends on the primary not being USB-Serial-JTAG.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

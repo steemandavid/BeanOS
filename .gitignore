@@ -8,3 +8,7 @@ managed_components/
 .aider*
 .clangd
 __pycache__/
+dongle/build_s3/
+dongle/build_c3/
+dongle/sdkconfig
+dongle/sdkconfig.old
