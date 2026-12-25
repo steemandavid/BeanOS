@@ -71,6 +71,20 @@ class Frame(ctypes.Structure):
     ]
 
 
+class Moment(ctypes.Structure):
+    """Mirror of tel_moment_t."""
+
+    _fields_ = [("previous", ctypes.c_int), ("state", ctypes.c_int), ("fired", ctypes.c_uint8),
+                ("drogue", ctypes.c_uint8), ("main", ctypes.c_uint8), ("backup", ctypes.c_uint8)]
+
+
+def events(previous, state, fired=0, drogue=1, main=2, backup=4):
+    f = build().tel_events
+    f.argtypes = [ctypes.POINTER(Moment)]
+    f.restype = ctypes.c_uint16
+    return f(ctypes.byref(Moment(previous, state, fired, drogue, main, backup)))
+
+
 def build():
     """Compile tel_logic.c + tel_sha256.c once and return the library handle."""
     global _lib

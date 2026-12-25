@@ -65,6 +65,23 @@ class Frame(unittest.TestCase):
         s.assertEqual(struct.unpack_from("<H", raw, 19)[0], telib.EVENT_LAUNCH | telib.EVENT_APOGEE)
         s.assertEqual(struct.unpack_from("<H", raw, 21)[0], telib.crc16(raw[:21]))                 # CRC little-endian
 
+class Events(unittest.TestCase):
+    """What a frame reports, from the state and from the channels that really fired."""
+    P, A, LA, AS, D, DR, M, L = range(8)
+    PARACHUTES = telib.EVENT_DROGUE | telib.EVENT_MAIN | telib.EVENT_BACKUP
+    def test_a_landing_says_nothing_about_charges(s):                                  # a charge that did not fire is still live
+        s.assertEqual(telib.events(s.AS, s.L), telib.EVENT_LAUNCH | telib.EVENT_LANDED)
+        for state in range(8): s.assertEqual(telib.events(state, state) & s.PARACHUTES, 0, state)
+    def test_each_channel_reports_its_own_function(s):
+        for fired, want in ((1, telib.EVENT_DROGUE), (2, telib.EVENT_MAIN), (4, telib.EVENT_BACKUP), (8, 0), (7, s.PARACHUTES)):
+            s.assertEqual(telib.events(s.L, s.L, fired=fired) & s.PARACHUTES, want)
+    def test_apogee_only_after_apogee(s):
+        for state in range(8): s.assertEqual(bool(telib.events(state, state) & telib.EVENT_APOGEE), state in (s.D, s.DR, s.M), state)
+    def test_false_start_and_disarm(s):
+        s.assertTrue(telib.events(s.LA, s.A) & telib.EVENT_FALSE_START); s.assertFalse(telib.events(s.P, s.A) & telib.EVENT_FALSE_START)
+        for state in (s.A, s.L): s.assertEqual(telib.events(state, s.P), telib.EVENT_DISARMED)
+        for state in (-1, s.P): s.assertEqual(telib.events(state, s.P), 0)
+
 class MacParse(unittest.TestCase):
     def test_valid_unicast(self):                                                     # B29: either case, six hex pairs
         for text, want in [("d0:cf:13:09:b5:c0", "d0cf1309b5c0"), ("44:1B:F6:D3:F9:DC", "441bf6d3f9dc"),

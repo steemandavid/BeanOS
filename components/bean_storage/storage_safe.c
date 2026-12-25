@@ -16,7 +16,8 @@ static const char TAG[] = "STORAGE_SAFE";
 static wl_handle_t handle = WL_INVALID_HANDLE;
 static const esp_partition_t *journal;
 static safe_sector_t safe;
-static bool safe_ok;
+static bool safe_ok; // the journal works
+static bool started; // the file system is mounted and its writes go through the journal
 static FATFS *fat;
 static uint32_t first_data; // sector after the file list. A copy: esp_tinyusb can free the FATFS object on an eject
 static char drive[3];
@@ -94,21 +95,16 @@ static DRESULT disk_control(BYTE pdrv, BYTE command, void *data)
     }
 }
 
-esp_err_t storage_safe_start(wl_handle_t wl)
+void storage_safe_repair(wl_handle_t wl, bool blank)
 {
     static const safe_sector_io_t io_template = { journal_read, journal_erase,  journal_write,
                                                   target_read,  target_rewrite, 0 };
     static safe_sector_io_t io;
-    static const ff_diskio_impl_t disk = { disk_ok, disk_ok, disk_read_sectors, disk_write_sectors, disk_control };
 
-    ESP_RETURN_ON_FALSE(wl_sector_size(wl) == SAFE_SECTOR_SIZE, ESP_ERR_INVALID_SIZE, TAG, "sector size");
-    handle    = wl;
-    BYTE pdrv = ff_diskio_get_pdrv_wl(wl);
-    ESP_RETURN_ON_FALSE(pdrv != 0xFF, ESP_ERR_INVALID_STATE, TAG, "not mounted");
-    snprintf(drive, sizeof(drive), "%c:", '0' + pdrv);
-
+    handle  = wl;
+    safe_ok = false;
     journal = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "journal");
-    if (journal != NULL)
+    if (journal != NULL && wl_sector_size(wl) == SAFE_SECTOR_SIZE && (!blank || journal_erase(0)))
     {
         io                 = io_template;
         io.journal_sectors = journal->size / SAFE_SECTOR_SIZE;
@@ -118,16 +114,29 @@ esp_err_t storage_safe_start(wl_handle_t wl)
     {
         ESP_LOGE(TAG, "No journal: a power loss while files change can damage the file list");
     }
+}
+
+esp_err_t storage_safe_start(wl_handle_t wl)
+{
+    static const ff_diskio_impl_t disk = { disk_ok, disk_ok, disk_read_sectors, disk_write_sectors, disk_control };
+
+    ESP_RETURN_ON_FALSE(wl_sector_size(wl) == SAFE_SECTOR_SIZE, ESP_ERR_INVALID_SIZE, TAG, "sector size");
+    handle    = wl;
+    BYTE pdrv = ff_diskio_get_pdrv_wl(wl);
+    ESP_RETURN_ON_FALSE(pdrv != 0xFF, ESP_ERR_INVALID_STATE, TAG, "not mounted");
+    snprintf(drive, sizeof(drive), "%c:", '0' + pdrv);
+
     ff_diskio_register(pdrv, &disk);
     DWORD clusters;
     ESP_RETURN_ON_FALSE(f_getfree(drive, &clusters, &fat) == FR_OK, ESP_FAIL, TAG, "file system not readable");
     first_data = (uint32_t)fat->database;
+    started    = true;
     return ESP_OK;
 }
 
 bool storage_safe_journal_ok(void)
 {
-    return safe_ok;
+    return safe_ok && started;
 }
 
 /* ---------- log files ---------- */

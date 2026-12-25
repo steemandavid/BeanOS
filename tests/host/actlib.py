@@ -56,6 +56,7 @@ class Ctx(ctypes.Structure):
         ("phase", ctypes.c_int),
         ("confirmed", ctypes.c_bool),
         ("recovery_active", ctypes.c_bool),
+        ("height_ok", ctypes.c_bool),
     ]
 
 
@@ -207,13 +208,13 @@ class ActCtl:
     def reset(s):
         s.L.act_reset(ctypes.byref(s.a))
 
-    def event(s, ev, t_us=0, h=0.0, phase=PHASE_GROUND, confirmed=False, recovery_active=False):
-        ctx = Ctx(t_us, float(h), phase, bool(confirmed), bool(recovery_active))
+    def event(s, ev, t_us=0, h=0.0, phase=PHASE_GROUND, confirmed=False, recovery_active=False, height_ok=True):
+        ctx = Ctx(t_us, float(h), phase, bool(confirmed), bool(recovery_active), bool(height_ok))
         s.L.act_event(ctypes.byref(s.a), ctypes.byref(ctx), ev)
 
-    def step(s, t_us=0, h=0.0, phase=PHASE_GROUND, confirmed=False, recovery_active=False, maxn=6):
+    def step(s, t_us=0, h=0.0, phase=PHASE_GROUND, confirmed=False, recovery_active=False, height_ok=True, maxn=6):
         """Tick the session and return the list of due actions."""
-        ctx = Ctx(t_us, float(h), phase, bool(confirmed), bool(recovery_active))
+        ctx = Ctx(t_us, float(h), phase, bool(confirmed), bool(recovery_active), bool(height_ok))
         out = (Action * maxn)()
         n = s.L.act_step(ctypes.byref(s.a), ctypes.byref(ctx), out, maxn)
         return [Action(out[i].ch, out[i].is_backup) for i in range(n)]

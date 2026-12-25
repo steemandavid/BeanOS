@@ -10,6 +10,7 @@
 #include "bean_ota.h"
 #include "bean_servo.h"
 #include "bean_storage.h"
+#include "bean_telemetry.h"
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_check.h"
@@ -20,7 +21,7 @@
 #include "esp_timer.h"
 #include "flight_log.h"
 
-#define WEBUI_HTTPD_STACK  8192
+#define WEBUI_HTTPD_STACK  9216
 #define WEBUI_DL_CHUNK     2048
 #define WEBUI_MAX_LOG_NAME 32
 
@@ -32,6 +33,15 @@
 // N10: after this many wrong passwords in a row the login is closed for a while. It answers at once (429)
 #define WEBUI_LOGIN_ATTEMPTS 5
 #define WEBUI_LOGIN_LOCK_MS  30000
+
+// SAF-05: there is one server task, so every request that waits for data keeps a disarm waiting. Each read ends after
+// WEBUI_RECV_TIMEOUT_S without data, and a whole body has a limit too
+#define WEBUI_RECV_TIMEOUT_S 2
+#define WEBUI_BODY_MS        2000 // login and arm code: less than 256 bytes
+#define WEBUI_CONFIG_BODY_MS 5000 // at most 16 kB
+#define WEBUI_OTA_BODY_MS    180000 // a firmware image. Arming ends it earlier
+#define WEBUI_DRAIN_BYTES    16384 // a refused body up to this size is still read, so the browser sees the answer
+#define WEBUI_DRAIN_MS       500
 
 static const char *TAG = "BEAN_WEBUI_HTTP";
 
@@ -48,11 +58,78 @@ extern const uint8_t index_html_gz_end[] asm("_binary_index_html_gz_end");
 
 // The UI can also run from file:// during development and call this API
 // cross-origin, so the open /api responses carry the CORS header (see api.md). The answers of the
-// login, the arm code and a refused command do not. Only the functions that send an answer call this,
-// so the header is never sent twice (n6)
+// login, the arm code and a refused command use set_cors_private(). Only the functions that send an answer
+// call one of the two, so the header is never sent twice (n6)
 static void set_cors(httpd_req_t *req)
 {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+}
+
+// For the answers with a secret or a refusal. No "*": a page from elsewhere cannot read them. The ground station opened
+// as a file has the Origin "null" and may (B27). A secret still needs the login first
+static void set_cors_private(httpd_req_t *req)
+{
+    char origin[8];
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK && strcmp(origin, "null") == 0)
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "null");
+}
+
+// Of the request that is being handled. One server task, so one is enough
+static size_t body_received;
+static int64_t body_deadline_ms;
+
+static void set_body_limit(int64_t ms)
+{
+    body_deadline_ms = esp_timer_get_time() / 1000 + ms;
+}
+
+// Up to size bytes of the body. 0 or less: the end, a client that went away, or one that is too slow
+static int receive(httpd_req_t *req, char *data, size_t size)
+{
+    if (esp_timer_get_time() / 1000 >= body_deadline_ms)
+    {
+        ESP_LOGW(TAG, "%s: the body takes too long", req->uri);
+        return -1;
+    }
+    int n = httpd_req_recv(req, data, size);
+    if (n > 0)
+        body_received += (size_t)n;
+    return n;
+}
+
+// The whole body, which must fit in data
+static bool receive_all(httpd_req_t *req, char *data, int64_t limit_ms)
+{
+    set_body_limit(limit_ms);
+    while (body_received < req->content_len)
+    {
+        if (receive(req, data + body_received, req->content_len - body_received) <= 0)
+            return false;
+    }
+    return true;
+}
+
+// Every request comes through here, with its real handler in user_ctx. When a handler has answered without reading the
+// body (a refusal), the server would first read all of it, and nothing else could be done meanwhile: a refused firmware
+// upload blocked a disarm for its whole duration (SAF-05). A small rest is read, otherwise the connection is closed
+static esp_err_t dispatch(httpd_req_t *req)
+{
+    body_received = 0;
+    esp_err_t ret = ((esp_err_t(*)(httpd_req_t *))req->user_ctx)(req);
+    if (ret != ESP_OK || body_received >= req->content_len)
+        return ret;
+    if (req->content_len - body_received <= WEBUI_DRAIN_BYTES)
+    {
+        char rest[256];
+        set_body_limit(WEBUI_DRAIN_MS);
+        while (body_received < req->content_len)
+        {
+            if (receive(req, rest, sizeof(rest)) <= 0)
+                return ESP_FAIL;
+        }
+        return ESP_OK;
+    }
+    return ESP_FAIL; // closes the connection
 }
 
 static esp_err_t h_index(httpd_req_t *req)
@@ -85,8 +162,7 @@ static esp_err_t send_json_text(httpd_req_t *req, const char *json)
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
-// No CORS header: a page from elsewhere cannot read this answer. Takes over root
-static esp_err_t send_json_private(httpd_req_t *req, cJSON *root, bool readable)
+static esp_err_t send_json_as_is(httpd_req_t *req, cJSON *root, bool readable)
 {
     char *json = root == NULL ? NULL : (readable ? cJSON_Print(root) : cJSON_PrintUnformatted(root));
     cJSON_Delete(root);
@@ -98,11 +174,17 @@ static esp_err_t send_json_private(httpd_req_t *req, cJSON *root, bool readable)
     return ret;
 }
 
-// Takes over root. NULL or a full memory gives an error
+// Both take over root. NULL or a full memory gives an error
 static esp_err_t send_json(httpd_req_t *req, cJSON *root, bool readable)
 {
     set_cors(req);
-    return send_json_private(req, root, readable);
+    return send_json_as_is(req, root, readable);
+}
+
+static esp_err_t send_json_private(httpd_req_t *req, cJSON *root)
+{
+    set_cors_private(req);
+    return send_json_as_is(req, root, false);
 }
 
 static bool query_is(httpd_req_t *req, const char *key, const char *value)
@@ -141,7 +223,13 @@ static esp_err_t send_status_json(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "charging", (bits & BEAN_SYSTEM_BATTERY_CHARGING) != 0);
     cJSON_AddNumberToObject(root, "uptime_ms", (double)(esp_timer_get_time() / 1000));
     cJSON_AddStringToObject(root, "fw_version", esp_app_get_description()->version);
-    cJSON_AddBoolToObject(root, "ota_confirm_pending", bean_ota_confirm_pending()); // B32: after an OTA update, auto-arm stays off until the next config save
+    cJSON_AddBoolToObject(
+      root,
+      "ota_confirm_pending",
+      bean_ota_confirm_pending()); // B32: after an OTA update, auto-arm stays off until the next config save
+    char telemetry[96];
+    bean_telemetry_problem(telemetry, sizeof(telemetry));
+    cJSON_AddStringToObject(root, "telemetry_problem", telemetry);
     cJSON_AddStringToObject(root, "idf_version", esp_get_idf_version());
     cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
     return send_json(req, root, false);
@@ -160,7 +248,7 @@ static esp_err_t send_conflict(httpd_req_t *req, const char *text)
     return send_json_text(req, json);
 }
 
-// SAF-11 (FSD 485): a refusal. Without a CORS header, so only a page on this host can read it
+// SAF-11 (FSD 485): a refusal. Only a page on this host or one opened as a file can read it
 static esp_err_t send_privilege_error(httpd_req_t *req, int status, const char *text)
 {
     char json[160];
@@ -174,6 +262,7 @@ static esp_err_t send_privilege_error(httpd_req_t *req, int status, const char *
         st = "409 Conflict";
     else if (status == 429)
         st = "429 Too Many Requests";
+    set_cors_private(req);
     httpd_resp_set_status(req, st);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
@@ -245,16 +334,10 @@ static esp_err_t h_login(httpd_req_t *req)
     if (req->content_len == 0 || req->content_len > 255)
         return send_privilege_error(req, 400, "empty, or larger than 255 bytes");
     char body[256];
-    size_t received = 0;
-    while (received < req->content_len)
-    {
-        int ret = httpd_req_recv(req, body + received, req->content_len - received);
-        if (ret <= 0)
-            return ESP_FAIL;
-        received += ret;
-    }
-    body[received] = '\0';
-    cJSON *root    = cJSON_Parse(body);
+    if (!receive_all(req, body, WEBUI_BODY_MS))
+        return ESP_FAIL;
+    body[req->content_len] = '\0';
+    cJSON *root            = cJSON_Parse(body);
     if (root == NULL)
         return send_privilege_error(req, 400, "this is not a readable JSON body");
     bool ok         = false;
@@ -289,11 +372,9 @@ static esp_err_t h_login(httpd_req_t *req)
     ESP_LOGI(TAG, "Web login: new session issued");
 
     cJSON *out = cJSON_CreateObject();
-    if (out == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     cJSON_AddStringToObject(out, "session", g_session);
     cJSON_AddNumberToObject(out, "valid_ms", WEBUI_SESSION_TTL_MS);
-    return send_json_private(req, out, false);
+    return send_json_private(req, out);
 }
 
 // SAF-12 / SAF-09: read the optional {"code": N, "switch_confirmed": true} body once. The body
@@ -309,18 +390,12 @@ static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, boo
         return;
     }
     char body[256];
-    size_t received = 0;
-    while (received < req->content_len)
+    if (!receive_all(req, body, WEBUI_BODY_MS))
     {
-        int ret = httpd_req_recv(req, body + received, req->content_len - received);
-        if (ret <= 0)
-        {
-            return;
-        }
-        received += ret;
+        return;
     }
-    body[received] = '\0';
-    cJSON *root    = cJSON_Parse(body);
+    body[req->content_len] = '\0';
+    cJSON *root            = cJSON_Parse(body);
     if (root == NULL)
     {
         return;
@@ -397,12 +472,10 @@ static esp_err_t h_armcode(httpd_req_t *req)
     int64_t valid_ms = 0;
     bean_flight_arm_code_request(&code, &valid_ms);
     cJSON *root = cJSON_CreateObject();
-    if (root == NULL)
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     cJSON_AddNumberToObject(root, "code", code);
     cJSON_AddNumberToObject(root, "valid_ms", valid_ms);
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return send_json_private(req, root, false);
+    return send_json_private(req, root);
 }
 
 static bool on_ground(void)
@@ -555,18 +628,12 @@ static esp_err_t h_config_post(httpd_req_t *req)
     if (body == NULL)
         return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
 
-    size_t received = 0;
-    while (received < req->content_len)
+    if (!receive_all(req, body, WEBUI_CONFIG_BODY_MS))
     {
-        int ret = httpd_req_recv(req, body + received, req->content_len - received);
-        if (ret <= 0)
-        {
-            free(body);
-            return ESP_FAIL;
-        }
-        received += ret;
+        free(body);
+        return ESP_FAIL;
     }
-    cJSON *incoming = config_parse(body, received);
+    cJSON *incoming = config_parse(body, req->content_len);
     free(body);
     if (incoming == NULL)
         return send_error(req, HTTPD_400_BAD_REQUEST, "this is not a readable JSON file");
@@ -607,29 +674,36 @@ static void reboot_timer_cb(void *arg)
     esp_restart();
 }
 
+// Gives the answer time to leave first. The caller has blocked arming with bean_flight_hold_arming()
+static void restart_soon(void)
+{
+    const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_restart" };
+    esp_timer_handle_t timer;
+    if (esp_timer_create(&timer_args, &timer) != ESP_OK || esp_timer_start_once(timer, 500 * 1000) != ESP_OK)
+        esp_restart(); // arming is blocked, so it must happen
+}
+
 // Applies saved WiFi settings in the field without a power cycle
 static esp_err_t h_reboot(httpd_req_t *req)
 {
     // SAF-11 (FSD 485): a reboot is a command, so it needs a login (a foreign page may not reset the craft).
     if (!require_privilege(req))
         return ESP_OK;
-    if (!on_ground())
+    if (!bean_flight_hold_arming(true)) // an automatic arming must not come in between
         return send_conflict(req, "disarm first");
     ESP_LOGI(TAG, "Reboot requested via web UI");
     esp_err_t ret = send_json_text(req, "{\"rebooting\":true}");
-
-    // Give the response time to flush before restarting
-    const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_reboot" };
-    esp_timer_handle_t timer;
-    if (esp_timer_create(&timer_args, &timer) == ESP_OK)
-        esp_timer_start_once(timer, 500 * 1000);
+    restart_soon();
     return ret;
 }
 
 // V7 OTA (B31): POST /api/ota takes a signed app image, [image][64-byte ECDSA P-256 r||s signature],
 // and streams it into the inactive OTA slot. The signature is checked before anything becomes
-// bootable. Only before arming (the same lock as the settings), on a healthy battery.
+// bootable. Only before arming (the same lock as the settings), on a healthy battery. ?check=1 without a body only
+// tells whether an update is possible now: the page asks that first, because a refusal in the middle of an upload closes
+// the connection and the browser may not show the reason.
 #define OTA_MIN_BATTERY_MV 3700
+#define OTA_MAX_STALLS     10 // times WEBUI_RECV_TIMEOUT_S
 
 static esp_err_t h_ota_upload(httpd_req_t *req)
 {
@@ -640,11 +714,15 @@ static esp_err_t h_ota_upload(httpd_req_t *req)
         return send_conflict(req, CONFIG_LOCKED_TEXT);
     if (bean_battery_get_voltage_mv() < OTA_MIN_BATTERY_MV)
         return send_conflict(req, "battery too low for an update, charge above 3.7 V first");
+    // No check of the sensors and settings here (David, 2026-12-25): the new firmware tests them at its first start and
+    // goes back to this one when they fail (OTA-05)
+    if (query_is(req, "check", "1"))
+        return send_json_text(req, "{\"ready\":true}");
     if (req->content_len == 0 || req->content_len <= OTA_SIG_LEN)
         return send_error(req, HTTPD_400_BAD_REQUEST, "empty upload, or too small to hold a signature");
 
     bean_ota_upload_t *up = NULL;
-    esp_err_t err = bean_ota_upload_begin(&up, (size_t)req->content_len);
+    esp_err_t err         = bean_ota_upload_begin(&up, (size_t)req->content_len);
     if (err == ESP_ERR_NOT_FOUND)
         return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no free firmware slot");
     if (err == ESP_ERR_INVALID_SIZE)
@@ -653,13 +731,16 @@ static esp_err_t h_ota_upload(httpd_req_t *req)
         return send_error(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the update could not start");
 
     char chunk[WEBUI_DL_CHUNK];
-    size_t received = 0;
-    while (received < (size_t)req->content_len)
+    int stalls = 0;
+    set_body_limit(WEBUI_OTA_BODY_MS);
+    while (body_received < req->content_len)
     {
         // httpd_req_recv only clamps the length to the declared content length, not to
         // our buffer: ask for at most one chunk per call, never more (a 1 MB upload would
         // otherwise overflow this stack buffer and crash the craft mid-body).
-        int ret = httpd_req_recv(req, chunk, sizeof(chunk));
+        int ret = receive(req, chunk, sizeof(chunk));
+        if (ret == HTTPD_SOCK_ERR_TIMEOUT && ++stalls < OTA_MAX_STALLS && !config_locked())
+            continue; // a weak connection. On the ground nothing waits for this
         if (ret <= 0)
         {
             bean_ota_upload_abort(up);
@@ -669,11 +750,11 @@ static esp_err_t h_ota_upload(httpd_req_t *req)
         if (ferr != ESP_OK)
         {
             bean_ota_upload_abort(up);
-            return send_error(req, HTTPD_400_BAD_REQUEST,
-                             ferr == ESP_ERR_INVALID_ARG ? "this image is not an ESP32-S3 app image"
-                                                         : "the image could not be written");
+            return send_error(req,
+                              HTTPD_400_BAD_REQUEST,
+                              ferr == ESP_ERR_INVALID_ARG ? "this image is not an ESP32-S3 app image"
+                                                          : "the image could not be written");
         }
-        received += ret;
         // Again, because an arm can come while the body is received (n2, OTA-03)
         if (config_locked())
         {
@@ -682,8 +763,17 @@ static esp_err_t h_ota_upload(httpd_req_t *req)
         }
     }
 
+    // From here to the restart no arming, also not automatic: the device must not restart while armed (OTA-03)
+    if (!bean_flight_hold_arming(true) || config_locked())
+    {
+        bean_flight_hold_arming(false);
+        bean_ota_upload_abort(up);
+        return send_conflict(req, CONFIG_LOCKED_TEXT);
+    }
     esp_err_t ferr = bean_ota_upload_finish(up);
     bean_ota_upload_abort(up);
+    if (ferr != ESP_OK)
+        bean_flight_hold_arming(false);
     if (ferr == ESP_ERR_INVALID_ARG)
         return send_error(req, HTTPD_400_BAD_REQUEST, "the signature does not match the firmware key");
     if (ferr != ESP_OK)
@@ -691,12 +781,7 @@ static esp_err_t h_ota_upload(httpd_req_t *req)
 
     ESP_LOGI(TAG, "firmware update received (%d bytes), rebooting into it", req->content_len);
     esp_err_t ret = send_json_text(req, "{\"updated\":true,\"rebooting\":true}");
-
-    // Give the response time to flush before restarting
-    const esp_timer_create_args_t timer_args = { .callback = reboot_timer_cb, .name = "webui_ota" };
-    esp_timer_handle_t timer;
-    if (esp_timer_create(&timer_args, &timer) == ESP_OK)
-        esp_timer_start_once(timer, 500 * 1000);
+    restart_soon();
     return ret;
 }
 
@@ -909,6 +994,7 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
     config.max_uri_handlers  = 20;
     config.lru_purge_enable  = true;
     config.send_wait_timeout = 2; // s. A phone out of range must not hold up a disarm for long (S1)
+    config.recv_wait_timeout = WEBUI_RECV_TIMEOUT_S;
     config.uri_match_fn      = httpd_uri_match_wildcard; // exact URIs still match; needed for OPTIONS /api/*
 
     if (server != NULL)
@@ -938,7 +1024,12 @@ esp_err_t bean_webui_http_init(bean_context_t *ctx)
     };
     esp_err_t err = ESP_OK;
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]) && err == ESP_OK; i++)
-        err = httpd_register_uri_handler(server, &uris[i]);
+    {
+        httpd_uri_t uri = uris[i];
+        uri.user_ctx    = (void *)uri.handler;
+        uri.handler     = dispatch;
+        err             = httpd_register_uri_handler(server, &uri);
+    }
     if (err == ESP_OK)
         err = bean_webui_ws_register(server);
     if (err != ESP_OK)

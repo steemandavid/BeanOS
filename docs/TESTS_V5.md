@@ -46,6 +46,7 @@ Not tested yet, and why:
   happen.
 - **The code between the flight states and the act events** (`act_on_event`, `poll_actions` and the rest
   in `bean_flight.c`): device code. The PC tests feed the events as that code derives them.
+  Since 2026-12-25 `test_firmware.py` also flies this code itself on the PC.
 
 ## Start-up check on the device (2026-12-23)
 
@@ -62,8 +63,9 @@ Not tested: arming, any pyro output, a simulated flight, running on the battery.
 
 ## The bench simulation
 
-The simulation build gives a calculated rocket, so a whole flight runs over USB with no air. On USB the
-executor answers `USB` instead of driving a pin, and the simulation build cannot drive a pyro pin at all.
+The simulation build gives a calculated rocket, so a whole flight runs over USB with no air. The
+executor answers `USB` instead of driving a pin, on USB and on the battery: the simulation build cannot drive
+a pyro pin at all (until the review of 2026-12-25 it could on the battery).
 Set the functions in the act group (not in the old `flight.recovery` field, which no longer exists). The
 device must stand within 20 degrees of vertical to arm a pyro flight.
 
@@ -83,9 +85,7 @@ device must stand within 20 degrees of vertical to arm a pyro flight.
    letter per channel: S safe, A armed, F fired. Armed it reads `pyro=ASSS`; afterwards
    `pyro=FSFF`, because P1 has no function and is never armed.
 6. **Nothing on the ground (part 5, not run yet).** Fly any pyro flight. After the landing every channel is S again (`pyro=SSSS` after a disarm) and the log has no fire after the landing. The trigger `landing` cannot be set on a pyro channel: the page and the API refuse it (B26).
-   log has no fire for P2.
 7. **A free action alone is a pyro flight (B25, not run yet).** Only `p2 = free`. Arming is that of a pyro flight: it needs the arm code, it is refused more than 20 degrees from vertical, and the LED shows the pyro-armed signal. After arming `pyro=SSAS`. Fly: P2 fires at its trigger. Without the device upright, arming is refused.
-   (no arm code, no refusal for tilt), the page warns on saving, and P2 stays S: nothing is armed.
 8. **A back-up (ACT-10, not run yet).** `p0 = drogue`, `p1 = main`, `p2 = backup` of the drogue (the
    default), `p3 = backup` of the main. Arm, `s 75 1.6`, poll `?`. Expected: P0 at the top, P2 about 1 s
    after the P0 pulse started, P1 about 10 m around the set altitude, P3 about 1 s after the P1 pulse.
@@ -93,5 +93,5 @@ device must stand within 20 degrees of vertical to arm a pyro flight.
    ends. Afterwards `pyro=FFFF`. The page shows "P2: back-up of the drogue, 1 s later" and the same for
    P3 with the main. Setting a back-up of the main without a main channel is refused on saving.
 
-If no pyro channel has the `drogue` function, the flight arms as a logger and the pyros never arm. A
-`main` without a `drogue` is the same, because the main follows the drogue (FL-08).
+A `main` without a `drogue` arms as a pyro flight (B25) but never fires, because the main follows the drogue
+(FL-08). The page warns about it on saving and again before arming.

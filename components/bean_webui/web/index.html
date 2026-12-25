@@ -46,6 +46,7 @@ h2 { font-size: 1rem; color: var(--muted); text-transform: uppercase; letter-spa
 }
 .badge.armed { background: var(--armed); color: #fff; }
 .badge.safe { background: var(--safe); color: #fff; }
+.badge.unknown { border: 1px solid var(--armed); color: var(--armed); background: none; }
 .grid { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 10px 0; }
 .grid > span:nth-child(odd) { color: var(--muted); }
 .grid > span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
@@ -285,17 +286,19 @@ function fmtUptime(ms) {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
 }
 
+let configWarnings = ''; // shown again before arming pyros
 function applyStatus(st) {
   armed = st.armed;
   state = st.flight_state;
   ready = st.ready;
   needsReview = !!st.config_needs_review;
+  configWarnings = st.config_warnings || '';
   const badge = $('state-badge');
   badge.textContent = st.flight_state;
   badge.className = 'badge ' + (armed ? 'armed' : 'safe');
   updateArmButton();
   updateLogLinks();
-  const notes = [st.problems, st.config_warnings, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
+  const notes = [st.problems, st.config_warnings, st.telemetry_problem, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
   $('problems').textContent = notes.join('; ');
   $('problems').hidden = !notes.length;
   $('free').textContent = st.free_kb + ' kB';
@@ -348,15 +351,21 @@ function updateLogLinks() {
   for (const b of document.querySelectorAll('#log-table button.result')) b.disabled = !free;
 }
 
+let statusBusy = false;
 async function refreshStatus() {
-  if (!host) return;
+  if (!host || statusBusy) return;
+  statusBusy = true;
   try {
-    applyStatus(await (await fetch(api('/api/status'))).json());
+    applyStatus(await (await fetch(api('/api/status'), { signal: AbortSignal.timeout(3000) })).json());
   } catch (e) {
+    // The last state must not stay on the screen as if it were true: the device can be armed by now
+    $('state-badge').textContent = state ? 'unknown, last seen ' + state : 'unknown';
+    $('state-badge').className = 'badge unknown';
     // No arming without a fresh status, but Disarm must stay usable (SAF-05)
     ready = false;
     updateArmButton();
   }
+  statusBusy = false;
 }
 
 $('arm-btn').addEventListener('click', async () => {
@@ -442,7 +451,7 @@ async function askArmCode() {
 // SAF-09 (FSD 483): the operator confirms the mechanical safety switch is in place. Software or
 // WiFi alone is not enough, so arming the pyros needs this confirmation.
 function confirmSwitchPresent() {
-  return confirm('Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.');
+  return confirm((configWarnings ? 'Warning about the settings: ' + configWarnings + '\n\n' : '') + 'Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.');
 }
 
 /* ---------- SAF-11 (FSD 485): login for the commands that change the craft ---------- */
@@ -515,6 +524,7 @@ function connectWs() {
   ws.onclose = () => {
     ws = null;
     $('conn').classList.remove('live');
+    refreshStatus(); // shows at once when the device is gone
     setTimeout(connectWs, wsBackoff);
     wsBackoff = Math.min(wsBackoff * 2, 8000);
   };
@@ -899,6 +909,15 @@ $('ota-file').addEventListener('change', async () => {
   const prog = $('ota-progress');
   prog.textContent = 'uploading…';
   try {
+    // First without the file: a refusal in the middle of an upload closes the connection, and the reason is lost
+    const check = await privilegedFetch('/api/ota?check=1', { method: 'POST' });
+    if (!check) { prog.textContent = ''; return; }
+    if (!check.ok) {
+      const why = await check.json().catch(() => ({}));
+      prog.textContent = '';
+      alert(why.error || 'The device refused the update.');
+      return;
+    }
     // SAF-11 (FSD 485): an update is a command, so it needs a login.
     const res = await privilegedFetch('/api/ota', {
       method: 'POST',

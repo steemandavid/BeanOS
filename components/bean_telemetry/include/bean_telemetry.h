@@ -14,8 +14,11 @@ extern "C"
     // Call after bean_init(): the config tree, including telemetry.key, must exist by then.
     esp_err_t bean_telemetry_init(bean_context_t *ctx);
 
-    // True when telemetry.enabled is set. main.c uses this to keep the radio on in flight.
+    // True when telemetry.enabled was set at the start. main.c then keeps the radio for the frames in flight.
     bool bean_telemetry_enabled(void);
+
+    // What goes wrong with the telemetry, for the web page. Empty when all is well or telemetry is off.
+    void bean_telemetry_problem(char *text, size_t size);
 
 #ifdef __cplusplus
 }

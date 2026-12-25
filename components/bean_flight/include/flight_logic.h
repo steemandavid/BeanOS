@@ -54,6 +54,9 @@ extern "C"
         FLIGHT_EVENT_STATE, // state changed
         FLIGHT_EVENT_BURNOUT,
         FLIGHT_EVENT_RELIGHT,
+        // Only in the log: what became of a pyro request. from = channel, to = its function (act_fn_t),
+        // reason = pyro_reason_t
+        FLIGHT_EVENT_PYRO,
     } flight_event_type_t;
 
     // Everything needed to check a decision afterwards (FL-20)
@@ -135,6 +138,8 @@ extern "C"
         int n_up, n_pad_unsaturated, n_thrust;
         float thrust_speed; // speed gained during n_thrust
         bool thrust_seen; // pushed longer or harder than any knock
+        int n_push; // samples in a row with a push along the rocket, however small
+        bool push_seen; // B35: the accelerometer saw this launch too
         bool pad_saturated; // saturation that may belong to a launch being detected
         uint64_t reverse_us, resume_us;
         bool saturated, burnout, accel_unusable, inertial_ok;

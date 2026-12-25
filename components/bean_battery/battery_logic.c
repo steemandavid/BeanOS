@@ -67,6 +67,10 @@ int64_t battery_logic_step(battery_logic_t *logic,
             logic->state        = BATTERY_NORMAL;
             logic->below_low_ms = 0;
         }
+        else if (logic->state == BATTERY_NORMAL)
+        {
+            logic->below_low_ms = 0; // BAT-01: 5 s without interruption. Separate dips do not add up
+        }
     }
 
     if (logic->state == BATTERY_CRITICAL && logic->remaining_ms > 0 && !in_flight)

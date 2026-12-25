@@ -42,6 +42,7 @@
 #include "esp_now.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -73,9 +74,23 @@ static struct
     uint8_t first_sender[6];
     bool espnow_up;
     bool peer_up; // the sender peer is registered in the ESP-NOW list
-    // rx counters, written from the ESP-NOW task, read by 'stats'
+    // rx counters, written from the ESP-NOW task and print_task, read by 'stats'
     uint32_t rx_ok, rx_badlen, rx_badcrc, rx_filtered;
+    uint32_t rx_dropped; // the laptop did not read fast enough
+    uint32_t rx_open; // unencrypted, refused because a key is set
 } d;
+
+// The receive callback runs in the WiFi task, which must never wait. It only puts the frame here; print_task does the
+// rest, so a slow or closed serial port costs frames at most, not the radio
+typedef struct
+{
+    uint8_t src[6];
+    bool broadcast;
+    uint8_t frame[TEL_FRAME_LEN];
+} received_t;
+
+#define QUEUE_FRAMES 32 // more than 3 s at the highest rate
+static QueueHandle_t frames;
 
 static SemaphoreHandle_t out_mutex;
 
@@ -93,7 +108,7 @@ static void put_hex(char *p, const uint8_t *data, size_t len)
 }
 
 // One line per good frame, built in one buffer and written with one fwrite so
-// two tasks never interleave mid-line (the ESP-NOW task prints, 'stats' too).
+// two tasks never interleave mid-line (print_task prints, 'stats' too).
 static void emit_line(const uint8_t *src, const uint8_t *frame)
 {
     char buf[96];
@@ -151,7 +166,26 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
         d.rx_badcrc++;
         return;
     }
-    const uint8_t *src = info->src_addr;
+    received_t r;
+    memcpy(r.src, info->src_addr, sizeof(r.src));
+    memcpy(r.frame, data, sizeof(r.frame));
+    r.broadcast = (info->des_addr[0] & 1) != 0;
+    if (xQueueSend(frames, &r, 0) != pdTRUE)
+        d.rx_dropped++;
+}
+
+static void handle_frame(const received_t *r)
+{
+    const uint8_t *src = r->src;
+
+    // ESP-NOW cannot encrypt a broadcast (B29). With a key set, an open frame can come from anyone
+    if (d.have_lmk && r->broadcast)
+    {
+        if (d.rx_open++ % 50 == 0)
+            emit_info("# ! open frame refused: a key is set here, but the sender does not encrypt (telemetry.key and "
+                      "telemetry.dongle_mac on the craft)\n");
+        return;
+    }
 
     if (d.filter == FILTER_FIXED)
     {
@@ -167,7 +201,7 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
         {
             memcpy(d.first_sender, src, 6);
             d.first_sender_seen = true;
-            emit_mac("# locked onto sender", d.first_sender);
+            emit_mac("locked onto sender", d.first_sender);
         }
         else if (memcmp(src, d.first_sender, 6) != 0)
         {
@@ -181,12 +215,20 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
         {
             memcpy(d.first_sender, src, 6);
             d.first_sender_seen = true;
-            emit_mac("# first sender (filter none, all senders pass)", d.first_sender);
+            emit_mac("first sender (filter none, all senders pass)", d.first_sender);
         }
     }
 
     d.rx_ok++;
-    emit_line(src, data);
+    emit_line(src, r->frame);
+}
+
+static void print_task(void *arg)
+{
+    received_t r;
+    while (1)
+        if (xQueueReceive(frames, &r, portMAX_DELAY) == pdTRUE)
+            handle_frame(&r);
 }
 
 // The sender peer: ESP-NOW decrypts an incoming frame only when the sender's
@@ -380,18 +422,20 @@ static void cmd_mac(const char *arg)
     refresh_peer();
     nvs_save();
     if (d.filter == FILTER_FIXED)
-        emit_mac("# ok, sender filter fixed on", d.filter_mac);
+        emit_mac("ok, sender filter fixed on", d.filter_mac);
     else
         emit_info("# ok, sender filter %s\n", d.filter == FILTER_AUTO ? "auto" : "none");
 }
 
 static void cmd_stats(void)
 {
-    emit_info("# rx ok %lu, bad length %lu, bad crc %lu, filtered %lu\n",
+    emit_info("# rx ok %lu, bad length %lu, bad crc %lu, filtered %lu, dropped %lu, open refused %lu\n",
               (unsigned long)d.rx_ok,
               (unsigned long)d.rx_badlen,
               (unsigned long)d.rx_badcrc,
-              (unsigned long)d.rx_filtered);
+              (unsigned long)d.rx_filtered,
+              (unsigned long)d.rx_dropped,
+              (unsigned long)d.rx_open);
     emit_info("# channel %d, key %s, sender filter %s\n",
               d.channel,
               d.key[0] ? "set" : "none",
@@ -399,9 +443,9 @@ static void cmd_stats(void)
               : d.filter == FILTER_AUTO ? "auto"
                                         : "none");
     if (d.filter == FILTER_FIXED)
-        emit_mac("# fixed sender", d.filter_mac);
+        emit_mac("fixed sender", d.filter_mac);
     if (d.first_sender_seen)
-        emit_mac("# first sender seen", d.first_sender);
+        emit_mac("first sender seen", d.first_sender);
 }
 
 static void handle_line(char *line)
@@ -474,6 +518,10 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_channel(d.channel, WIFI_SECOND_CHAN_NONE));
 
+    frames = xQueueCreate(QUEUE_FRAMES, sizeof(received_t));
+    if (frames == NULL || xTaskCreate(print_task, "print", 4096, NULL, 5, NULL) != pdPASS)
+        ESP_ERROR_CHECK(ESP_ERR_NO_MEM); // useless without it: restart
+
     ESP_ERROR_CHECK(esp_now_init());
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_recv));
     d.espnow_up = true;
@@ -488,14 +536,33 @@ void app_main(void)
                                         : "none");
     emit_info("# type help for commands\n");
 
+    // Character by character: the console returns what has been typed so far, which can be half a command
     char line[128];
+    size_t used   = 0;
+    bool too_long = false;
     for (;;)
     {
-        if (fgets(line, sizeof(line), stdin) == NULL)
+        int c = getchar();
+        if (c == EOF)
         {
-            vTaskDelay(pdMS_TO_TICKS(100)); // console closed or EOF: wait, keep receiving
+            clearerr(stdin);
+            vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        handle_line(line);
+        if (c != '\n' && c != '\r')
+        {
+            if (used < sizeof(line) - 1)
+                line[used++] = (char)c;
+            else
+                too_long = true;
+            continue;
+        }
+        line[used] = '\0';
+        if (too_long)
+            emit_info("# ? line too long, nothing changed\n");
+        else
+            handle_line(line);
+        used     = 0;
+        too_long = false;
     }
 }

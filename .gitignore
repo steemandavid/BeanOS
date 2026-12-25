@@ -12,3 +12,4 @@ dongle/build_s3/
 dongle/build_c3/
 dongle/sdkconfig
 dongle/sdkconfig.old
+sdkconfig.old

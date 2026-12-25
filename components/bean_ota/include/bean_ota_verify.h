@@ -15,13 +15,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define OTA_SIG_LEN            64     /* raw ECDSA P-256 signature: r (32) || s (32) */
-#define OTA_IMG_MAGIC          0xE9   /* esp_image_header_t.magic, at offset 0 */
-#define OTA_CHIP_ID_ESP32S3    0x0009 /* esp_chip_id_t, 2 bytes little endian at offset 12 */
+#define OTA_SIG_LEN         64 /* raw ECDSA P-256 signature: r (32) || s (32) */
+#define OTA_IMG_MAGIC       0xE9 /* esp_image_header_t.magic, at offset 0 */
+#define OTA_CHIP_ID_ESP32S3 0x0009 /* esp_chip_id_t, 2 bytes little endian at offset 12 */
 
-#define OTA_OK                0
-#define OTA_ERR_SHORT        (-1)  /* the upload ended before the 64 signature bytes */
-#define OTA_ERR_HEADER       (-2)  /* the image header is not an ESP32-S3 app image */
+#define OTA_OK         0
+#define OTA_ERR_SHORT  (-1) /* the upload ended before the 64 signature bytes */
+#define OTA_ERR_HEADER (-2) /* the image header is not an ESP32-S3 app image */
 
 /* Splits an upload stream into the image bytes (handed to commit in order) and
  * the trailing 64-byte signature. */
@@ -29,7 +29,7 @@ typedef struct
 {
     uint8_t tail[OTA_SIG_LEN]; /* rolling window: the last OTA_SIG_LEN bytes seen */
     size_t tail_len;
-    uint8_t head[16];          /* the first bytes of the stream, for the header check */
+    uint8_t head[16]; /* the first bytes of the stream, for the header check */
     size_t head_len;
     bool head_checked;
     uint64_t total;

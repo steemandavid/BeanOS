@@ -215,18 +215,37 @@ static const rule_t *find_rule(const char *path)
     return NULL;
 }
 
-// CFG-03. "act" is the whole group: its values are lost when it is not a group. The trigger of a pyro
-// channel decides when a free action fires, so a repaired value needs the same review as a repaired function
+// CFG-03: the settings that decide whether, when and on which channel a charge fires. "flight" and "act" are the whole
+// groups: their values are lost when they are not a group. The last three names are from version 3
 static bool decides_pyros(const char *path)
 {
-    return strcmp(path, "act") == 0 || strcmp(path, "act.p0.function") == 0 || strcmp(path, "act.p1.function") == 0 ||
-           strcmp(path, "act.p2.function") == 0 || strcmp(path, "act.p3.function") == 0 ||
-           strcmp(path, "act.s0.function") == 0 || strcmp(path, "act.s1.function") == 0 ||
-           strcmp(path, "act.p0.trigger") == 0 || strcmp(path, "act.p1.trigger") == 0 ||
-           strcmp(path, "act.p2.trigger") == 0 || strcmp(path, "act.p3.trigger") == 0 ||
-           strcmp(path, "act.p0.backup_of") == 0 || strcmp(path, "act.p1.backup_of") == 0 ||
-           strcmp(path, "act.p2.backup_of") == 0 || strcmp(path, "act.p3.backup_of") == 0 ||
-           strcmp(path, "flight.main_altitude_m") == 0;
+    static const char *const names[] = { "act",
+                                         "flight",
+                                         "flight.main_altitude_m",
+                                         "flight.pulse_ms",
+                                         "flight.apogee_lock_s",
+                                         "flight.apogee_delay_s",
+                                         "flight.fl17",
+                                         "flight.recovery",
+                                         "flight.apogee_channel",
+                                         "flight.main_channel" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if (strcmp(path, names[i]) == 0)
+        {
+            return true;
+        }
+    }
+    return strncmp(path, "act.", 4) == 0;
+}
+
+// CFG-03: a name that is not known in a file at the start. In a file of this version it is a typing mistake, so what
+// the user meant is lost: "Act", "act.P0" or "flight.main_altitude" would silently give a flight without that parachute.
+// An older file may hold names that no longer exist
+static bool unknown_needs_review(int version, const char *path)
+{
+    return strncmp(path, "act.", 4) == 0 ||
+           (version >= CONFIG_VERSION && (strchr(path, '.') == NULL || strncmp(path, "flight.", 7) == 0));
 }
 
 static void add_error(work_t *w, const char *path, const char *text)
@@ -529,6 +548,7 @@ static void apply_object(work_t *w, const cJSON *root, const cJSON *incoming)
             }
             else
             {
+                w->out->review |= unknown_needs_review(w->version, w->path);
                 add_note(w, w->path, "is not used and was left out");
             }
         }
@@ -580,6 +600,7 @@ static void check_together(work_t *w)
     static const char *channels[] = { "p0", "p1", "p2", "p3", "s0", "s1" };
     cJSON *p                      = (cJSON *)config_find(w->out->config, arm_pyros);
     int drogue = 0, main_par = 0, backup = 0;
+    int free_pyro           = 0; // free actions on P0..P3: a pyro flight too (B25)
     int backup_of_main[6]   = { 0 }; // the channels that are a back-up of the main parachute (ACT-10)
     int backup_of_drogue[6] = { 0 }; // the channels that are a back-up of the drogue parachute (ACT-10)
     for (size_t i = 0; i < 6; i++)
@@ -600,6 +621,7 @@ static void check_together(work_t *w)
             backup_of_main[i]   = is_string && strcmp(of->valuestring, "main") == 0;
             backup_of_drogue[i] = is_string && strcmp(of->valuestring, "drogue") == 0;
         }
+        free_pyro += i < 4 && strcmp(fn->valuestring, "free") == 0;
         if (strcmp(fn->valuestring, "drogue") == 0)
         {
             drogue++;
@@ -613,9 +635,9 @@ static void check_together(work_t *w)
             backup++;
         }
     }
-    if (p != NULL && cJSON_IsTrue(p) && drogue == 0 && main_par == 0)
+    if (p != NULL && cJSON_IsTrue(p) && drogue == 0 && main_par == 0 && free_pyro == 0)
     {
-        add_error(w, arm_pyros, "needs at least one drogue or main function");
+        add_error(w, arm_pyros, "needs at least one drogue, main or free pyro function");
         if (w->fix)
         {
             set_value(w, p, config_find(w->defaults, arm_pyros));
@@ -641,13 +663,29 @@ static void check_together(work_t *w)
     }
 
     // ACT-08: allowed combinations that warn in plain language, never errors
-    if (drogue >= 2 && backup == 0)
+    if (drogue >= 2)
     {
-        add_warning(w, "more than one drogue without a back-up function");
+        add_warning(w, "more than one drogue: only the first channel fires, make the other a back-up");
     }
-    if (main_par >= 2 && backup == 0)
+    if (main_par >= 2)
     {
-        add_warning(w, "more than one main parachute without a back-up function");
+        add_warning(w, "more than one main parachute: only the first channel fires, make the other a back-up");
+    }
+    for (size_t i = 0; i < 4; i++)
+    { // B36: such an action would never fire
+        char path[96];
+        snprintf(path, sizeof(path), "act.%s.function", channels[i]);
+        const cJSON *fn = config_find(w->out->config, path);
+        snprintf(path, sizeof(path), "act.%s.trigger", channels[i]);
+        const cJSON *trigger = config_find(w->out->config, path);
+        snprintf(path, sizeof(path), "act.%s.min_altitude_m", channels[i]);
+        const cJSON *height = config_find(w->out->config, path);
+        if (cJSON_IsString(fn) && strcmp(fn->valuestring, "free") == 0 && cJSON_IsString(trigger) &&
+            strcmp(trigger->valuestring, "altitude_down") == 0 && cJSON_IsNumber(height) && height->valuedouble <= 15)
+        {
+            add_warning(w, "a free pyro action never fires below 15 m during the descent");
+            break;
+        }
     }
     if (backup > 0 && drogue == 0 && main_par == 0)
     {
@@ -786,13 +824,20 @@ static void set_channel_function(cJSON *incoming, const char *channel, const cha
     }
 }
 
-static int channel_number(const cJSON *flight, const char *name, int default_channel)
+// A channel that is present but wrong is an error, never a silent other channel: the charge is wired somewhere
+static int channel_number(work_t *w, const cJSON *flight, const char *name, int default_channel)
 {
     const cJSON *ch = cJSON_GetObjectItemCaseSensitive(flight, name);
-    if (ch == NULL || !cJSON_IsNumber(ch) || ch->valuedouble != floor(ch->valuedouble) || ch->valueint < 0 ||
-        ch->valueint > 3)
+    if (ch == NULL)
     {
         return default_channel;
+    }
+    if (!cJSON_IsNumber(ch) || ch->valuedouble != floor(ch->valuedouble) || ch->valueint < 0 || ch->valueint > 3)
+    {
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "flight.%s", name);
+        add_error(w, path, "must be a whole number from 0 to 3");
+        return -1;
     }
     return ch->valueint;
 }
@@ -805,19 +850,39 @@ static void convert_old(work_t *w, cJSON *incoming)
     {
         return;
     }
-    char channel[8];
+    // The old file describes all parachutes, so nothing of the current channel functions may stay (CFG-13)
+    static const char *const channels[] = { "p0", "p1", "p2", "p3" };
+    for (int i = 0; i < 4; i++)
+    {
+        set_channel_function(incoming, channels[i], "off");
+    }
     const cJSON *mode = cJSON_GetObjectItemCaseSensitive(flight, "recovery");
+    int drogue = -1, main_par = -1;
     if (cJSON_IsString(mode) && strcmp(mode->valuestring, "single") == 0)
     {
-        snprintf(channel, sizeof(channel), "p%d", channel_number(flight, "apogee_channel", 0));
-        set_channel_function(incoming, channel, "drogue");
+        drogue = channel_number(w, flight, "apogee_channel", 0);
     }
     else if (cJSON_IsString(mode) && strcmp(mode->valuestring, "dual") == 0)
     {
-        snprintf(channel, sizeof(channel), "p%d", channel_number(flight, "apogee_channel", 0));
-        set_channel_function(incoming, channel, "drogue");
-        snprintf(channel, sizeof(channel), "p%d", channel_number(flight, "main_channel", 1));
-        set_channel_function(incoming, channel, "main");
+        drogue   = channel_number(w, flight, "apogee_channel", 0);
+        main_par = channel_number(w, flight, "main_channel", 1);
+        if (drogue >= 0 && drogue == main_par)
+        {
+            add_error(w, "flight.main_channel", "must differ from apogee_channel");
+            main_par = -1;
+        }
+    }
+    else if (!cJSON_IsString(mode) || strcmp(mode->valuestring, "logger") != 0)
+    {
+        add_error(w, "flight.recovery", "must be one of logger, single, dual");
+    }
+    if (drogue >= 0)
+    {
+        set_channel_function(incoming, channels[drogue], "drogue");
+    }
+    if (main_par >= 0)
+    {
+        set_channel_function(incoming, channels[main_par], "main");
     }
     add_note(w, "flight.recovery", "is now a function per channel in the act group");
     cJSON_DeleteItemFromObjectCaseSensitive(flight, "recovery");

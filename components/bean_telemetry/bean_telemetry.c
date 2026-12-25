@@ -9,8 +9,16 @@
 // bean_webui_init has run, which is exactly how the V6 boot loop happened).
 //
 // Send window: state != PRELAUNCH. Frames flow from ARMED through LANDED. The transition back
-// to PRELAUNCH (a disarm) sends one final frame carrying the DISARMED event bit, then the
-// window closes and the interface channel is restored to what it was.
+// to PRELAUNCH (a disarm) sends one final frame carrying the DISARMED event bit.
+//
+// Channel (B30): one radio cannot be on two channels. On the ground the access point runs on
+// telemetry.channel too (bean_webui_wifi.c), so nothing has to change when the craft is armed.
+// While the craft has joined another network, the frames follow the channel of that network. In
+// flight the main loop switches the access point and that connection off. keep_channel() looks
+// every second and moves to telemetry.channel as soon as nobody is connected any more.
+//
+// Interface: always the station side, so the sender address stays the same during the flight. The
+// web UI keeps that side on in every WiFi mode when telemetry is on.
 //
 // Encryption (TEL-08, B29): lmk = SHA-256(telemetry.key)[0:16] with tel_sha256.c, the same
 // file the dongle uses, so both sides derive the same key. ESP-NOW only encrypts unicast
@@ -30,6 +38,7 @@
 #include "esp_log.h"
 #include "esp_now.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -57,17 +66,25 @@ typedef struct
     uint8_t peer_addr[6]; // where tick() sends: broadcast, or the dongle MAC (B29)
     bool enc_warning; // key set without a valid dongle_mac: frames go out open (B29)
     uint8_t channel; // telemetry.channel, read once at startup (restart = true)
-    uint8_t saved_channel;
-    bool saved_channel_valid;
+    bool enabled; // telemetry.enabled at startup (restart = true)
     bool window_open;
     uint16_t seq;
-    uint8_t prev_state; // flight state of the previous tick
-    float prev_vz; // m/s of the previous tick, for the apogee crossing
-    bool have_prev;
+    int prev_state; // flight state of the previous tick, -1 before the first one
     uint16_t latch; // sticky event bits since the window opened
+    int rejected; // frames in a row that ESP-NOW did not take
+    int64_t channel_check_ms, warned_ms;
 } tel_state_t;
 
-static tel_state_t tel;
+static tel_state_t tel = { .prev_state = -1 };
+
+// For the status on the web page. Written by the telemetry task and the ESP-NOW callback
+static volatile uint8_t other_channel; // sending here instead of on telemetry.channel, 0 = on the right one
+static volatile bool send_failing;
+static volatile int unanswered; // encrypted frames in a row that the dongle did not confirm
+
+_Static_assert(TEL_STATE_LAUNCH == (int)FLIGHT_STATE_LAUNCH && TEL_STATE_DESCENT == (int)FLIGHT_STATE_DESCENT &&
+                 TEL_STATE_LANDED == (int)FLIGHT_STATE_LANDED,
+               "the flight states over the air");
 
 // Set by the first WIFI_EVENT: proves the WiFi driver is initialized and started, so
 // esp_now_init may run. Written from the event loop task, read by tel_task.
@@ -85,8 +102,11 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 static void on_send(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
     (void)info;
-    if (status != ESP_NOW_SEND_SUCCESS)
-        ESP_LOGD(TAG, "ESP-NOW send failed");
+    // Only an addressed frame is confirmed, so this says something about the dongle, not about a broadcast
+    if (status == ESP_NOW_SEND_SUCCESS)
+        unanswered = 0;
+    else if (unanswered < 1000)
+        unanswered++;
 }
 
 static int16_t clamp_i16(float v)
@@ -126,6 +146,7 @@ static esp_err_t radio_up_self(void)
         ESP_LOGE(TAG, "wifi init failed: %s", esp_err_to_name(err));
         return err;
     }
+    esp_wifi_set_storage(WIFI_STORAGE_RAM); // no network from an older configuration
     err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err != ESP_OK)
     {
@@ -142,6 +163,16 @@ static esp_err_t radio_up_self(void)
     return ESP_OK;
 }
 
+static void warn(const char *text)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    if (tel.warned_ms == 0 || now - tel.warned_ms > 10000)
+    {
+        tel.warned_ms = now;
+        ESP_LOGW(TAG, "%s", text);
+    }
+}
+
 // The peer for the current key and MAC: encrypt when the key is set, lmk = SHA-256(key)[0:16],
 // address = tel.peer_addr (the dongle MAC with a key, broadcast without, B29)
 static void apply_peer(void)
@@ -153,8 +184,11 @@ static void apply_peer(void)
     peer.ifidx   = WIFI_IF_STA;
     peer.encrypt = tel.encrypt;
     if (esp_now_add_peer(&peer) != ESP_OK)
-        ESP_LOGW(TAG, "could not add the %s peer", tel.encrypt ? "encrypted unicast" : "broadcast");
-    else if (tel.encrypt)
+    {
+        warn("could not add the ESP-NOW peer");
+        return; // check_peer() tries again at the next tick
+    }
+    if (peer.encrypt)
         ESP_LOGI(TAG,
                  "encrypted unicast peer %02X:%02X:%02X:%02X:%02X:%02X",
                  tel.peer_addr[0],
@@ -173,15 +207,8 @@ static void apply_peer(void)
 // build honest.
 static void check_peer(void)
 {
-    char key[sizeof(tel.key)] = { 0 };
-    char mac[sizeof(tel.mac)] = { 0 };
-    const cJSON *cfg          = config_store_get();
-    const cJSON *node         = config_find(cfg, "telemetry.key");
-    if (cJSON_IsString(node))
-        snprintf(key, sizeof(key), "%s", node->valuestring);
-    const cJSON *mnode = config_find(cfg, "telemetry.dongle_mac");
-    if (cJSON_IsString(mnode))
-        snprintf(mac, sizeof(mac), "%s", mnode->valuestring);
+    config_live_t live = config_store_live();
+    const char *key = live.tel_key, *mac = live.tel_mac;
     if (strcmp(key, tel.key) == 0 && strcmp(mac, tel.mac) == 0 && (!tel.espnow_up || tel.peer_applied))
         return;
     uint8_t old_addr[6];
@@ -212,6 +239,7 @@ static void check_peer(void)
             // Key set without a valid telemetry.dongle_mac: ESP-NOW cannot encrypt broadcast,
             // so the frames go out open and the CONFIG_WARNING flag says so (TEL-08, B29)
             memcpy(tel.peer_addr, BROADCAST, sizeof(tel.peer_addr));
+            tel.encrypt = false; // ESP-NOW refuses an encrypted broadcast peer
             if (!tel.enc_warning)
                 ESP_LOGW(TAG, "telemetry.key set without a valid telemetry.dongle_mac: frames go out unencrypted");
             tel.enc_warning = true;
@@ -227,32 +255,32 @@ static void check_peer(void)
     }
 }
 
-static void window_open(void)
+// B30. Tried until it succeeds: right after the access point is switched off it can still fail
+static void keep_channel(void)
 {
-    if (tel.window_open)
+    int64_t now = esp_timer_get_time() / 1000;
+    if (now - tel.channel_check_ms < 1000)
         return;
+    tel.channel_check_ms      = now;
     uint8_t primary           = 0;
     wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
-    if (esp_wifi_get_channel(&primary, &second) == ESP_OK)
-    {
-        tel.saved_channel       = primary;
-        tel.saved_channel_valid = true;
-    }
-    if (tel.channel > 0 && esp_wifi_set_channel(tel.channel, WIFI_SECOND_CHAN_NONE) != ESP_OK)
-        ESP_LOGW(TAG, "could not move to telemetry channel %d", tel.channel);
-    tel.window_open = true;
-    tel.latch       = 0;
-}
-
-static void window_close(void)
-{
-    if (!tel.window_open)
+    if (esp_wifi_get_channel(&primary, &second) != ESP_OK)
         return;
-    if (tel.saved_channel_valid)
-        esp_wifi_set_channel(tel.saved_channel, WIFI_SECOND_CHAN_NONE);
-    tel.window_open         = false;
-    tel.saved_channel_valid = false;
-    tel.latch               = 0;
+    if (primary != tel.channel)
+    {
+        // ESP-IDF does not allow it with a phone on the access point, or while joined to a network
+        wifi_ap_record_t network;
+        wifi_sta_list_t phones = { 0 };
+        wifi_mode_t mode       = WIFI_MODE_NULL;
+        esp_wifi_get_mode(&mode);
+        bool joined = esp_wifi_sta_get_ap_info(&network) == ESP_OK;
+        bool phone  = mode == WIFI_MODE_APSTA && esp_wifi_ap_get_sta_list(&phones) == ESP_OK && phones.num > 0;
+        if (!joined && !phone && esp_wifi_set_channel(tel.channel, WIFI_SECOND_CHAN_NONE) == ESP_OK)
+            esp_wifi_get_channel(&primary, &second);
+    }
+    other_channel = primary != tel.channel ? primary : 0;
+    if (other_channel != 0)
+        warn("not on the telemetry channel yet: another WiFi connection is in use");
 }
 
 static void tick(void)
@@ -261,36 +289,24 @@ static void tick(void)
     bean_flight_get_status(&st);
     uint8_t state = (uint8_t)st.state;
 
-    if (state != FLIGHT_STATE_PRELAUNCH)
-        window_open();
-
-    // Event bits. The state thresholds are monotonic in the enum order; the apogee crossing
-    // adds the moment the velocity goes from climbing to not climbing, in case a frame was
-    // missed or the task started mid-flight. DISARMED only on the way back to PRELAUNCH.
-    uint16_t ev = 0;
-    if (state >= FLIGHT_STATE_LAUNCH)
-        ev |= TEL_EVENT_LAUNCH;
-    if (state >= FLIGHT_STATE_DROGUE)
-        ev |= TEL_EVENT_DROGUE | TEL_EVENT_APOGEE;
-    if (state >= FLIGHT_STATE_MAIN)
-        ev |= TEL_EVENT_MAIN;
-    if (state >= FLIGHT_STATE_LANDED)
-        ev |= TEL_EVENT_LANDED;
-    if (state >= FLIGHT_STATE_LAUNCH && tel.have_prev && tel.prev_vz > 0.0f && st.velocity <= 0.0f)
-        ev |= TEL_EVENT_APOGEE;
-    if (tel.have_prev && tel.prev_state != FLIGHT_STATE_PRELAUNCH && state == FLIGHT_STATE_PRELAUNCH)
-        ev |= TEL_EVENT_DISARMED;
-    // Back-up fires (ACT-04): live config, the act functions can change between flights
-    const cJSON *cfg = config_store_get();
-    for (int i = 0; i < PYRO_CHANNELS; i++)
+    if (state != FLIGHT_STATE_PRELAUNCH && !tel.window_open)
     {
-        char path[20];
-        snprintf(path, sizeof(path), "act.p%d.function", i);
-        const cJSON *fn = config_find(cfg, path);
-        if (cJSON_IsString(fn) && strcmp(fn->valuestring, "backup") == 0 &&
-            bean_pyro_channel_state(i) == PYRO_STATE_FIRED)
-            ev |= TEL_EVENT_BACKUP;
+        tel.window_open = true;
+        tel.latch       = 0;
     }
+
+    config_live_t live = config_store_live(); // the functions of the channels can change between flights
+    uint8_t fired      = 0;
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+        if (bean_pyro_channel_state(i) == PYRO_STATE_FIRED)
+            fired |= (uint8_t)(1u << i);
+    tel_moment_t moment = { .previous = tel.prev_state,
+                            .state    = state,
+                            .fired    = fired,
+                            .drogue   = live.drogue_channels,
+                            .main     = live.main_channels,
+                            .backup   = live.backup_channels };
+    uint16_t ev         = tel_events(&moment);
     tel.latch |= ev;
 
     // Flags
@@ -309,10 +325,7 @@ static void tick(void)
         flags |= TEL_FLAG_CONFIG_WARNING;
 
     // Channel map
-    uint8_t ch = 0;
-    for (int i = 0; i < PYRO_CHANNELS; i++)
-        if (bean_pyro_channel_state(i) == PYRO_STATE_FIRED)
-            ch |= (uint8_t)(TEL_CH_P0_FIRED << i);
+    uint8_t ch = fired; // TEL_CH_P0_FIRED to TEL_CH_P3_FIRED are bits 0 to 3
     if (bean_servo_has_moved(0))
         ch |= TEL_CH_S0_MOVED;
     if (bean_servo_has_moved(1))
@@ -340,17 +353,20 @@ static void tick(void)
     {
         uint8_t frame[TEL_FRAME_LEN];
         tel_build_frame(&f, frame);
-        if (tel.espnow_up && esp_now_send(tel.peer_addr, frame, TEL_FRAME_LEN) != ESP_OK)
-            ESP_LOGD(TAG, "ESP-NOW send rejected");
+        esp_err_t err = esp_now_send(tel.peer_addr, frame, TEL_FRAME_LEN);
+        tel.rejected  = err == ESP_OK ? 0 : tel.rejected + 1;
+        send_failing  = tel.rejected >= 3;
+        if (send_failing)
+        {
+            char text[64];
+            snprintf(text, sizeof(text), "frames are not sent: %s", esp_err_to_name(err));
+            warn(text);
+        }
     }
 
     tel.prev_state = state;
-    tel.prev_vz    = st.velocity;
-    tel.have_prev  = true;
-
-    // The disarm frame went out: close the window and start over for the next flight
-    if (state == FLIGHT_STATE_PRELAUNCH && (tel.latch & TEL_EVENT_DISARMED) != 0)
-        window_close();
+    if (state == FLIGHT_STATE_PRELAUNCH)
+        tel.window_open = false;
 }
 
 static void tel_task(void *arg)
@@ -401,6 +417,7 @@ static void tel_task(void *arg)
         else
         {
             check_peer();
+            keep_channel();
             tick();
         }
         vTaskDelay(pdMS_TO_TICKS(1000 / hz));
@@ -409,8 +426,22 @@ static void tel_task(void *arg)
 
 bool bean_telemetry_enabled(void)
 {
-    const cJSON *node = config_find(config_store_get(), "telemetry.enabled");
-    return cJSON_IsTrue(node);
+    return tel.enabled;
+}
+
+void bean_telemetry_problem(char *text, size_t size)
+{
+    text[0] = '\0';
+    if (!tel.enabled)
+        return;
+    if (!tel.espnow_up)
+        snprintf(text, size, "telemetry: the radio does not work yet");
+    else if (send_failing)
+        snprintf(text, size, "telemetry: the frames are not sent");
+    else if (other_channel != 0)
+        snprintf(text, size, "telemetry: on channel %d, not %d, because of a WiFi network", other_channel, tel.channel);
+    else if (tel.encrypt && unanswered >= 20)
+        snprintf(text, size, "telemetry: no answer from the dongle");
 }
 
 esp_err_t bean_telemetry_init(bean_context_t *ctx)
@@ -429,7 +460,9 @@ esp_err_t bean_telemetry_init(bean_context_t *ctx)
     if (tel.channel < 1 || tel.channel > 13)
         tel.channel = 1;
 
-    if (!bean_telemetry_enabled())
+    // The web server does not run yet, so nobody replaces the settings during this
+    tel.enabled = cJSON_IsTrue(config_find(config, "telemetry.enabled"));
+    if (!tel.enabled)
     {
         ESP_LOGI(TAG, "telemetry disabled by configuration");
         return ESP_OK;
@@ -440,11 +473,13 @@ esp_err_t bean_telemetry_init(bean_context_t *ctx)
     if (esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL) != ESP_OK)
     {
         ESP_LOGE(TAG, "could not register the WiFi event handler");
+        tel.enabled = false; // the radio follows the flight as without telemetry
         return ESP_FAIL;
     }
     if (xTaskCreatePinnedToCore(tel_task, "telemetry", 4096, NULL, 3, NULL, 0) != pdPASS)
     {
         ESP_LOGE(TAG, "could not start the telemetry task");
+        tel.enabled = false;
         return ESP_FAIL;
     }
     return ESP_OK;

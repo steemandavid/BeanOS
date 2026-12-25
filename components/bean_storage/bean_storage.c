@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
+#include "esp_check.h"
 #include "esp_flash.h"
 #include "esp_flash_spi_init.h"
 #include "esp_log.h"
@@ -64,11 +65,12 @@ static esp_flash_t *init_ext_flash(void)
 
     // Initialize the SPI bus
     ESP_LOGI(TAG, "DMA CHANNEL: %d", SPI_DMA_CHAN);
-    ESP_ERROR_CHECK(spi_bus_initialize(HOST_ID, &bus_config, SPI_DMA_CHAN));
+    ESP_RETURN_ON_FALSE(spi_bus_initialize(HOST_ID, &bus_config, SPI_DMA_CHAN) == ESP_OK, NULL, TAG, "SPI bus failed");
 
     // Add device to the SPI bus
     esp_flash_t *ext_flash;
-    ESP_ERROR_CHECK(spi_bus_add_flash_device(&ext_flash, &device_config));
+    ESP_RETURN_ON_FALSE(
+      spi_bus_add_flash_device(&ext_flash, &device_config) == ESP_OK, NULL, TAG, "Flash device failed");
 
     // Probe the Flash chip and initialize it
     esp_err_t err = esp_flash_init(ext_flash);
@@ -81,8 +83,11 @@ static esp_flash_t *init_ext_flash(void)
     // Print out the ID and size
     uint32_t id         = 0;
     uint32_t flash_size = 0;
-    ESP_ERROR_CHECK(esp_flash_read_id(ext_flash, &id));
-    ESP_ERROR_CHECK(esp_flash_get_size(ext_flash, &flash_size));
+    ESP_RETURN_ON_FALSE(esp_flash_read_id(ext_flash, &id) == ESP_OK &&
+                          esp_flash_get_size(ext_flash, &flash_size) == ESP_OK,
+                        NULL,
+                        TAG,
+                        "Flash size unknown");
     ESP_LOGI(TAG, "Initialized external Flash, size=%" PRIu32 " KB, ID=0x%" PRIx32, flash_size / 1024, id);
 
     return ext_flash;
@@ -91,7 +96,7 @@ static esp_flash_t *init_ext_flash(void)
 static const esp_partition_t *add_partition(esp_flash_t *ext_flash, const char *partition_label)
 {
     uint32_t flash_size = 0;
-    ESP_ERROR_CHECK(esp_flash_get_size(ext_flash, &flash_size));
+    ESP_RETURN_ON_FALSE(esp_flash_get_size(ext_flash, &flash_size) == ESP_OK, NULL, TAG, "Flash size unknown");
 
     ESP_LOGI(TAG,
              "Adding external Flash as a partition, label=\"%s\", size=%" PRIu32 " KB",
@@ -99,17 +104,16 @@ static const esp_partition_t *add_partition(esp_flash_t *ext_flash, const char *
              flash_size / 1024);
     const esp_partition_t *fat_partition;
     const size_t offset = 0;
-    ESP_ERROR_CHECK(esp_partition_register_external(ext_flash,
-                                                    offset,
-                                                    flash_size,
-                                                    partition_label,
-                                                    ESP_PARTITION_TYPE_DATA,
-                                                    ESP_PARTITION_SUBTYPE_DATA_FAT,
-                                                    &fat_partition));
-
-    // Erase space of partition on the external flash chip
-    //ESP_LOGI(TAG, "Erasing partition range, offset=%u size=%" PRIu32 " KB", offset, ext_flash->size / 1024);
-    //ESP_ERROR_CHECK(esp_partition_erase_range(fat_partition, offset, ext_flash->size));
+    ESP_RETURN_ON_FALSE(esp_partition_register_external(ext_flash,
+                                                        offset,
+                                                        flash_size,
+                                                        partition_label,
+                                                        ESP_PARTITION_TYPE_DATA,
+                                                        ESP_PARTITION_SUBTYPE_DATA_FAT,
+                                                        &fat_partition) == ESP_OK,
+                        NULL,
+                        TAG,
+                        "Partition failed");
     return fat_partition;
 }
 
@@ -135,9 +139,22 @@ static bool is_blank(const esp_partition_t *partition)
 
 static bool mount_fatfs(const esp_partition_t *partition)
 {
+    if (partition == NULL)
+    {
+        return false;
+    }
     // Only a chip that was never used is formatted. A damaged file system may still hold flights (LOG-06)
+    const bool blank = is_blank(partition);
+    // LOG-05: first complete a write that a power loss interrupted. If that was the first sector, the file system
+    // cannot be mounted without it
+    if (wl_mount(partition, &s_wl_handle) == ESP_OK)
+    {
+        storage_safe_repair(s_wl_handle, blank);
+        wl_unmount(s_wl_handle);
+    }
+    s_wl_handle                                   = WL_INVALID_HANDLE;
     const esp_vfs_fat_mount_config_t mount_config = { .max_files              = 6,
-                                                      .format_if_mount_failed = is_blank(partition),
+                                                      .format_if_mount_failed = blank,
                                                       .allocation_unit_size   = CONFIG_WL_SECTOR_SIZE };
     esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(base_path, partition->label, &mount_config, &s_wl_handle);
     if (err != ESP_OK)
@@ -204,25 +221,6 @@ uint32_t bean_storage_free_kb(void)
     return (uint32_t)(available / 1024);
 }
 
-esp_err_t storage_list_files()
-{
-    DIR *dir;
-    struct dirent *pDirent;
-    dir = opendir(base_path);
-    if (dir == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to open directory");
-        return ESP_FAIL;
-    }
-
-    while ((pDirent = readdir(dir)) != NULL)
-    {
-        ESP_LOGI(TAG, "File: %s", pDirent->d_name);
-    }
-    closedir(dir);
-    return ESP_OK;
-}
-
 esp_err_t storage_iterate_files(storage_file_cb_t cb, void *arg)
 {
     DIR *dir = opendir(base_path);
@@ -244,29 +242,6 @@ esp_err_t storage_iterate_files(storage_file_cb_t cb, void *arg)
         cb(pDirent->d_name, size, arg);
     }
     closedir(dir);
-    return ESP_OK;
-}
-
-esp_err_t storage_read_file(char *filename)
-{
-    char *abs_filename = malloc(strlen(base_path) + strlen(filename) + 2);
-    strcpy(abs_filename, base_path);
-    strcat(abs_filename, "/");
-    strcat(abs_filename, filename);
-    FILE *f = fopen(abs_filename, "rb");
-    if (f == NULL)
-    {
-        ESP_LOGE(TAG, "Failed to open file for reading");
-        free(abs_filename);
-        return ESP_FAIL;
-    }
-    char data[64];
-    while (fgets(data, 64, f) != NULL)
-    {
-        printf("%s", data);
-    }
-    fclose(f);
-    free(abs_filename);
     return ESP_OK;
 }
 

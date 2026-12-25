@@ -43,6 +43,28 @@ static double number(const char *path)
     return cJSON_IsNumber(item) ? item->valuedouble : 0;
 }
 
+static void copy_text(char *out, size_t size, const char *path)
+{
+    const cJSON *item = config_find(config, path);
+    snprintf(out, size, "%s", cJSON_IsString(item) ? item->valuestring : "");
+}
+
+static uint8_t channels_with(const char *function)
+{
+    uint8_t channels = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        char path[20];
+        snprintf(path, sizeof(path), "act.p%d.function", i);
+        const cJSON *item = config_find(config, path);
+        if (cJSON_IsString(item) && strcmp(item->valuestring, function) == 0)
+        {
+            channels |= (uint8_t)(1u << i);
+        }
+    }
+    return channels;
+}
+
 static void update_live(void)
 {
     config_live_t v = {
@@ -52,7 +74,12 @@ static void update_live(void)
         .shutdown_ms        = (int64_t)number("bean_battery.shutdown_delay_s") * 1000,
         .live_hz            = (int)number("bean_webui.sensor_update_hz"),
         .tel_hz             = (int)number("telemetry.hz"),
+        .drogue_channels    = channels_with("drogue"),
+        .main_channels      = channels_with("main"),
+        .backup_channels    = channels_with("backup"),
     };
+    copy_text(v.tel_key, sizeof(v.tel_key), "telemetry.key");
+    copy_text(v.tel_mac, sizeof(v.tel_mac), "telemetry.dongle_mac");
     taskENTER_CRITICAL(&lock);
     live = v;
     taskEXIT_CRITICAL(&lock);

@@ -26,6 +26,10 @@ static bool fireable(act_channel_t ch, const act_ch_t *c, const act_ctx_t *ctx)
     // is the crossing level itself (fire at/below it); the floor would block it.
     if (c->cfg.trig != ACT_TRIG_ALT_DOWN && ctx->height_m < c->cfg.min_alt_m)
         return false;
+    // B36: close to the ground, or without a trusted height, a pyro could fire after touchdown
+    if (act_is_pyro(ch) && ctx->phase == ACT_PHASE_DESCENT &&
+        !(ctx->height_ok && ctx->height_m >= ACT_PYRO_DESCENT_MIN_M))
+        return false;
     if (act_is_pyro(ch))
         return c->cfg.trig == ACT_TRIG_LANDED ? ctx->phase == ACT_PHASE_LANDED : ctx->phase != ACT_PHASE_LANDED;
     return true;
@@ -188,6 +192,15 @@ void act_reset(act_t *a)
     }
 }
 
+void act_restore(act_t *a, const act_t *kept, uint64_t shift_us)
+{
+    if (a == NULL || kept == NULL)
+        return;
+    *a = *kept;
+    for (int i = 0; i < ACT_CHANNELS; i++)
+        a->ch[i].latch_us += shift_us;
+}
+
 void act_event(act_t *a, const act_ctx_t *ctx, act_event_t ev)
 {
     if (a == NULL || ctx == NULL)
@@ -279,8 +292,8 @@ int act_step(act_t *a, const act_ctx_t *ctx, act_action_t *out, int max)
         if (ctx->confirmed && (c->status == ACT_ST_LATCHED || c->status == ACT_ST_DUE))
             c->was_confirmed = true; // ACT-03: latched in a confirmed flight
         uint32_t delay_ms = c->cfg.fn == ACT_FN_BACKUP ? ACT_BACKUP_DELAY_MS : c->cfg.delay_ms; // ACT-10: fixed
-        if (c->status == ACT_ST_LATCHED && now >= c->latch_us &&
-            (uint64_t)(now - c->latch_us) >= (uint64_t)delay_ms * 1000)
+        // Signed: after a restart the trigger can lie before the zero of the clock
+        if (c->status == ACT_ST_LATCHED && (int64_t)(now - c->latch_us) >= (int64_t)delay_ms * 1000)
             c->status = ACT_ST_DUE;
     }
     int n = 0;

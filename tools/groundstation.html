@@ -57,6 +57,7 @@
   .stat.stale .v { color: var(--warn); }
   .stat.staled .v { color: var(--armed); }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge.unknown { border: 1px solid var(--armed); color: var(--armed); background: none; }
   .chip { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line);
           font-size: 13px; color: var(--muted); background: var(--bg); }
   .chip.on { border-color: var(--accent); color: var(--accent); font-weight: 700; }
@@ -115,7 +116,9 @@
   </div>
 
   <div class="card">
-    <h2>Live telemetry (TEL-03)</h2>
+    <h2 id="live-title">Live telemetry (TEL-03)</h2>
+    <p id="playback" class="bad hidden">PLAYBACK of <b id="playback-name"></b>. This is a recorded flight, not the
+      craft. <button id="playback-stop" class="ghost">Back to live</button></p>
     <div class="grid" id="live-grid">
       <div class="stat"><div class="k">fase</div><div class="v small"><span id="v-state" class="badge">–</span></div></div>
       <div class="stat" id="st-age"><div class="k">age of last frame</div><div class="v" id="v-age">–</div></div>
@@ -173,9 +176,9 @@
     </div>
     <p id="rec-status" class="muted"></p>
     <p class="muted" style="font-size:13px">The recording is the raw binary frames, 23 bytes each
-    (the same bytes the craft sends). Chrome/Edge append straight to the chosen file, so the log
-    survives closing the browser; other browsers keep it in memory and download it on request.
-    The CSV button converts what is in memory to CSV at download (B6).</p>
+    (the same bytes the craft sends). Chrome/Edge save the new frames to the chosen file every
+    3 seconds, so the log survives closing the browser; other browsers keep it in memory and download it on request.
+    The CSV button converts what is on the screen to CSV at download (B6).</p>
   </div>
 
 </section>
@@ -447,21 +450,32 @@ const fmtUptime = (ms) => {
 const STALE_WARN_S = 3;    // TEL-03: warn when no frame for this long
 const STALE_BAD_S = 10;    // and call it out loudly after this
 
-const store = [];           // decoded frames, in arrival order; .t = flight seconds
-let t0 = null;              // tBoot of the first frame, so x = (tBoot - t0)/1000
-let lastSeq = null;
-const recv = { ok: 0, lost: 0, badcrc: 0, badlen: 0, filtered: 0 };
+// Everything that is shown about one flight. The live frames and a played file each have their own, so they never mix
+const newView = (name) => ({
+  name,                     // of the played file, '' for the live view
+  store: [],                // decoded frames, in arrival order; .t = flight seconds
+  t0: null,                 // tBoot of the first frame, so .t = (tBoot - t0)/1000
+  lastSeq: null, lastBoot: null, lastAt: null,
+  recv: { ok: 0, lost: 0, badcrc: 0, badlen: 0, filtered: 0 },
+  frameTimes: [],           // performance.now() of recent frames, for the rate display
+  eventsSeen: new Set(),
+  events: [],               // [flight seconds, name]
+  markerT: new Map(),       // event bit -> flight seconds of its first frame, for the chart markers
+  maxima: { height: -Infinity, vzup: -Infinity, vzdn: Infinity, accel: -Infinity, tilt: -Infinity }
+});
+const live = newView('');
+let view = live;            // what is on the screen
 const macs = new Map();     // sender mac -> frame count
 let lockMac = null;         // TEL-08: locked sender address, null = accept all
 let versionWarned = false;
-let lastGoodAt = null;
-const frameTimes = [];      // performance.now() of recent frames, for the rate display
-const eventsSeen = new Set();
-const maxima = { height: -Infinity, vzup: -Infinity, vzdn: Infinity, accel: -Infinity, tilt: -Infinity };
+let lastGoodAt = null;      // of the live frames
 
 // recording state
-let recWriter = null, recHandle = null, memLog = null, recFrames = 0, recBad = 0, recBusy = Promise.resolve();
-let playbackMode = false; // true while parsing a recorded file: those frames are not recorded again
+let recording = false;
+let recHandle = null;     // the chosen file, null when the frames only stay in memory
+let memLog = [];          // every frame of this recording, also when there is a file: a failed write loses nothing
+let recSaved = 0;         // how many of them are safely in the file
+let recBad = 0, recError = '', recBusy = null, recTimer = null;
 
 /* ---- dongle line parsing and frame intake ---- */
 
@@ -484,8 +498,9 @@ function handleDongleLine(line) {
     return;
   }
   if (r.kind === 'bad') {
-    if (r.why === 'CRC mismatch') { recv.badcrc++; $('stat-badcrc').textContent = recv.badcrc; }
-    else { recv.badlen++; $('stat-badlen').textContent = recv.badlen; }
+    if (r.why === 'CRC mismatch') live.recv.badcrc++; else live.recv.badlen++;
+    if (recording) { recBad++; recStatus(); }
+    scheduleRender();
     return;
   }
   // r.kind === 'frame'
@@ -496,8 +511,8 @@ function handleDongleLine(line) {
       ' is not version 1; the fields may not match this page.';
   }
   if (lockMac && r.mac !== lockMac) {
-    recv.filtered++;
-    $('stat-filtered').textContent = recv.filtered;
+    live.recv.filtered++;
+    scheduleRender();
     return;
   }
   if (!lockMac && $('accept-all').checked === false) {
@@ -507,51 +522,84 @@ function handleDongleLine(line) {
   }
   macs.set(r.mac, (macs.get(r.mac) || 0) + 1);
   $('sender-mac').textContent = [...macs.keys()].join(' ');
-  addFrame(decodeFrame(b), b);
-}
-
-function addFrame(f, raw) {
-  if (!f) { recv.badcrc++; $('stat-badcrc').textContent = recv.badcrc; return; }
-  recv.ok++;
-  if (lastSeq !== null) {
-    const diff = (f.seq - lastSeq - 1) & 0xFFFF;
-    if (diff > 0 && diff < 1000) recv.lost += diff; // a jump means dropped frames; a big one means a reboot
-  }
-  lastSeq = f.seq;
-  f.t = t0 === null ? 0 : (f.tboot_ms - t0) / 1000;
-  if (t0 === null) t0 = f.tboot_ms;
-  store.push(f);
-  frameTimes.push(performance.now());
-  while (frameTimes.length && performance.now() - frameTimes[0] > 2000) frameTimes.shift();
-  for (const [bit, name] of EVENT_NAMES) if (f.events & bit && !eventsSeen.has(bit)) { eventsSeen.add(bit); addEvent(f.t, name, bit); }
-  trackMaxima(f);
+  const gap = lastGoodAt === null ? 0 : (performance.now() - lastGoodAt) / 1000;
+  addFrame(live, decodeFrame(b), gap);
   lastGoodAt = performance.now();
-  if (recWriter || memLog) recordFrame(raw);
+  if (recording) { memLog.push(b.slice()); recStatus(); }
+  if (view !== live) show(live); // a flight goes before a file
+  else if (live.recv.ok === 1) recStatus(); // the CSV button becomes useful with the first frame
+}
+
+// gap: seconds since the previous frame on the clock of the laptop, used when the clock of the craft starts again
+function addFrame(v, f, gap) {
+  if (!f) { v.recv.badcrc++; return; }
+  v.recv.ok++;
+  const prev = v.store[v.store.length - 1];
+  const restarted = v.lastBoot !== null && f.tboot_ms + 1000 < v.lastBoot; // a late frame is never a second old
+  if (restarted) {
+    v.t0 = f.tboot_ms - (prev.t + gap) * 1000; // the time on the screen continues
+    addEvent(v, prev.t + gap, 'THE CRAFT RESTARTED', 0);
+  } else if (v.lastSeq !== null) {
+    const diff = (f.seq - v.lastSeq - 1) & 0xFFFF;
+    if (diff > 0 && diff < 1000) v.recv.lost += diff; // a jump means dropped frames
+  }
+  v.lastSeq = f.seq;
+  v.lastBoot = f.tboot_ms;
+  if (v.t0 === null) v.t0 = f.tboot_ms;
+  f.t = (f.tboot_ms - v.t0) / 1000;
+  v.store.push(f);
+  if (v === live) {
+    v.frameTimes.push(performance.now());
+    while (v.frameTimes.length && performance.now() - v.frameTimes[0] > 2000) v.frameTimes.shift();
+  }
+  for (const [bit, name] of EVENT_NAMES) if (f.events & bit && !v.eventsSeen.has(bit)) { v.eventsSeen.add(bit); addEvent(v, f.t, name, bit); }
+  trackMaxima(v.maxima, f);
+  dirtyCharts = true;
   scheduleRender();
-  if (recv.ok === 1) recStatus(); // the CSV button becomes useful with the first frame
 }
 
-function trackMaxima(f) {
-  if (f.height_dm > maxima.height) maxima.height = f.height_dm;
-  if (f.vz_dm_s > maxima.vzup) maxima.vzup = f.vz_dm_s;
-  if (f.vz_dm_s < maxima.vzdn) maxima.vzdn = f.vz_dm_s;
-  if (f.accel_dm_s2 > maxima.accel) maxima.accel = f.accel_dm_s2;
-  if (f.tilt_deg > maxima.tilt) maxima.tilt = f.tilt_deg;
+function trackMaxima(m, f) {
+  if (f.height_dm > m.height) m.height = f.height_dm;
+  if (f.vz_dm_s > m.vzup) m.vzup = f.vz_dm_s;
+  if (f.vz_dm_s < m.vzdn) m.vzdn = f.vz_dm_s;
+  if (f.accel_dm_s2 > m.accel) m.accel = f.accel_dm_s2;
+  if (f.tilt_deg > m.tilt) m.tilt = f.tilt_deg;
 }
 
-const markerT = new Map(); // event bit -> flight seconds of its first frame, for the chart markers
-function addEvent(t, name, bit) {
-  $('events-list').append(el('li', { textContent: `t+${t.toFixed(1)} s — ${name}` }));
+function addEvent(v, t, name, bit) {
+  v.events.push([t, name]);
+  if (bit && !v.markerT.has(bit)) v.markerT.set(bit, t);
+  if (v === view) showEvent(t, name);
+}
+
+function showEvent(t, name) {
+  $('events-list').append(el('li', { textContent: `t+${t.toFixed(1)} s: ${name}` }));
   $('events-list').scrollTop = 1e9;
   $('events-empty').classList.add('hidden');
-  if (!markerT.has(bit)) markerT.set(bit, t);
+}
+
+// Puts the live frames or a played file on the screen
+function show(v) {
+  view = v;
+  $('events-list').replaceChildren();
+  $('events-empty').classList.toggle('hidden', v.events.length > 0);
+  for (const [t, name] of v.events) showEvent(t, name);
+  $('playback').classList.toggle('hidden', v === live);
+  $('playback-name').textContent = v.name;
+  $('live-title').textContent = v === live ? 'Live telemetry (TEL-03)' : 'Recorded flight, not live';
+  $('st-age').className = 'stat';
   dirtyCharts = true;
+  recStatus();
+  renderAge();
+  scheduleRender();
 }
 
 /* ---- rendering ---- */
 
 let dirtyCharts = false;
 function renderLive() {
+  const { store, recv, maxima, frameTimes } = view;
+  for (const k of ['ok', 'lost', 'badcrc', 'badlen', 'filtered']) $('stat-' + k).textContent = recv[k];
   const f = store[store.length - 1];
   if (!f) return;
   const badge = $('v-state');
@@ -572,19 +620,18 @@ function renderLive() {
   };
   chips($('chan-chips'), f.channels, CH_NAMES, []);
   chips($('flag-chips'), f.flags, FLAG_NAMES, [8, 16, 32]);
-  $('stat-ok').textContent = recv.ok;
-  $('stat-lost').textContent = recv.lost;
   const finite = (v) => v !== -Infinity && v !== Infinity;
   $('x-height').textContent = finite(maxima.height) ? (maxima.height / 10).toFixed(1) + ' m' : '–';
   $('x-vzup').textContent = finite(maxima.vzup) ? (maxima.vzup / 10).toFixed(1) + ' m/s' : '–';
   $('x-vzdn').textContent = finite(maxima.vzdn) ? (maxima.vzdn / 10).toFixed(1) + ' m/s' : '–';
   $('x-accel').textContent = finite(maxima.accel) ? (maxima.accel / 10).toFixed(1) + ' m/s²' : '–';
   $('x-tilt').textContent = finite(maxima.tilt) ? maxima.tilt + '°' : '–';
-  if (frameTimes.length > 2) $('stat-rate').textContent = (frameTimes.length / 2).toFixed(1) + ' Hz';
+  $('stat-rate').textContent = frameTimes.length > 2 ? (frameTimes.length / 2).toFixed(1) + ' Hz' : '–';
 }
 
 function renderAge() {
   const box = $('st-age'), v = $('v-age');
+  if (view !== live) { v.textContent = 'recorded'; box.className = 'stat'; return; }
   if (lastGoodAt === null) { v.textContent = '–'; box.className = 'stat'; return; }
   const age = (performance.now() - lastGoodAt) / 1000;
   v.textContent = age.toFixed(1) + ' s';
@@ -668,7 +715,7 @@ function drawChart(canvas, frames, pick, color, label) {
   g.stroke();
   // event markers: dashed vertical line and a label, alternating heights to reduce overlap
   let k = 0;
-  for (const [bit, t] of markerT) {
+  for (const [bit, t] of view.markerT) {
     const name = EVENT_NAMES.find(([b]) => b === bit)[1];
     if (t < xmin || t > xmax) continue;
     const x = X(t);
@@ -682,8 +729,8 @@ function drawChart(canvas, frames, pick, color, label) {
 }
 
 function drawCharts() {
-  drawChart($('chart-h'), store, (f) => f.height_dm / 10, '#4da3ff', 'height (m)');
-  drawChart($('chart-v'), store, (f) => f.vz_dm_s / 10, '#46a758', 'vertical speed (m/s)');
+  drawChart($('chart-h'), view.store, (f) => f.height_dm / 10, '#4da3ff', 'height (m)');
+  drawChart($('chart-v'), view.store, (f) => f.vz_dm_s / 10, '#46a758', 'vertical speed (m/s)');
 }
 window.addEventListener('resize', () => { dirtyCharts = true; scheduleRender(); });
 
@@ -720,6 +767,7 @@ async function connectSerial() {
 }
 
 async function readLoop() {
+  const opened = port;
   reader = port.readable.getReader();
   try {
     for (;;) {
@@ -733,9 +781,10 @@ async function readLoop() {
     try { reader.releaseLock(); } catch (e) {}
     reader = null;
     port = null;
+    try { await opened.close(); } catch (e) {} // otherwise it cannot be opened again
     $('serial-btn').textContent = 'Connect dongle';
     $('serial-state').textContent = 'disconnected';
-    $('serial-note').textContent = 'The dongle went away. Plug it in and connect again.';
+    $('serial-note').textContent = 'The dongle is not connected any more. Recording goes on when you connect it again.';
   }
 }
 
@@ -752,65 +801,93 @@ $('accept-all').addEventListener('change', () => {
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
 function recStatus() {
-  $('rec-csv').disabled = !(memLog || store.length);
-  $('rec-bin').disabled = !(memLog && memLog.length);
-  if (recWriter) $('rec-status').textContent = `Recording to ${recHandle.name || 'the chosen file'}: ${recFrames} frames, ${recBad} bad dropped.`;
-  else if (memLog) $('rec-status').textContent = `${memLog.length} frames in memory. Use "Download binary" for the raw file, "Download CSV" for a spreadsheet.`;
-  // otherwise the last message stays, so playback and stop notes survive
+  $('rec-csv').disabled = !(memLog.length || view.store.length);
+  $('rec-bin').disabled = !memLog.length;
+  $('rec-start').disabled = recording;
+  $('rec-stop').disabled = !recording;
+  if (!recording) return; // the last message stays, so playback and stop notes survive
+  const bad = recBad ? `, ${recBad} bad lines dropped` : '';
+  $('rec-status').textContent = !recHandle
+    ? `Recording in memory: ${memLog.length} frames${bad}. Download them when the flight is over: they are gone when this page closes.`
+    : recError
+      ? `NOT SAVED: ${recError} ${memLog.length - recSaved} of ${memLog.length} frames are only in memory. Trying again; use "Download binary" to be sure.`
+      : `Recording to ${recHandle.name}: ${recSaved} of ${memLog.length} frames saved${bad}.`;
+  $('rec-status').classList.toggle('bad', !!recError);
+}
+
+// The browser only puts data in the real file when the writer is closed. So every few seconds the new frames are added
+// and the file is closed again: after a crash or an empty laptop battery only the last seconds are missing (TEL-05)
+const REC_SAVE_MS = 3000;
+function saveFrames() {
+  if (!recHandle || memLog.length === recSaved) return Promise.resolve();
+  recBusy ??= (async () => {
+    const from = recSaved, to = memLog.length;
+    try {
+      const writer = await recHandle.createWritable({ keepExistingData: true });
+      try {
+        await writer.write({ type: 'write', position: from * 23, data: joined(memLog.slice(from, to)) });
+        await writer.close();
+      } catch (e) {
+        writer.abort().catch(() => {});
+        throw e;
+      }
+      recSaved = to;
+      recError = '';
+    } catch (e) {
+      recError = (e && e.message) || String(e);
+    }
+    recBusy = null;
+    recStatus();
+  })();
+  return recBusy;
+}
+
+function joined(raws) {
+  const all = new Uint8Array(raws.length * 23);
+  raws.forEach((raw, i) => all.set(raw, i * 23));
+  return all;
 }
 
 $('rec-start').addEventListener('click', async () => {
-  if (recWriter) return;
-  recFrames = 0; recBad = 0;
+  if (recording) return;
+  let handle = null;
   if (window.showSaveFilePicker) {
     try {
-      recHandle = await showSaveFilePicker({
+      handle = await showSaveFilePicker({
         suggestedName: `groundstation_${stamp()}.bin`,
         types: [{ description: 'binary frame log', accept: { 'application/octet-stream': ['.bin'] } }]
       });
-      recWriter = await recHandle.createWritable();
-      memLog = null;
-      $('rec-start').disabled = true;
-      $('rec-stop').disabled = false;
-      recStatus();
-      return;
+      await (await handle.createWritable()).close(); // an existing file starts empty; also shows now that it works
     } catch (e) {
       if (e && e.name === 'AbortError') return; // the user cancelled
-      // fall through to memory mode
+      handle = null; // memory only
     }
   }
+  recHandle = handle;
   memLog = [];
-  recWriter = null;
-  $('rec-start').disabled = true;
-  $('rec-stop').disabled = false;
-  $('rec-status').textContent = 'This browser cannot append to a file directly, so frames are kept in memory. Download them when the flight is over.';
-});
-
-function recordFrame(raw) {
-  if (playbackMode) return;
-  if (recWriter) {
-    recFrames++;
-    recBusy = recBusy.then(() => recWriter.write(raw)).catch(() => {});
-  }
-  if (memLog) {
-    memLog.push(raw.slice());
-    recFrames = memLog.length;
-  }
+  recSaved = recBad = 0;
+  recError = '';
+  recording = true;
+  recTimer = handle && setInterval(saveFrames, REC_SAVE_MS);
   recStatus();
-}
+});
 
 $('rec-stop').addEventListener('click', async () => {
-  if (recWriter) {
-    try { await recBusy; await recWriter.close(); } catch (e) {}
-    recWriter = null;
-    const name = recHandle && recHandle.name;
-    recHandle = null;
-    $('rec-status').textContent = `Recorded ${recFrames} frames to ${name || 'file'}. The CSV button converts what this page has in memory.`;
-  }
-  $('rec-start').disabled = false;
+  if (!recording) return;
+  recording = false;
+  clearInterval(recTimer);
   $('rec-stop').disabled = true;
+  await recBusy; // a save that is under way does not have the last frames yet
+  await saveFrames();
+  $('rec-status').textContent = !recHandle
+    ? `${memLog.length} frames in memory. Use "Download binary" for the raw file, "Download CSV" for a spreadsheet.`
+    : recError
+      ? `NOT SAVED completely: ${recError} ${recSaved} of ${memLog.length} frames are in ${recHandle.name}. Use "Download binary" now for all of them.`
+      : `Recorded ${memLog.length} frames to ${recHandle.name}.`;
+  $('rec-status').classList.toggle('bad', !!recError);
   recStatus();
 });
+window.addEventListener('beforeunload', (ev) => { if (memLog.length > recSaved && (recording || recError)) ev.preventDefault(); });
 
 function downloadBlob(text, name, type) {
   const url = URL.createObjectURL(new Blob([text], { type: type || 'text/plain' }));
@@ -822,16 +899,15 @@ function downloadBlob(text, name, type) {
 }
 
 $('rec-csv').addEventListener('click', () => {
-  const frames = memLog ? memLog.map((raw) => decodeFrame(raw)).filter(Boolean) : store;
+  // What is on the screen: with the flight time, and with the frames from before the recording
+  const frames = view.store.length ? view.store : memLog.map((raw) => decodeFrame(raw)).filter(Boolean);
   if (!frames.length) return;
   downloadBlob(framesToCsv(frames), `groundstation_${stamp()}.csv`, 'text/csv');
 });
 
 $('rec-bin').addEventListener('click', () => {
-  if (!memLog || !memLog.length) return;
-  const all = new Uint8Array(memLog.length * 23);
-  memLog.forEach((raw, i) => all.set(raw, i * 23));
-  downloadBlob(all, `groundstation_${stamp()}.bin`, 'application/octet-stream');
+  if (!memLog.length) return;
+  downloadBlob(joined(memLog), `groundstation_${stamp()}.bin`, 'application/octet-stream');
 });
 
 $('rec-file').addEventListener('change', async () => {
@@ -839,40 +915,25 @@ $('rec-file').addEventListener('change', async () => {
   const file = input.files[0];
   input.value = '';
   if (!file) return;
+  if (lastGoodAt !== null && performance.now() - lastGoodAt < STALE_BAD_S * 1000) {
+    $('rec-status').textContent = 'Frames are coming in from the craft. Disconnect the dongle before you play a file.';
+    return;
+  }
   const buf = new Uint8Array(await file.arrayBuffer());
   const n = Math.floor(buf.length / 23);
-  // Playback: replace what is on screen with the recorded flight (TEL-04).
-  store.length = 0;
-  t0 = null; lastSeq = null;
-  for (const k of Object.keys(maxima)) maxima[k] = -Infinity;
-  maxima.vzdn = Infinity;
-  eventsSeen.clear();
-  markerT.clear();
-  frameTimes.length = 0;
-  playbackMode = true;
-  $('events-list').replaceChildren();
-  $('events-empty').classList.remove('hidden');
-  recv.ok = 0; recv.lost = 0; recv.badcrc = 0; recv.badlen = 0; recv.filtered = 0;
-  for (let i = 0; i < n * 23; i += 23) {
-    const f = decodeFrame(buf.slice(i, i + 23));
-    if (f) addFrame(f, buf.slice(i, i + 23));
-    else recv.badcrc++;
-  }
-  playbackMode = false;
-  $('serial-note').textContent = '';
-  $('rec-status').textContent = `Playing back ${file.name}: ${store.length} of ${n} frames had a good CRC.`;
-  $('stat-ok').textContent = recv.ok;
-  $('stat-badcrc').textContent = recv.badcrc;
-  recStatus();
-  renderLive();
-  drawCharts();
+  const played = newView(file.name); // its own view: the live frames stay as they are (TEL-04)
+  for (let i = 0; i < n * 23; i += 23) addFrame(played, decodeFrame(buf.slice(i, i + 23)), 1);
+  show(played);
+  if (!recording) $('rec-status').textContent = `Playing back ${file.name}: ${played.store.length} of ${n} frames had a good CRC.`;
 });
+$('playback-stop').addEventListener('click', () => show(live));
 
 /* ================================================================ platform mode */
 
 let host = '';
 let armed = false, ready = false, state = '', needsReview = false;
-let ws = null, wsBackoff = 1000, statusTimer = null;
+let ws = null, wsBackoff = 1000, statusTimer = null, wsTimer = null, settingsTimer = null;
+let connection = 0; // counts the clicks on Connect, so answers and retries of an older one are dropped
 let sessionToken = null; // SAF-11
 let cfg = null;
 const fields = new Map(); // path -> {read, rule, box, error}
@@ -885,37 +946,67 @@ $('host-input').value = host;
 $('connect-btn').addEventListener('click', () => {
   const h = $('host-input').value.trim();
   if (!h) { $('host-input').focus(); return; }
+  try { localStorage.setItem('skybean_gs_host_v1', h); } catch (e) {}
+  disconnect();
   host = h;
-  try { localStorage.setItem('skybean_gs_host_v1', host); } catch (e) {}
   $('conn-state').textContent = 'connecting…';
   $('disconnect-btn').disabled = false;
   wsBackoff = 1000;
-  if (ws) ws.close(); else connectWs();
+  connectWs();
   refreshStatus();
   statusTimer = setInterval(refreshStatus, 1000);
   loadSettings();
 });
 
-$('disconnect-btn').addEventListener('click', () => {
+function disconnect() {
+  connection++;
+  if (host) sessionToken = null; // it belongs to that craft
   host = '';
-  if (ws) { const w = ws; ws = null; w.onclose = null; w.close(); }
-  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+  if (ws) { const w = ws; ws = null; w.onclose = w.onmessage = w.onopen = null; w.close(); }
+  clearInterval(statusTimer);
+  clearTimeout(wsTimer);
+  clearTimeout(settingsTimer);
+  statusBusy = false;
+  state = '';
+  armed = ready = false;
+  cfg = null;
+  showUnknown();
   $('conn-state').textContent = 'not connected';
   $('disconnect-btn').disabled = true;
   $('cfg-form').classList.add('hidden');
+  $('cfg-state').textContent = '';
   updateArmButton();
-});
+}
+$('disconnect-btn').addEventListener('click', disconnect);
 
 /* ---- status and websocket ---- */
 
+let statusBusy = false;
 async function refreshStatus() {
-  if (!host) return;
+  if (!host || statusBusy) return;
+  const mine = connection;
+  statusBusy = true;
   try {
-    applyStatus(await (await fetch(api('/api/status'))).json());
+    const st = await (await fetch(api('/api/status'), { signal: AbortSignal.timeout(3000) })).json();
+    if (mine !== connection) return;
+    applyStatus(st);
   } catch (e) {
+    if (mine !== connection) return;
     ready = false; // no arming without a fresh status, but disarm must stay usable (SAF-05)
+    showUnknown();
+    $('conn-state').textContent = 'no answer from the craft, retrying…';
     updateArmButton();
   }
+  statusBusy = false;
+}
+
+// TEL-03: without an answer the last state must not stay on the screen as if it were true. The craft can be armed
+function showUnknown() {
+  $('p-state').textContent = state ? 'unknown, last seen ' + state : '–';
+  $('p-state').className = 'badge unknown';
+  $('p-armed').textContent = state ? 'may be ARMED' : 'unknown';
+  $('p-armed').className = 'badge unknown';
+  for (const id of ['p-height', 'p-tilt', 'p-acc', 'p-press', 'p-temp', 'p-batt', 'p-power', 'p-free', 'p-uptime', 'p-heap']) $(id).textContent = '–';
 }
 
 function applyStatus(st) {
@@ -934,7 +1025,7 @@ function applyStatus(st) {
   $('p-fw').textContent = st.fw_version;
   $('p-uptime').textContent = fmtUptime(st.uptime_ms);
   $('p-heap').textContent = Math.round(st.free_heap / 1024) + ' kB';
-  const notes = [st.problems, st.config_warnings, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
+  const notes = [st.problems, st.config_warnings, st.telemetry_problem, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
   $('p-problems').textContent = notes.join('; ');
   $('p-problems').classList.toggle('hidden', !notes.length);
   $('conn-state').textContent = 'connected';
@@ -942,7 +1033,7 @@ function applyStatus(st) {
   updateCfgLock();
   // V7 OTA: an update is accepted before arming only, the same lock as the settings
   $('ota-pick').disabled = state !== 'PRELAUNCH';
-  $('ota-confirm').classList.toggle('hidden', !st.ota_confirm_pending); // B32
+  $('ota-confirm').hidden = !st.ota_confirm_pending; // B32
 }
 
 function updateArmButton() {
@@ -1099,7 +1190,7 @@ function connectWs() {
     ws = null;
     if (host) {
       $('conn-state').textContent = 'websocket down, retrying…';
-      setTimeout(connectWs, wsBackoff);
+      wsTimer = setTimeout(connectWs, wsBackoff);
       wsBackoff = Math.min(wsBackoff * 2, 8000);
     }
   };
@@ -1109,20 +1200,25 @@ function connectWs() {
 
 async function loadSettings() {
   if (!host) return;
-  let rules;
+  const mine = connection;
+  let loaded, rules;
   try {
-    [cfg, rules] = await Promise.all(['/api/config', '/api/config/rules'].map(async (p) => {
+    [loaded, rules] = await Promise.all(['/api/config', '/api/config/rules'].map(async (p) => {
       const res = await fetch(api(p));
       if (!res.ok) throw new Error(await res.text());
       return res.json();
     }));
   } catch (e) {
+    if (mine !== connection) return;
     cfg = null;
     $('cfg-form').classList.add('hidden');
     $('cfg-state').textContent = 'The settings could not be loaded. Trying again.';
-    setTimeout(loadSettings, 3000);
+    clearTimeout(settingsTimer);
+    settingsTimer = setTimeout(loadSettings, 3000);
     return;
   }
+  if (mine !== connection) return;
+  cfg = loaded;
   fields.clear();
   $('cfg-basic').replaceChildren();
   $('cfg-advanced').replaceChildren();
@@ -1316,6 +1412,15 @@ $('ota-file').addEventListener('change', async () => {
   const prog = $('ota-progress');
   prog.textContent = 'uploading…';
   try {
+    // First without the file: a refusal in the middle of an upload closes the connection, and the reason is lost
+    const check = await privilegedFetch('/api/ota?check=1', { method: 'POST' });
+    if (!check) { prog.textContent = ''; return; }
+    if (!check.ok) {
+      const why = await check.json().catch(() => ({}));
+      prog.textContent = '';
+      alert(why.error || 'The craft refused the update.');
+      return;
+    }
     // SAF-11 (FSD 485): an update is a command, so it needs a login.
     const res = await privilegedFetch('/api/ota', {
       method: 'POST',

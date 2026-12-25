@@ -24,7 +24,9 @@ T <sender mac 12 hex> <payload 42 hex> <crc 4 hex>
   enough to check a frame by hand
 
 Informational and ack lines start with `#`. Frames that fail the length or CRC
-check are counted in `stats` and never printed.
+check are counted in `stats` and never printed. `stats` also counts the frames
+that were lost because USB could not keep up (`dropped`) and, with a key set,
+the open frames that were refused (`open`).
 
 ## Commands
 
@@ -50,6 +52,10 @@ when the sender's MAC is a registered peer with the right lmk, so **with a key
 set, `mac` must name the craft** (the SkyBean's MAC is on its label / in the
 web UI). Unencrypted frames (empty key on both sides) arrive without any peer
 at all, and `mac auto` can then lock onto the craft on the first frame.
+
+With a key set, the dongle refuses open broadcast frames: anyone can send those
+with the craft's MAC. A message says so. If the craft has a key but no valid
+`telemetry.dongle_mac`, it sends open frames and says so on its web page.
 
 The craft refuses keys shorter than 8 or longer than 63 characters
 (`telemetry.key` rule); the dongle warns but does not enforce.

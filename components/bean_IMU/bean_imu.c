@@ -30,6 +30,7 @@ static i2c_master_dev_handle_t gyro_i2c_dev;
 static volatile bool shut_down; // set by bean_imu_sleep(): no more readings
 static bool check_restart; // the two values below could be read after init
 static uint8_t accel_ctrl, gyro_bw; // registers that lose their value when a sensor restarts
+static bool accel_lost, gyro_lost; // restarted and not completely configured yet: its values may have another range
 
 uint8_t accel_range = 0;
 uint16_t gyro_range = 0;
@@ -110,6 +111,7 @@ esp_err_t bean_imu_init()
     }
     shut_down     = false;
     check_restart = false;
+    accel_lost = gyro_lost = false;
 
     sensor->intf_ptr_accel = (void *)accel_i2c_dev;
     sensor->intf_ptr_gyro  = (void *)gyro_i2c_dev;
@@ -232,23 +234,28 @@ esp_err_t bean_imu_sleep(void)
 
 // A sensor that restarted (supply dip) has lost its settings: the accelerometer is off, the gyro runs at
 // another bandwidth. Setting them again takes up to 60 ms, so it is only tried a few times.
-static bool restarted(void)
+static bool restarted(bool look)
 {
     static int attempts = 0;
+    if (!look)
+        return accel_lost || gyro_lost;
     uint8_t ctrl, bw;
     if (!check_restart || bmi08a_get_regs(BMI08_REG_ACCEL_PWR_CTRL, &ctrl, 1, sensor) != BMI08_OK ||
         bmi08g_get_regs(BMI08_REG_GYRO_BANDWIDTH, &bw, 1, sensor) != BMI08_OK)
-        return false; // a bus error shows up in the reading itself
-    if (ctrl == accel_ctrl && bw == gyro_bw)
+        return accel_lost || gyro_lost; // a bus error shows up in the reading itself
+    // Kept until every setting is written again. The register alone would look right halfway
+    accel_lost |= ctrl != accel_ctrl;
+    gyro_lost |= bw != gyro_bw;
+    if (!accel_lost && !gyro_lost)
         return false;
     if (attempts < 5)
     {
         attempts++;
         ESP_LOGW(TAG, "IMU has restarted, configuring it again");
-        if (ctrl != accel_ctrl && bmi08a_set_power_mode(sensor) == BMI08_OK)
-            bmi088_mma_set_meas_conf(sensor);
-        if (bw != gyro_bw)
-            bmi08g_set_meas_conf(sensor);
+        if (accel_lost)
+            accel_lost = bmi08a_set_power_mode(sensor) != BMI08_OK || bmi088_mma_set_meas_conf(sensor) != BMI08_OK;
+        if (gyro_lost)
+            gyro_lost = bmi08g_set_meas_conf(sensor) != BMI08_OK;
     }
     return true;
 }
@@ -507,7 +514,8 @@ esp_err_t bean_imu_read_raw(int16_t accel[3], int16_t gyro[3])
         return ESP_FAIL;
     }
     // All zero is what a switched off accelerometer may give; otherwise look 10 times per second
-    if ((++reads % 40 == 0 || (a.x == 0 && a.y == 0 && a.z == 0)) && restarted())
+    bool zero = a.x == 0 && a.y == 0 && a.z == 0;
+    if (restarted(++reads % 40 == 0 || (zero && !accel_lost && !gyro_lost)))
     {
         return ESP_FAIL;
     }

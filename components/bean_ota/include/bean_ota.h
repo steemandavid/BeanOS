@@ -18,9 +18,9 @@
 #include "bean_ota_verify.h"
 
 // The one-shot confirm flag. Pending means: this boot suppresses auto-arm until
-// the next config save clears it.
+// the next config save clears it. Also true when the flag cannot be read.
 bool bean_ota_confirm_pending(void);
-void bean_ota_confirm_hold(void);  // after a successful update: suppress auto-arm until a config save
+esp_err_t bean_ota_confirm_hold(void); // before an update, or after NVS was erased: no auto-arm until a config save
 void bean_ota_confirm_clear(void); // on the first config save after the update
 
 // A streaming upload session: [app image][OTA_SIG_LEN raw ECDSA P-256 signature]
@@ -40,11 +40,12 @@ esp_err_t bean_ota_upload_feed(bean_ota_upload_t *up, const uint8_t *data, size_
 // (header or signature) or ESP_FAIL (image verification / boot partition).
 esp_err_t bean_ota_upload_finish(bean_ota_upload_t *up);
 
-// Ends a session and frees it. A failed upload leaves the partial image in the
-// inactive slot; the next esp_ota_begin erases it, and the otadata still points
-// at the running slot, so nothing boots from a partial upload.
+// Ends a session and frees it, also after a finish. The start of an image that was
+// not accepted is erased, so the bootloader can never fall back to it.
 void bean_ota_upload_abort(bean_ota_upload_t *up);
 
 // Boot self-test (OTA-05): when the running image has not been confirmed yet,
-// confirm it when the sensors came up, otherwise roll back to the other slot.
-void bean_ota_boot_check(bool imu_ok, bool baro_ok);
+// confirm it when the sensors came up and the settings loaded, otherwise roll back
+// to the other slot. Call it before anything that can restart the device: a restart
+// of an unconfirmed image is a rollback too.
+void bean_ota_boot_check(bool imu_ok, bool baro_ok, bool config_ok);

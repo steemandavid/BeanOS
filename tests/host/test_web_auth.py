@@ -29,7 +29,24 @@ class Commands(unittest.TestCase):
     def test_no_log_reading_while_armed(s):                              # F10
         for path in ("/api/logs/summary", "/api/logs/download"): s.dev.state = "ARMED"; s.assertEqual(s.call("GET", path + "?name=flight_001.bin")[0], 409); s.dev.state = "LANDED"; s.assertEqual(s.call("GET", path + "?name=flight_001.bin")[0], 200)
 
+    def test_a_page_from_a_file_can_read_the_answers(s):                 # B27: the ground station has the Origin "null"
+        def allow(method, path, body=None, **h):
+            c = http.client.HTTPConnection("127.0.0.1", s.srv.server_port, timeout=5); s.addCleanup(c.close); c.request(method, path, json.dumps(body) if body is not None else None, h); r = c.getresponse(); r.read(); return r.getheader("Access-Control-Allow-Origin")
+        s.login(); t = {"X-Bean-Session": s.token}
+        for m, p, b, h in (("POST", "/api/login", {"password": s.dev.password()}, {}), ("POST", "/api/login", {"password": "wrong"}, {}), ("POST", "/api/arm", None, {}), ("GET", "/api/armcode", None, t)):
+            s.assertEqual(allow(m, p, b, Origin="null", **h), "null", p); s.assertIsNone(allow(m, p, b, Origin="http://elsewhere", **h), p); s.login(); t["X-Bean-Session"] = s.token
+        s.assertEqual(allow("GET", "/api/status", Origin="null"), "*")
+    def test_disarm_not_in_flight(s):
+        for state, code in (("LAUNCH", 200), ("LANDED", 200), ("ASCENT", 409), ("MAIN", 409)): s.dev.state = state; s.assertEqual(s.call("POST", "/api/disarm")[0], code); s.assertEqual(s.dev.state, "PRELAUNCH" if code == 200 else state)
+    def test_any_pyro_function_needs_the_code(s):                        # B25
+        s.dev.update({"config_version": 4, "act": {"p2": {"function": "free"}}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}, False); s.dev.running = "pad-password"; s.login(); s.assertEqual(s.call("POST", "/api/arm")[1]["error"], "arm code required")
+
 class Source(unittest.TestCase):
+    def test_an_unread_body_never_holds_up_the_server(s):                # SAF-05: a refused upload blocked a disarm for its whole duration
+        with open(SOURCE, encoding="utf-8") as f: t = f.read()
+        s.assertEqual(t.count("httpd_req_recv(req,"), 1); s.assertIn("uri.handler     = dispatch;", t); s.assertEqual(t.count("httpd_register_uri_handler(server, &uri)"), 1)
+        d = t[t.index("static esp_err_t dispatch("):]; d = d[:d.index("\n}\n")]; s.assertTrue(d.rstrip().endswith("return ESP_FAIL; // closes the connection"))
+        for call in re.findall(r"set_cors(?:_private)?\(req\);\n(.*)", t): s.assertNotIn("set_cors", call)
     def test_every_command_stops_after_a_refusal(s):                     # C1 in the device code itself
         with open(SOURCE, encoding="utf-8") as f: t = f.read()
         s.assertIn("static bool require_privilege(httpd_req_t *req)", t); s.assertEqual(t.count("require_privilege(req)"), 9)

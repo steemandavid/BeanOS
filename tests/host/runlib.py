@@ -144,7 +144,7 @@ class Board:
 
     def event(s, ev, t_us=0, h=0.0, phase=PHASE_GROUND, confirmed=False):
         """A flight event, as act_on_event() of bean_flight.c feeds it."""
-        ctx = Ctx(t_us, float(h), phase, bool(confirmed), False)
+        ctx = Ctx(t_us, float(h), phase, bool(confirmed), False, True)
         s.L.act_event(ctypes.byref(s.a), ctypes.byref(ctx), ev)
 
     def _fire(s, ch, t_us):
@@ -169,12 +169,12 @@ class Board:
                     s.fires.append((t_us, ch))
 
     def tick(s, t_us, h=0.0, phase=PHASE_ASCENT, confirmed=True, recovery_active=False, allowed=True,
-             servo_allowed=False):
+             servo_allowed=False, height_ok=True):
         """One flight run (100 Hz on the device). allowed is what the flight task decides: in a
         flight, and after a restart with a fresh height. servo_allowed is the servo gate of
         poll_actions(): allowed, or the flight has landed. Returns [(channel, op, answer)]."""
         s._advance(t_us)
-        ctx = Ctx(t_us, float(h), phase, bool(confirmed), bool(recovery_active))
+        ctx = Ctx(t_us, float(h), phase, bool(confirmed), bool(recovery_active), bool(height_ok))
         out = (Cmd * 10)()  # 2 * ACT_RUN_CHANNELS plus the servo channels (act_run.h)
         n = s.L.act_run_step(ctypes.byref(s.r), ctypes.byref(s.a), ctypes.byref(ctx), bool(allowed),
                              bool(servo_allowed), out, 10)

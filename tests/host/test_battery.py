@@ -33,6 +33,10 @@ class Bat01Low(unittest.TestCase):
         s.assertEqual(hold(b, 3400, 1)[0], LOW)
 
 class Bat02Critical(unittest.TestCase):
+    def test_separate_dips_do_not_add_up(s):                             # BAT-01: 5 s without interruption
+        b = Battery()
+        for _ in range(10): s.assertEqual(hold(b, 3480, 3)[0], NORMAL); s.assertEqual(hold(b, 3520, 1)[0], NORMAL)
+        s.assertEqual(hold(b, 3480, 6)[0], LOW)
     def test_critical_below_3_3_immediately(s):
         b = Battery()
         s.assertEqual(b.step(3200)[0], CRITICAL)

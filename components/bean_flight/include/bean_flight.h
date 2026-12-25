@@ -48,6 +48,9 @@ void bean_flight_load_settings(void); // after a config change; used from the ne
 esp_err_t bean_flight_arm(const char *who);
 // Also ends LANDED. A logger is then ready for the next flight; pyros that fired need a restart first
 esp_err_t bean_flight_disarm(const char *who);
+// Before a restart: refuses every arming, also the automatic one, until hold is false. false: already armed or in
+// flight, so nothing is held and the restart must not happen
+bool bean_flight_hold_arming(bool hold);
 
 // SAF-12 (FSD 486): the 4-digit arm code the craft displays for a ground arm of the pyros.
 // Request shows a fresh code (valid_ms = its 60 s window); Ok checks an entered code against it.

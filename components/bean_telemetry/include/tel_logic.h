@@ -54,6 +54,32 @@ extern "C"
 #define TEL_EVENT_DISARMED    0x0040u
 #define TEL_EVENT_BACKUP      0x0080u
 
+    // The flight states as they go over the air, the same numbers as flight_state_t (checked in bean_telemetry.c)
+    enum
+    {
+        TEL_STATE_PRELAUNCH,
+        TEL_STATE_ARMED,
+        TEL_STATE_LAUNCH,
+        TEL_STATE_ASCENT,
+        TEL_STATE_DESCENT,
+        TEL_STATE_DROGUE,
+        TEL_STATE_MAIN,
+        TEL_STATE_LANDED
+    };
+
+    // What the events of one frame follow from
+    typedef struct
+    {
+        int previous; // state of the previous tick, -1 at the first one
+        int state;
+        uint8_t fired; // bit n: pyro channel n really fired
+        uint8_t drogue, main, backup; // bit n: pyro channel n has this function
+    } tel_moment_t;
+
+    // The TEL_EVENT_* bits of this moment. A parachute event means that a channel fired for it, never only that the
+    // flight got that far: after a landing without a pulse the charge is still live
+    uint16_t tel_events(const tel_moment_t *m);
+
     // One frame as the encoder takes it. Every field maps 1:1 onto the FSD 13.2 table;
     // the wrapper fills it from the flight status, the battery and the act layers.
     typedef struct

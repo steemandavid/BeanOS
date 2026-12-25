@@ -242,5 +242,180 @@ class PagePlaywright(unittest.TestCase):
         s.assertEqual(s.errors, [])
 
 
+    # ---- frames as if they came from the dongle
+    def feed(s, frames, mac="D0CF1309B5C0"):
+        lines = ""
+        for f in frames:
+            raw = telib.build_frame(f)
+            lines += f"T {mac} {raw[:21].hex()} {raw[21] | raw[22] << 8:04x}\n"
+        s.p.evaluate("(t) => feedText(t)", lines)
+
+    @staticmethod
+    def flight(n, start=0, boot=1000, **kw):
+        base = dict(state=3, flags=1, batt_mv=4000, height_dm=100, vz_dm_s=0, accel_dm_s2=98, tilt_deg=0, channels=0, events=0)
+        return [telib.Frame(seq=start + i, tboot_ms=boot + i * 200, **{**base, **kw}) for i in range(n)]
+
+    def record_file(s):
+        """A file that, like the real one, only has the data after the writer was closed. fail: the disk is full."""
+        s.p.evaluate("""() => {
+          window.disk = { data: [], fail: false };
+          window.showSaveFilePicker = async () => ({ name: 'flight.bin', createWritable: async (o) => {
+            let copy = o && o.keepExistingData ? [...disk.data] : [];
+            return { write: async (w) => { if (disk.fail) throw new Error('disk full.'); w.data.forEach((b, i) => { copy[w.position + i] = b; }); },
+                     close: async () => { disk.data = copy; }, abort: async () => {} };
+          } });
+        }""")
+        s.p.click("#rec-start")
+        s.p.wait_for_selector("#rec-stop:enabled")
+
+    def test_recording_is_in_the_file_without_a_stop(s):                    # TEL-05
+        s.p.goto("file://" + PAGE)
+        s.record_file()
+        s.feed(s.flight(10))
+        s.p.wait_for_function("disk.data.length === 230", timeout=8000)
+        s.feed(s.flight(5, start=10, boot=3000))
+        s.p.wait_for_function("disk.data.length === 345", timeout=8000)
+        want = b"".join(telib.build_frame(f) for f in s.flight(10) + s.flight(5, start=10, boot=3000))
+        s.assertEqual(bytes(s.p.evaluate("disk.data")), want)
+
+    def test_write_errors_show_and_lose_nothing(s):
+        s.p.goto("file://" + PAGE)
+        s.record_file()
+        s.p.evaluate("disk.fail = true")
+        s.feed(s.flight(10))
+        s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('NOT SAVED')", timeout=8000)
+        s.p.evaluate("disk.fail = false")
+        s.p.evaluate("feedText('T D0CF1309B5C0 ' + '00'.repeat(21) + ' 0000\\n')")
+        s.p.click("#rec-stop")
+        s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('Recorded 10')")
+        s.assertEqual(s.p.evaluate("[disk.data.length, recBad]"), [230, 1])
+        s.feed(s.flight(5, start=10, boot=3000))                             # after the stop nothing is recorded
+        s.assertEqual(s.p.evaluate("memLog.length"), 10)
+
+    def test_time_continues_after_a_restart_in_flight(s):
+        s.p.goto("file://" + PAGE)
+        s.feed(s.flight(10, start=500, boot=90000))
+        s.feed(s.flight(10, start=0, boot=700))
+        times = s.p.evaluate("live.store.map((f) => f.t)")
+        s.assertEqual(times, sorted(times))
+        s.assertGreaterEqual(times[0], 0)
+        s.assertIn("RESTARTED", s.p.locator("#events-list").inner_text())
+        s.assertEqual(s.p.evaluate("live.recv.lost"), 0)
+
+    def test_playback_never_mixes_with_live(s):
+        s.p.goto("file://" + PAGE)
+        s.feed(s.flight(3, height_dm=100))
+        tmp = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
+        tmp.write(b"".join(telib.build_frame(f) for f in s.flight(20, height_dm=5000)))
+        tmp.close()
+        s.addCleanup(os.unlink, tmp.name)
+        s.p.set_input_files("#rec-file", tmp.name)                          # the craft is sending: refused
+        s.p.wait_for_function("document.querySelector('#rec-status').textContent.includes('Disconnect the dongle')")
+        s.p.evaluate("lastGoodAt -= 20000")
+        s.p.set_input_files("#rec-file", tmp.name)
+        s.p.wait_for_selector("#playback:not(.hidden)")
+        s.p.wait_for_function("document.querySelector('#v-height').textContent === '500.0 m'")
+        s.assertIn("not live", s.p.locator("#live-title").inner_text().lower())
+        s.feed(s.flight(1, start=3, boot=1600, height_dm=120))              # the craft sends again: back to live
+        s.p.wait_for_function("document.querySelector('#v-height').textContent === '12.0 m'")
+        s.assertTrue(s.p.locator("#playback").is_hidden())
+        s.assertEqual((s.p.evaluate("live.store.length"), s.p.locator("#x-height").inner_text()), (4, "12.0 m"))
+
+
+class PageAndCraft(unittest.TestCase):
+    """B27, TEL-06, TEL-07, TEL-10: the page opened as a file, with the web server of the craft on another address."""
+    setUpClass = classmethod(PagePlaywright.setUpClass.__func__)
+    tearDownClass = classmethod(PagePlaywright.tearDownClass.__func__)
+    tearDown = PagePlaywright.tearDown
+
+    def setUp(s):
+        import fake_device
+        s.dev, s.srv = fake_device.serve()
+        s.addCleanup(s.srv.server_close)
+        s.addCleanup(s.srv.shutdown)
+        PagePlaywright.setUp(s)
+        s.alerts, s.password = [], s.dev.password()
+        s.p.on("dialog", s.dialog)
+
+    def dialog(s, d):
+        if d.type == "alert":
+            s.alerts.append(d.message)
+            d.accept()
+        elif "WiFi password" in d.message:
+            d.accept(s.password)
+        elif "arm code" in d.message:
+            d.accept(d.message.split()[-1])
+        else:
+            d.accept()
+
+    def connect(s):
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-platform")
+        s.p.fill("#host-input", f"127.0.0.1:{s.srv.server_port}")
+        s.p.click("#connect-btn")
+        s.p.wait_for_selector("#cfg-form:not(.hidden)")
+        s.p.wait_for_function("document.querySelector('#conn-state').textContent === 'connected'")
+
+    def state(s, text):
+        s.p.wait_for_function("(t) => document.querySelector('#p-state').textContent === t", arg=text)
+
+    def test_login_arm_with_code_and_disarm(s):
+        s.dev.update({"config_version": 4, "act": {"p0": {"function": "drogue"}}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}, False)
+        s.dev.running = s.password = "pad-password"
+        s.connect()
+        s.p.click("#arm-btn")
+        s.state("ARMED")
+        s.p.click("#arm-btn")
+        s.state("PRELAUNCH")
+        s.assertEqual(s.alerts, [])
+
+    def test_a_refusal_says_why(s):
+        s.password = "wrong"
+        s.connect()
+        s.p.click("#arm-btn")
+        s.p.wait_for_function("document.querySelector('#dlg').open && document.querySelector('#dlg-text').textContent === 'wrong password'")
+        s.assertEqual(s.dev.state, "PRELAUNCH")
+
+    def test_settings(s):
+        s.connect()
+        s.p.fill("#c-flight-launch_accel_g", "3")
+        s.p.click("#cfg-save")
+        s.p.click("#dlg-yes")
+        s.p.wait_for_function("cfg && cfg.flight.launch_accel_g === 3")
+        s.assertEqual(s.dev.config["flight"]["launch_accel_g"], 3)
+
+    def test_update_asks_first(s):
+        s.dev.battery = 3600
+        s.dev.ota_pending = True
+        s.dev.telemetry_problem = "telemetry: the frames are not sent"
+        s.connect()
+        s.p.wait_for_selector("#ota-confirm", state="visible")              # B32
+        s.assertIn("frames are not sent", s.p.locator("#p-problems").inner_text())
+        with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+            f.write(bytes(2000))
+            f.flush()
+            with s.p.expect_event("dialog", lambda d: d.type == "alert"):
+                s.p.set_input_files("#ota-file", f.name)
+        s.assertIn("battery too low", s.alerts[0])
+        s.assertEqual([path for path, _ in s.dev.posts], ["/api/ota?check=1"])
+
+    def test_no_answer_is_not_a_safe_state(s):                              # TEL-03
+        s.connect()
+        s.state("PRELAUNCH")
+        s.dev.silent = True
+        s.state("unknown, last seen PRELAUNCH")
+        s.assertEqual(s.p.locator("#p-armed").inner_text(), "may be ARMED")
+        s.p.click("#disconnect-btn")
+        s.assertEqual(s.p.locator("#conn-state").inner_text(), "not connected")
+
+    def test_connecting_twice_leaves_no_timers(s):
+        s.p.add_init_script("window.timers = new Set(); const a = setInterval, b = clearInterval; window.setInterval = (...x) => { const i = a(...x); timers.add(i); return i; }; window.clearInterval = (i) => { timers.delete(i); b(i); };")
+        s.connect()
+        n = s.p.evaluate("timers.size")
+        for _ in range(3):
+            s.p.click("#connect-btn")
+        s.assertEqual(s.p.evaluate("timers.size"), n)
+
+
 if __name__ == "__main__":
     unittest.main()

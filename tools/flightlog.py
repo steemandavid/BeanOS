@@ -6,6 +6,8 @@ SIZE = {ord("I"): 18, ord("B"): 12, ord("E"): 19, ord("V"): 25, ord("P"): 8, ord
 STATES = ["PRELAUNCH", "ARMED", "LAUNCH", "ASCENT", "DESCENT", "DROGUE", "MAIN", "LANDED"]
 REASONS = ["none", "user", "accel", "height", "false_launch", "decel", "time_limit", "relight", "velocity", "velocity_unconfirmed",
            "baro_descent", "backup_timer", "still", "restart", "fast_descent", "sensor_failed"]
+FUNCTIONS = ["off", "drogue", "main", "backup", "free"]
+PYRO = ["fired", "not_armed", "bad_config", "no_recovery", "not_confirmed", "not_apogee", "already_fired", "usb", "pending", "busy", "cancelled"]
 HEAD = "tijd_s,fase,druk_pa,temp_c,hoogte_m,ax_ms2,ay_ms2,az_ms2,gx_rads,gy_rads,gz_rads,batterij_v,begrensd\n"
 
 def name(names, k): return names[k] if k < len(names) else "UNKNOWN" if names is STATES else "unknown"      # a damaged record can hold any number
@@ -49,7 +51,8 @@ def convert(b, out):
         elif typ == "V":
             k, a, z, why = r[5:9]; hgt, v, vi, bv, tilt, timer, fl = struct.unpack_from("<i5hB", r, 9)
             if k == 1: state = name(STATES, z)
-            s["events"].append(dict(t=dt/1e4, type=name(["", "state", "burnout", "relight"], k), to=name(STATES, z), reason=name(REASONS, why), height=hgt/100, v=v/10, vi=vi/10, bv=bv/10, tilt=tilt/10, timer=timer/10, flags=fl))
+            pyro = k == 4      # channel, function and result instead of phases and reason
+            s["events"].append(dict(t=dt/1e4, type=f"pyro P{a}" if pyro else name(["", "state", "burnout", "relight"], k), to=name(FUNCTIONS if pyro else STATES, z), reason=name(PYRO if pyro else REASONS, why), height=hgt/100, v=v/10, vi=vi/10, bv=bv/10, tilt=tilt/10, timer=timer/10, flags=fl))
     return s
 
 def summary(b):

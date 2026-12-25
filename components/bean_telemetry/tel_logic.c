@@ -116,3 +116,25 @@ bool tel_mac_parse(const char *text, uint8_t out[6])
         return false; // 00:00:00:00:00:00 is not a destination
     return (first & 0x01u) == 0u; // unicast: the multicast bit is clear
 }
+
+uint16_t tel_events(const tel_moment_t *m)
+{
+    uint16_t ev = 0;
+    if (m->state >= TEL_STATE_LAUNCH)
+        ev |= TEL_EVENT_LAUNCH;
+    if (m->state >= TEL_STATE_DESCENT && m->state <= TEL_STATE_MAIN)
+        ev |= TEL_EVENT_APOGEE;
+    if (m->state == TEL_STATE_LANDED)
+        ev |= TEL_EVENT_LANDED;
+    if (m->fired & m->drogue)
+        ev |= TEL_EVENT_DROGUE;
+    if (m->fired & m->main)
+        ev |= TEL_EVENT_MAIN;
+    if (m->fired & m->backup)
+        ev |= TEL_EVENT_BACKUP;
+    if (m->previous == TEL_STATE_LAUNCH && m->state == TEL_STATE_ARMED)
+        ev |= TEL_EVENT_FALSE_START;
+    if (m->previous > TEL_STATE_PRELAUNCH && m->state == TEL_STATE_PRELAUNCH)
+        ev |= TEL_EVENT_DISARMED;
+    return ev;
+}

@@ -5,7 +5,7 @@ void bean_ota_split_init(bean_ota_split_t *s, int (*commit)(const uint8_t *data,
 {
     memset(s, 0, sizeof(*s));
     s->commit = commit;
-    s->arg = arg;
+    s->arg    = arg;
 }
 
 // Keeps the first 16 bytes of the stream and checks the image header once they are
@@ -29,7 +29,7 @@ static size_t feed_head(bean_ota_split_t *s, const uint8_t *data, size_t len)
         if (!bean_ota_header_ok(s->head, s->head_len))
         {
             s->failed = true;
-            s->err = OTA_ERR_HEADER;
+            s->err    = OTA_ERR_HEADER;
         }
     }
     return copy;
@@ -57,7 +57,7 @@ int bean_ota_split_feed(bean_ota_split_t *s, const uint8_t *data, size_t len)
         if (rc != 0)
         {
             s->failed = true;
-            s->err = rc;
+            s->err    = rc;
             return rc;
         }
     }
@@ -88,7 +88,7 @@ int bean_ota_split_feed(bean_ota_split_t *s, const uint8_t *data, size_t len)
             if (rc != 0)
             {
                 s->failed = true;
-                s->err = rc;
+                s->err    = rc;
                 return rc;
             }
             memcpy(s->tail, data + off + take - OTA_SIG_LEN, OTA_SIG_LEN);
@@ -99,7 +99,7 @@ int bean_ota_split_feed(bean_ota_split_t *s, const uint8_t *data, size_t len)
             if (rc != 0)
             {
                 s->failed = true;
-                s->err = rc;
+                s->err    = rc;
                 return rc;
             }
             memmove(s->tail, s->tail + take, OTA_SIG_LEN - take);
@@ -118,7 +118,7 @@ int bean_ota_split_finish(bean_ota_split_t *s, const uint8_t **sig)
     if (s->tail_len < OTA_SIG_LEN)
     {
         s->failed = true;
-        s->err = OTA_ERR_SHORT;
+        s->err    = OTA_ERR_SHORT;
         return OTA_ERR_SHORT;
     }
     *sig = s->tail;
@@ -147,23 +147,24 @@ int bean_ota_rs_to_der(const uint8_t rs[OTA_SIG_LEN], uint8_t *der, size_t der_c
         s_off++;
     size_t r_len = OTA_SIG_LEN / 2 - r_off;
     size_t s_len = OTA_SIG_LEN / 2 - s_off;
-    size_t need = 2 + (2 + r_len + (rs[r_off] & 0x80 ? 1 : 0)) + (2 + s_len + (rs[OTA_SIG_LEN / 2 + s_off] & 0x80 ? 1 : 0));
+    size_t need =
+      2 + (2 + r_len + (rs[r_off] & 0x80 ? 1 : 0)) + (2 + s_len + (rs[OTA_SIG_LEN / 2 + s_off] & 0x80 ? 1 : 0));
     if (der_cap < need)
         return -1;
 
-    size_t o = 0;
-    der[o++] = 0x30;
-    der[o++] = (uint8_t)(need - 2); // at most 70, so the short-form length fits in one byte
+    size_t o     = 0;
+    der[o++]     = 0x30;
+    der[o++]     = (uint8_t)(need - 2); // at most 70, so the short-form length fits in one byte
     size_t r_pad = (rs[r_off] & 0x80) ? 1 : 0; // the 0x00 prefix is content, so it counts in the INTEGER length
-    der[o++] = 0x02;
-    der[o++] = (uint8_t)(r_len + r_pad);
+    der[o++]     = 0x02;
+    der[o++]     = (uint8_t)(r_len + r_pad);
     if (r_pad)
         der[o++] = 0x00;
     memcpy(der + o, rs + r_off, r_len);
     o += r_len;
     size_t s_pad = (rs[OTA_SIG_LEN / 2 + s_off] & 0x80) ? 1 : 0;
-    der[o++] = 0x02;
-    der[o++] = (uint8_t)(s_len + s_pad);
+    der[o++]     = 0x02;
+    der[o++]     = (uint8_t)(s_len + s_pad);
     if (s_pad)
         der[o++] = 0x00;
     memcpy(der + o, rs + OTA_SIG_LEN / 2 + s_off, s_len);

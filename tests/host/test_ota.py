@@ -275,14 +275,35 @@ class TestUpload(unittest.TestCase):
         return code
 
     def signed_upload(s):
-        """A fake image signed with the private key that matches the committed public key."""
-        key = serialization.load_pem_private_key(open(PRIVKEY, "rb").read(), password=None)
+        """A fake image and a key made for this test, which the fake device then accepts. So no private key is needed, and CI runs it too."""
+        key = ec.generate_private_key(ec.SECP256R1())
+        s.dev.ota_pub = key.public_key()
         image = fake_image(2048)
         der = key.sign(image, ec.ECDSA(hashes.SHA256()))
         r, s_ = utils.decode_dss_signature(der)
         return image + r.to_bytes(32, "big") + s_.to_bytes(32, "big")
 
-    @unittest.skipUnless(os.path.exists(PRIVKEY), "no OTA private key to sign with")
+    @unittest.skipUnless(os.path.exists(PRIVKEY), "no OTA private key on this computer")
+    def test_the_real_key_matches_the_firmware(s):
+        with open(PRIVKEY, "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), password=None)
+        s.assertEqual(key.public_key().public_numbers(), fake_device.ota_public_key().public_numbers())
+
+    def test_check_before_the_upload(s):                                   # the page asks this first, without a body
+        check = lambda: s.call("POST", "/api/ota?check=1")
+        s.assertEqual(check()[0], 401)
+        s.login()
+        s.assertEqual(check(), (200, {"ready": True}))
+        s.assertEqual((s.dev.ota_accepted, s.dev.reboots), (0, 0))
+        s.dev.battery = 3650
+        s.assertEqual(check()[0], 409)                                     # OTA-03
+        s.dev.battery = 3950
+        s.dev.review = True
+        s.assertEqual(check()[0], 200)                                     # OTA-05: the new firmware rolls back by itself
+        s.dev.review = False
+        s.dev.state = "ARMED"
+        s.assertEqual(check()[0], 409)
+
     def test_valid_upload_is_accepted(s):
         s.assertEqual(s.login(), 200)
         upload = s.signed_upload()
@@ -296,9 +317,7 @@ class TestUpload(unittest.TestCase):
         s.assertFalse(s.dev.ota_pending)
 
     def test_real_key_rejects_a_foreign_signature(s):
-        """With the real key present, an upload signed by another key is refused."""
-        if not os.path.exists(PRIVKEY):
-            s.skipTest("no OTA private key")
+        """An upload signed by another key than the one in the firmware is refused."""
         s.login()
         other = ec.generate_private_key(ec.SECP256R1())
         image = fake_image(2048)
@@ -317,8 +336,6 @@ class TestUpload(unittest.TestCase):
         s.assertEqual(s.call("POST", "/api/ota", raw=fake_image(300) + b"\x00" * 64)[0], 409)
 
     def test_confirm_flag_clears_on_a_saved_config(s):                     # B32 / OTA-07
-        if not os.path.exists(PRIVKEY):
-            s.skipTest("no OTA private key to sign with")
         s.login()
         s.assertEqual(s.call("POST", "/api/ota", raw=s.signed_upload()), (200, {"updated": True, "rebooting": True}))
         s.assertEqual(s.call("GET", "/api/status")[1]["ota_confirm_pending"], True)

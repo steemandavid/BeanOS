@@ -48,13 +48,13 @@ class Rules(unittest.TestCase):
         s.assertEqual(update({**V, "flight": {"auto_arm_pyros": True}}, fix=True)["config"], DEFAULTS)
     def test_conflicting_but_allowed_combinations_warn(s):               # ACT-08
         two = lambda a, b: update({**V, "act": {"p0": {"function": a}, "p1": {"function": b}}})
-        u = two("drogue", "drogue"); s.assertTrue(u["ok"]); s.assertEqual(u["errors"], []); s.assertEqual(u["warnings"], ["more than one drogue without a back-up function"])
-        s.assertEqual(two("main", "main")["warnings"], ["more than one main parachute without a back-up function", "a main parachute without a drogue never fires"])
+        u = two("drogue", "drogue"); s.assertTrue(u["ok"]); s.assertEqual(u["errors"], []); s.assertEqual(u["warnings"], ["more than one drogue: only the first channel fires, make the other a back-up"])
+        s.assertEqual(two("main", "main")["warnings"], ["more than one main parachute: only the first channel fires, make the other a back-up", "a main parachute without a drogue never fires"])
         u = update({**V, "act": {"p0": {"function": "backup"}}}); s.assertTrue(u["ok"]); s.assertEqual(u["warnings"], ["a back-up function without a drogue or main parachute to back up"])
         # ACT-08: a back-up of the drogue with a main but no drogue is the targeted case
         s.assertEqual(update({**V, "act": {"p0": {"function": "main"}, "p2": {"function": "backup", "backup_of": "drogue"}}})["warnings"], ["a main parachute without a drogue never fires", "a back-up of the drogue without a drogue never fires"])
         s.assertTrue(update({**V, "act": {"p0": {"function": "drogue"}, "p2": {"function": "backup", "backup_of": "drogue"}}})["warnings"] == [])
-        u = update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "drogue"}, "p2": {"function": "backup"}}}); s.assertEqual(u["warnings"], [])
+        u = update({**V, "act": {"p0": {"function": "drogue"}, "p1": {"function": "drogue"}, "p2": {"function": "backup"}}}); s.assertEqual(len(u["warnings"]), 1)   # a back-up does not make the second drogue fire
         s.assertEqual(two("drogue", "main")["warnings"], []); s.assertEqual(two("drogue", "free")["warnings"], [])
     def test_a_pyro_flight_without_a_drogue(s):                          # B25, SAF-03, ACT-08
         one = lambda a, **kw: update({**V, "act": {"p0": {"function": a, **kw}}})
@@ -98,8 +98,17 @@ class Rules(unittest.TestCase):
             u = update({**V, "act": a}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"], a)
         u = update({**V, "flight": {"main_altitude_m": "150"}}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"])
         s.assertTrue(update({"bean_webui": 1, **{p.split(".")[0]: 1 for p in RULES}, "flight": {"launch_accel_g": 99}}, fix=True)["review"])
-        many = {"k%d" % i: {} for i in range(40)}
-        for a in ({}, {"p0": {"function": "off"}}, {"p0": {"function": "backup"}}, {"p1": {"function": "free"}}, {"p0": {"trigger": "burnout"}}, {"s0": {"trigger": "landing"}}, many): s.assertFalse   # "landing" is valid on a servo only(update({**V, "act": a}, fix=True)["review"], a)
+        for a in ({"p0": "drogue"}, {"P0": {"function": "drogue"}}, {"p0": {"fucntion": "drogue"}}, {"p2": {"delay_s": 61}}, {"p2": {"min_altitude_m": 5000}}, {"p0": {"trigger": "landing"}},
+                  {"k%d" % i: {} for i in range(40)}): s.assertTrue(update({**V, "act": a}, fix=True)["review"], a)
+        for c in ({"Act": {"p0": {"function": "drogue"}}}, {"flight": 5}, {"flight": {"main_altitude": 100}}, {"flight": {"apogee_delay_s": 9}}, {"flight": {"recovery": "dual"}}): s.assertTrue(update({**V, **c}, fix=True)["review"], c)
+        for a in ({}, {"p0": {"function": "off"}}, {"p0": {"function": "backup"}}, {"p1": {"function": "free"}}, {"p0": {"trigger": "burnout"}}, {"s0": {"trigger": "landing"}}):   # "landing" is valid on a servo only
+            s.assertFalse(update({**V, "act": a}, fix=True)["review"], a)
+        s.assertFalse(update({"config_version": 2, "old": 1, "flight": {"gone": 1}}, fix=True)["review"])   # an older file may hold old names
+    def test_automatic_arming_for_a_free_action_alone(s):                # B25
+        for fn, ok in (("off", False), ("free", True), ("drogue", True)): s.assertEqual(update({**V, "flight": {"auto_arm_pyros": True}, "act": {"p2": {"function": fn}}})["ok"], ok, fn)
+    def test_a_free_action_below_the_descent_limit_warns(s):             # B36
+        w = lambda h: [x for x in update({**V, "act": {"p2": {"function": "free", "trigger": "altitude_down", "min_altitude_m": h}}})["warnings"] if "15 m" in x]
+        s.assertTrue(w(15)); s.assertFalse(w(16))
     def test_bad_text(s):                                                # CFG-03
         for b in (b"", b"{", b"[]", b"5", b"null", b"{} x", b"{}{}", b'{"a":1', b"\0", b"[" * 5000, b'{"a":' * 900 + b"1" + b"}" * 900, b'{"a":"' + b"\\"): s.assertIsNone(parse(b), b[:20])
         s.assertEqual(parse(b' {"a":"]}[{\\"["}\r\n'), {"a": ']}[{"['})
@@ -146,7 +155,13 @@ class OlderFiles(unittest.TestCase):                                     # CFG-1
             s.assertTrue(any("is now a function per channel in the act group" in n for n in u["notes"]), u["notes"])
         s.assertEqual(leaves(update({"config_version": 3, "flight": {"recovery": "single", "apogee_channel": 2}})["config"])["act.p2.function"], "drogue")
         c = leaves(update({"config_version": 3, "flight": {"recovery": "dual", "apogee_channel": 3, "main_channel": 1}})["config"]); s.assertEqual((c["act.p3.function"], c["act.p1.function"]), ("drogue", "main"))
-        s.assertEqual(leaves(update({"config_version": 3, "flight": {"recovery": "dual", "apogee_channel": 9}})["config"])["act.p0.function"], "drogue")   # bad number, default channel
+        for f in ({"recovery": "dual", "apogee_channel": 9}, {"recovery": "single", "apogee_channel": 4}, {"recovery": "Dual"}, {"recovery": None},   # never another channel in silence
+                  {"recovery": "dual", "apogee_channel": 1, "main_channel": 9}, {"recovery": "dual", "apogee_channel": 1}, {"recovery": "dual", "apogee_channel": 2, "main_channel": 2}):
+            s.assertFalse(update({"config_version": 3, "flight": dict(f)})["ok"], f); u = update({"config_version": 3, "flight": dict(f)}, fix=True); s.assertTrue(u["review"], f)
+    def test_third_version_leaves_nothing_of_the_current_channels(s):    # CFG-13
+        mine = copy.deepcopy(DEFAULTS); mine["act"]["p1"]["function"] = "drogue"; mine["act"]["p2"]["function"] = "main"
+        fns = lambda f: [update({"config_version": 3, "flight": f}, mine)["config"]["act"]["p%d" % i]["function"] for i in range(4)]
+        s.assertEqual(fns({"recovery": "logger"}), ["off"] * 4); s.assertEqual(fns({"recovery": "single", "apogee_channel": 0}), ["drogue", "off", "off", "off"])
     def test_original_beanos(s):
         old = json.loads(read("tests", "host", "data", "conf_upstream.json")); old["bean_webui"]["wifi"]["sta"]["ssid"] = "Home"
         for fix in (True, False): u = update(old, fix=fix); s.assertTrue(u["ok"], u["errors"]); s.assertEqual(u["config"]["bean_webui"]["wifi"]["sta"]["ssid"], "Home"); s.assertTrue(any("bean_core" in n for n in u["notes"])); s.assertEqual(set(leaves(u["config"])), set(leaves(DEFAULTS)))
@@ -183,6 +198,10 @@ class Saving(unittest.TestCase):                                         # CFG-1
         s.assertGreater(cut, 3)
     def test_removed_file_gives_defaults(s): save(s.d, MINE); save(s.d, MINE); os.unlink(s.f("conf.json")); s.assertEqual(load(s.d), (MISSING, None))
     def test_windows_editor(s): s.put("conf.json", b"\xef\xbb\xbf" + json.dumps(MINE, indent=1).replace("\n", "\r\n").encode()); s.assertEqual(load(s.d), (OK, MINE))
+    def test_a_file_that_cannot_be_opened_is_not_missing(s):             # CFG-03: the defaults may not replace it without a review
+        save(s.d, MINE); os.chmod(s.f("conf.json"), 0)
+        if os.access(s.f("conf.json"), os.R_OK): s.skipTest("runs as root")
+        s.assertEqual(load(s.d), (DAMAGED, None)); os.chmod(s.f("conf.bad"), 0o600); s.assertGreater(os.path.getsize(s.f("conf.bad")), 100)
     def test_no_space(s): s.assertEqual(save(s.f("missing"), MINE)[0], 0)
 
 if __name__ == "__main__": unittest.main()

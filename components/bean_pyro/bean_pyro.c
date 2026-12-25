@@ -15,7 +15,6 @@
 #include "bean_pyro.h"
 #include "pyro_logic.h"
 #include "bean_context.h" // PIN_PYRO_*
-#include "bean_battery.h" // only for the bench simulation
 #include <stdint.h>
 #include <string.h>
 #include <driver/gpio.h>
@@ -55,8 +54,15 @@ typedef struct
 {
     int channel;
     int pulse_ms;
+    bool recovery; // drogue, main or back-up; false for a free action
     pyro_fire_t fire; // delay (apogee_lock_s / apogee_delay_s) and session
 } pyro_request_t;
+
+// ACT-04: a parachute never waits for a free action. A free action is only taken when nothing else is on its way, so
+// it is never queued in front of a parachute, and its pulse is cut short when a parachute is asked meanwhile.
+// Both counters change under slot_lock
+static int requests_open; // taken by the executor, until the end of the pulse
+static volatile int recovery_waiting; // parachute requests that the fire task has not picked up yet
 
 // What became of the last request of each channel, for the flight task
 typedef struct
@@ -100,11 +106,11 @@ static void keep_slots(void)
     k->crc             = kept_crc(k);
 }
 
-// A simulated flight on USB must not drive real pins
+// A simulated flight never drives real pins, on USB or on the battery
 static bool on_bench(void)
 {
 #if defined(BEAN_FLIGHT_SIM) && !defined(BEAN_PYRO_SIM)
-    return bean_battery_is_usb_powered();
+    return true;
 #else
     return false;
 #endif
@@ -120,7 +126,7 @@ static int sim_fire_count   = 0;
 // The only place a pyro pin is ever driven. Runs on the dedicated fire task.
 // Device-only: the sim build records the request instead of touching a pin.
 #ifndef BEAN_PYRO_SIM
-static void pyro_drive(int channel, int pulse_ms)
+static void pyro_drive(int channel, int pulse_ms, bool recovery)
 {
     gpio_num_t pin = pyro_pins[channel];
     // The pin is already output + pulled low + latched low (io_lock_pyros); the
@@ -128,7 +134,18 @@ static void pyro_drive(int channel, int pulse_ms)
     // to drive it can never spike it high by accident.
     gpio_hold_dis(pin);
     gpio_set_level(pin, 1); // fire is high (SAF-01)
-    vTaskDelay(pdMS_TO_TICKS(pulse_ms));
+    if (recovery)
+    {
+        vTaskDelay(pdMS_TO_TICKS(pulse_ms));
+    }
+    else
+    { // ACT-04: make way for a parachute, but not before the shortest pulse the settings allow
+        const TickType_t whole = pdMS_TO_TICKS(pulse_ms), least = pdMS_TO_TICKS(PYRO_PULSE_MIN_MS);
+        for (TickType_t t = 0; t < whole && (t < least || recovery_waiting == 0); t++)
+        {
+            vTaskDelay(1);
+        }
+    }
     gpio_set_level(pin, 0); // back to safe
     gpio_hold_en(pin); // re-latch: SAFE even if the next instruction never runs
 }
@@ -143,7 +160,10 @@ static void fire_task(void *arg)
         if (xQueueReceive(fire_queue, &req, portMAX_DELAY) != pdPASS)
             continue;
         if (req.channel < 0 || req.channel >= PYRO_CHANNELS)
-            continue; // never drive an unknown pin (SAF-01)
+            continue; // never drive an unknown pin (SAF-01). request_fire() never queues one
+        taskENTER_CRITICAL(&slot_lock);
+        recovery_waiting -= req.recovery;
+        taskEXIT_CRITICAL(&slot_lock);
 
         // One channel at a time (SAF-04): this task handles one request at a time, for the whole
         // delay plus pulse, so a second pulse can only start after the last one has ended.
@@ -177,9 +197,12 @@ static void fire_task(void *arg)
             sim_last_pulse   = req.pulse_ms;
             sim_fire_count++;
 #else
-            pyro_drive(req.channel, req.pulse_ms);
+            pyro_drive(req.channel, req.pulse_ms, req.recovery);
 #endif
         }
+        taskENTER_CRITICAL(&slot_lock);
+        requests_open--;
+        taskEXIT_CRITICAL(&slot_lock);
     }
 }
 
@@ -283,7 +306,7 @@ void bean_pyro_disarm(void)
 }
 
 // Non-blocking: never stall the flight. The fire task does the waiting and the latch.
-static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_gate, uint32_t delay_ms)
+static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_gate, uint32_t delay_ms, bool recovery)
 {
     if (!pyro_ready || channel < 0 || channel >= PYRO_CHANNELS)
         return PYRO_BAD_CONFIG;
@@ -292,7 +315,7 @@ static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_ga
         .flight_confirmed = true, // the flight only calls this in a confirmed flight
         .at_apogee        = apogee_gate,
     };
-    pyro_request_t req = { .channel = channel };
+    pyro_request_t req = { .channel = channel, .recovery = recovery };
     uint64_t now       = (uint64_t)esp_timer_get_time();
     taskENTER_CRITICAL(&slot_lock);
     pyro_reason_t reason;
@@ -300,18 +323,28 @@ static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_ga
     {
         reason = PYRO_BUSY; // a request of this channel is already on its way: never two pulses (SAF-04)
     }
+    else if (!recovery && requests_open > 0)
+    {
+        reason = PYRO_BUSY; // ACT-04: a free action never queues, the flight task asks again
+    }
     else
     {
         pyro_logic_t *slot = &slots.ch[channel];
         reason             = pyro_fire_request(&req.fire, slot, &ctx, apogee_gate, now, delay_ms);
         req.pulse_ms       = slot->pulse_ms;
         if (reason == PYRO_PENDING)
+        {
             results[channel].reason = PYRO_PENDING; // before the queue: the fire task preempts this one
+            requests_open++;
+            recovery_waiting += recovery;
+        }
     }
     taskEXIT_CRITICAL(&slot_lock);
     if (reason == PYRO_PENDING && xQueueSend(fire_queue, &req, 0) != pdPASS)
     {
         taskENTER_CRITICAL(&slot_lock);
+        requests_open--;
+        recovery_waiting -= recovery;
         if (results[channel].reason == PYRO_PENDING) // the flight task asks again
             results[channel].reason = PYRO_BUSY;
         taskEXIT_CRITICAL(&slot_lock);
@@ -323,21 +356,21 @@ static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_ga
 pyro_reason_t bean_pyro_on_apogee(int channel, bool recovery_set, uint32_t delay_ms)
 {
     // The drogue (or the only parachute) fires at the confirmed apogee (SAF-03)
-    return request_fire(channel, recovery_set, true, delay_ms);
+    return request_fire(channel, recovery_set, true, delay_ms, true);
 }
 
 pyro_reason_t bean_pyro_on_main(int channel, bool dual_set, uint32_t delay_ms)
 {
     // The main parachute fires on its altitude decision: the apogee gate does not apply
-    return request_fire(channel, dual_set, false, delay_ms);
+    return request_fire(channel, dual_set, false, delay_ms, true);
 }
 
-pyro_reason_t bean_pyro_fire(int channel, bool recovery_set, uint32_t delay_ms)
+pyro_reason_t bean_pyro_fire(int channel, bool recovery_set, uint32_t delay_ms, bool backup)
 {
-    // V5 (FSD 13.1): the back-up of a failed recovery (ACT-04) and a free action on a pyro channel
+    // V5 (FSD 13.1): the back-up of a parachute (ACT-10) and a free action on a pyro channel
     // (ACT-02, ACT-03). The flight decided the moment, so there is no phase gate here; every other
     // SAF gate is the same as for a parachute: recovery set, armed, confirmed, not fired before.
-    return request_fire(channel, recovery_set, false, delay_ms);
+    return request_fire(channel, recovery_set, false, delay_ms, backup);
 }
 
 pyro_reason_t bean_pyro_result(int channel, uint64_t *at_us)

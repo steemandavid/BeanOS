@@ -47,7 +47,9 @@ Not tested yet, and why:
 - **On the device:** the OTA round-trip is verified (2026-12-25 bench, above). Still open: the rollback check
   (an intentionally broken image, OTA-05) and ten power cuts during an upload (OTA-06), plus the low-battery
   case of the OTA-03 gate. Needs David's go-ahead before flashing.
-- **The ground station uploading an update:** the endpoint is craft-only and protocol-identical; the
-  ground station has no upload UI yet.
+- **The ground station uploading an update:** its page asks `?check=1` and shows a refusal (PC,
+  `test_groundstation.py`). A whole upload from it to the device is not done yet.
 - **The battery gate (OTA-03) on real hardware:** the 3700 mV threshold is device code; on USB power the
-  battery reads as charged, so the gate is exercised on the bench with a low battery.
+  reading is about 4.55 V, so the gate only works on the battery. Not tested yet.
+- **The fixes of the review of 2026-12-25** (first start check before the start melody, an update with a sensor fault rolls back,
+  the update flag written before the switch): built and partly PC-tested, not run on the device.

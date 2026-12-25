@@ -69,9 +69,7 @@ esp_err_t bean_servo_init(bool fresh)
     servo_drive_enabled = false; // OFF until O2/O15 are measured and it is enabled
     servo_ready         = true;
     ESP_LOGI(TAG, "Servo wrapper ready: drive GATED OFF (FSD 703, O2/O15 pending)");
-    // ACT-06: rest before start. After a restart in flight servo_position() gives SERVO_NO_DRIVE
-    for (int i = 0; i < SERVO_CHANNELS; i++)
-        servo_would_drive(i, servo_position(&cfg[i], &state[i], &boot));
+    // No movement yet: the rest position of this craft comes with bean_servo_set_cfg()
     return ESP_OK;
 }
 
@@ -85,6 +83,9 @@ void bean_servo_set_cfg(int slot, int32_t rest_us, int32_t active_us, uint32_t m
     cfg[slot].rest_us   = servo_clamp_pulse(rest_us);
     cfg[slot].active_us = servo_clamp_pulse(active_us);
     cfg[slot].motion_ms = servo_clamp_motion_ms(motion_ms);
+    // ACT-06: rest before start. After a restart in flight servo_position() gives SERVO_NO_DRIVE
+    if (!servo_has_moved(&state[slot]))
+        servo_would_drive(slot, servo_position(&cfg[slot], &state[slot], &boot));
     xSemaphoreGive(lock);
 }
 
@@ -97,17 +98,18 @@ void bean_servo_get_cfg(int slot, servo_cfg_t *out)
     xSemaphoreGive(lock);
 }
 
-// The single point that would drive a pin. In the gated build it only logs and, in sim,
+// The single point that would drive a pin. In the gated build it does nothing and, in sim,
 // records the would-drive. When O2/O15 are resolved this is the one function that gains
 // the real PWM, and the only one that needs the pin map — every other path funnels here.
+// FL-13: called with the lock held and also from the flight task, so no messages here: the serial
+// port can be slow.
 static void servo_would_drive(int slot, uint16_t us)
 {
     if (us == SERVO_NO_DRIVE)
         return; // nothing to command; leave the line alone (ACT-06 safe default)
     if (!servo_drive_enabled)
     {
-        // Gated off (FSD 703 / O2 / O15): report, do not touch hardware.
-        ESP_LOGW(TAG, "Servo %d would drive %u us (gated OFF, O2/O15 pending)", slot, (unsigned)us);
+        // Gated off (FSD 703 / O2 / O15): do not touch hardware.
 #ifdef BEAN_SERVO_SIM
         sim_last_slot = slot;
         sim_last_us   = us;
@@ -117,7 +119,6 @@ static void servo_would_drive(int slot, uint16_t us)
     }
     // Drive-enabled path: intentionally empty until O2/O15 are measured. This is the
     // one place a servo pin will be driven, added here only when the hardware is safe.
-    ESP_LOGI(TAG, "Servo %d drive enabled; commanding %u us", slot, (unsigned)us);
 }
 
 bool bean_servo_test(int slot, servo_phase_t phase)
@@ -136,7 +137,10 @@ bool bean_servo_test(int slot, servo_phase_t phase)
     bool started = esp_timer_start_once(test_timer[slot], cfg[slot].motion_ms * 1000ULL) == ESP_OK;
     if (started) // without the timer it would never return
         servo_would_drive(slot, servo_test_position(&cfg[slot], &state[slot], 0));
+    uint16_t us = cfg[slot].active_us;
     xSemaphoreGive(lock);
+    if (started && !servo_drive_enabled)
+        ESP_LOGW(TAG, "Servo %d test would drive %u us (gated OFF, O2/O15 pending)", slot, (unsigned)us);
     return started;
 }
 
@@ -154,9 +158,7 @@ bool bean_servo_free_action(int slot, servo_phase_t phase)
         servo_would_drive(slot, servo_clamp_pulse(cfg[slot].active_us));
     }
     xSemaphoreGive(lock);
-    if (!allowed)
-        ESP_LOGW(TAG, "Servo %d free action refused (ACT-03)", slot);
-    return allowed;
+    return allowed; // the flight task notes the result in events.txt
 }
 
 uint16_t bean_servo_position(int slot)

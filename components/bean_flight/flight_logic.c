@@ -43,6 +43,10 @@
 #define THRUST_SAMPLES  50
 #define THRUST_SPEED    40.0f
 #define THRUST_MAX_SAME 5 // identical IMU samples: probably frozen, so no evidence
+// B35: a start seen by the barometer only is confirmed when the accelerometer felt a push too: 0.3 s above 0.3 g.
+// Low on purpose: the weakest rocket that can fly gives more, and a pressure change on the pad gives nothing
+#define PUSH_MIN_G      0.3f
+#define PUSH_SAMPLES    30
 #define BURNOUT_DECEL   2.5f // FL-05
 #define BURNOUT_SAMPLES 10
 #define BURNOUT_LATEST  15.0f
@@ -456,6 +460,7 @@ static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool 
     fl->inertial_ok   = accel_ok;
     fl->saturated     = fl->pad_saturated;
     fl->pad_saturated = false;
+    fl->push_seen     = fl->n_launch_accel >= LAUNCH_SAMPLES || fl->n_push >= PUSH_SAMPLES;
     return go(
       fl, FLIGHT_STATE_LAUNCH, fl->n_launch_accel >= LAUNCH_SAMPLES ? FLIGHT_REASON_ACCEL : FLIGHT_REASON_HEIGHT);
 }
@@ -475,7 +480,12 @@ static bool update_burnout(flight_logic_t *fl, float axial_net, bool accel_ok, f
         fl->n_relight = 0;
         fl->backup_timer_s =
           accel_ok && !fl->saturated ? flight_s + 1.1f * fmaxf(fl->v, 0.0f) / G + 1.0f : 0.0f; // FL-06
-        emit(fl, FLIGHT_EVENT_BURNOUT, fl->state, measured ? FLIGHT_REASON_DECELERATION : FLIGHT_REASON_TIME_LIMIT);
+        emit(fl,
+             FLIGHT_EVENT_BURNOUT,
+             fl->state,
+             measured                                 ? FLIGHT_REASON_DECELERATION
+             : !accel_ok && flight_s < BURNOUT_LATEST ? FLIGHT_REASON_SENSOR_FAILED
+                                                      : FLIGHT_REASON_TIME_LIMIT);
         return true;
     }
     bool thrust   = accel_ok && axial_net > fl->config.launch_accel_g * G && fl->v > RELIGHT_MIN_V;
@@ -494,6 +504,14 @@ static bool update_burnout(flight_logic_t *fl, float axial_net, bool accel_ok, f
 // An uninterrupted push along the rocket, counted from before the launch detection
 static void update_thrust(flight_logic_t *fl, float axial_net, float dt)
 {
+    if (axial_net <= PUSH_MIN_G * G)
+    {
+        fl->n_push = 0;
+    }
+    else if (fl->same_imu < THRUST_MAX_SAME)
+    {
+        fl->n_push++;
+    }
     if (axial_net <= THRUST_MIN_G * G)
     {
         fl->n_thrust     = 0;
@@ -733,8 +751,12 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
         {
             return true;
         }
+        // B35 (David, 2026-12-25): wind or a door can look like 20 m of height. While the accelerometer works it must
+        // have felt the launch as well, or a free action or the drogue could fire on the pad
+        fl->push_seen |= fl->n_push >= PUSH_SAMPLES;
         fl->thrust_seen |= fl->n_thrust >= THRUST_SAMPLES || fl->thrust_speed > THRUST_SPEED;
-        fl->n_confirm = fl->h > CONFIRM_HEIGHT && (baro_ok ? fl->baro_height > CONFIRM_HEIGHT / 2 : fl->thrust_seen)
+        fl->n_confirm = fl->h > CONFIRM_HEIGHT && (fl->push_seen || !accel_ok) &&
+                            (baro_ok ? fl->baro_height > CONFIRM_HEIGHT / 2 : fl->thrust_seen)
                           ? fl->n_confirm + 1
                           : 0;
         if (fl->n_confirm >= CONFIRM_SAMPLES)

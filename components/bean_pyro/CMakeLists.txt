@@ -5,8 +5,7 @@
 #
 # bean_pyro.c is the device-only executor: the dedicated fire task, the one-channel
 # mutex and the GPIO drive. It needs the pin map (bean_context) and the GPIO driver.
-# bean_battery is only used by the bench simulation, which must not fire real pins on USB.
-set(priv_requires "bean_context" "bean_battery" "freertos" "esp_driver_gpio" "esp_timer" "esp_hw_support" "esp_rom")
+set(priv_requires "bean_context" "freertos" "esp_driver_gpio" "esp_timer" "esp_hw_support" "esp_rom")
 idf_component_register(
     SRCS "pyro_logic.c" "bean_pyro.c"
     INCLUDE_DIRS "include"

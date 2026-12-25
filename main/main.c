@@ -34,8 +34,7 @@
 static char TAG[] = "MAIN";
 
 static bool imu_ok, baro_ok;
-static bool webui_started           = false,
-            webui_radio             = false; // file-scope so the battery shutdown can stop the radio (BAT-03/07)
+static bean_webui_radio_t radio     = BEAN_WEBUI_RADIO_OFF; // what WiFi really does, also for the battery shutdown
 static bean_context_t *bean_context = NULL; // The main bean context that is shared between components
 
 // Survives soft resets (not power cycles): set when USB MSC failed so the next
@@ -77,15 +76,28 @@ static bool may_shut_down(void)
            bean_battery_shutdown_due() && !bean_battery_is_usb_powered();
 }
 
-// Remembers what WiFi really does, so a failed switch is tried again by the main loop
-static esp_err_t switch_radio(bool on)
+// Remembers what WiFi really does, so a failed start or switch is tried again by the main loop
+static esp_err_t switch_radio(bean_webui_radio_t want)
 {
-    esp_err_t err = bean_webui_set_radio(on);
+    esp_err_t err = bean_webui_set_radio(want);
     if (err == ESP_OK)
-        webui_radio = on;
+        radio = want;
     else
-        ESP_LOGW(TAG, "Switching WiFi %s failed: %s", on ? "on" : "off", esp_err_to_name(err));
+        ESP_LOGW(TAG, "Switching WiFi to mode %d failed: %s", (int)want, esp_err_to_name(err));
     return err;
+}
+
+// ARM-05, B30: WiFi follows the flight. In flight telemetry needs the radio for itself: an access point or a search
+// for the home network would take it to another channel
+static bean_webui_radio_t wanted_radio(bool interrupted)
+{
+    bean_flight_status_t status;
+    bean_flight_get_status(&status);
+    if (!bean_flight_in_flight(status.state))
+        return BEAN_WEBUI_RADIO_ON;
+    if (bean_telemetry_enabled())
+        return BEAN_WEBUI_RADIO_TELEMETRY;
+    return interrupted || config_store_live().wifi_off_in_flight ? BEAN_WEBUI_RADIO_OFF : BEAN_WEBUI_RADIO_ON;
 }
 
 // BAT-03/07: critical battery countdown expired. Save and close the recorder,
@@ -106,9 +118,8 @@ static void battery_shutdown(void)
     if (recorder_busy())
         ESP_LOGE(TAG, "Log still not closed after 10 s, shutting down anyway");
 
-    if (webui_started)
-        for (int i = 0; i < 3 && switch_radio(false) != ESP_OK; i++)
-            vTaskDelay(pdMS_TO_TICKS(100));
+    for (int i = 0; i < 3 && switch_radio(BEAN_WEBUI_RADIO_OFF) != ESP_OK; i++)
+        vTaskDelay(pdMS_TO_TICKS(100));
     vTaskDelay(pdMS_TO_TICKS(200)); // the line in events.txt
     if (!may_shut_down())
         return; // the main loop switches WiFi on again
@@ -135,7 +146,7 @@ static void stop_with_error(const char *what)
         bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 0, 0 });
 }
 
-// Only WiFi uses NVS, and WiFi may fail without stopping the rest
+// Only WiFi and the update flag use NVS, and they may fail without stopping the rest
 static void init_nvs(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -145,6 +156,8 @@ static void init_nvs(void)
         err = nvs_flash_erase();
         if (err == ESP_OK)
             err = nvs_flash_init();
+        if (err == ESP_OK)
+            bean_ota_confirm_hold(); // B32: the erased flag may have been set
     }
     if (err != ESP_OK)
         ESP_LOGE(TAG, "NVS Init failed: %s", esp_err_to_name(err));
@@ -167,6 +180,16 @@ static void usb_stick_mode(void)
     }
     ESP_LOGI(TAG, "USB unplugged, restarting into normal mode");
     esp_restart();
+}
+
+// Without the flight task there is no logging and no parachute, but the web page can still tell that
+static void start_flight(void)
+{
+    if (bean_flight_init(bean_context, imu_ok, baro_ok) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Flight Init failed");
+        bean_led_set_color(LED_BOTH, (led_color_rgb_t){ 255, 0, 0 });
+    }
 }
 
 void app_main()
@@ -198,14 +221,20 @@ void app_main()
     // ACT-05/ACT-06: the servo wrapper must be ready before the flight loads its settings, because
     // bean_servo_set_cfg() drops the config while the wrapper is not ready. After a restart in flight a
     // moved servo does not return, so this boot is not fresh.
-    ESP_ERROR_CHECK(bean_servo_init(!interrupted));
+    // A failure here must not restart the device: that would only end in the same failure, also in flight
+    if (bean_servo_init(!interrupted) != ESP_OK)
+        ESP_LOGE(TAG, "Servo Init failed, no servos");
     if (interrupted)
     {
-        ESP_ERROR_CHECK(bean_flight_init(bean_context, imu_ok, baro_ok));
+        start_flight();
         ESP_LOGW(TAG, "Restarted in flight, running again %lld ms after boot", esp_timer_get_time() / 1000);
     }
     else
     {
+        // V7 OTA-05: confirms a new firmware, or goes back to the previous one. This must come before the USB stick
+        // mode, which ends in a restart: a restart without the confirmation undoes the update
+        bean_ota_boot_check(imu_ok, baro_ok, bean_storage_ok() && !config_store_needs_review());
+
         bean_beep_sound(NOTE_C6, 100);
         bean_beep_sound(NOTE_E4, 100);
         bean_beep_sound(NOTE_G4, 100);
@@ -232,19 +261,14 @@ void app_main()
     }
 
     if (!interrupted)
-    {
-        ESP_ERROR_CHECK(bean_flight_init(bean_context, imu_ok, baro_ok));
-    }
+        start_flight();
 
-    // V6 telemetry: the config tree is loaded by now, so the task can read telemetry.* and, when
-    // the web UI is off, bring the radio up itself
-    ESP_ERROR_CHECK(bean_telemetry_init(bean_context));
+    // V6 telemetry: the settings are loaded by now. When the web UI is off, it brings the radio up itself
+    if (bean_telemetry_init(bean_context) != ESP_OK)
+        ESP_LOGE(TAG, "Telemetry Init failed, no telemetry");
+    bean_webui_init(bean_context);
 
-    // V7 OTA-05: after an update the bootloader boots the new image with PENDING_VERIFY.
-    // This self-test confirms it (sensors came up) or rolls back to the previous image.
-    bean_ota_boot_check(imu_ok, baro_ok);
-
-    // WiFi follows the flight from here on (ARM-05). A failing web UI must never stop logging, so it only warns
+    // WiFi follows the flight from here on (ARM-05). A failing web UI must never stop logging: it is tried again
     TickType_t radio_retry_at = xTaskGetTickCount();
     while (1)
     {
@@ -254,22 +278,9 @@ void app_main()
             battery_shutdown(); // returns only if it may not shut down now
         }
 
-        bean_flight_status_t status;
-        bean_flight_get_status(&status);
-        // Telemetry keeps the radio on in flight (O17): the ESP-NOW frames need it
-        bool want = bean_telemetry_enabled() || !bean_flight_in_flight(status.state) ||
-                    (!interrupted && !config_store_live().wifi_off_in_flight);
-        if (want && !webui_started)
-        {
-            webui_started = webui_radio = true;
-            if (bean_webui_init(bean_context) != ESP_OK)
-                ESP_LOGW(TAG, "Web UI failed to start; continuing without it");
-        }
-        else if (want != webui_radio && webui_started && (int32_t)(xTaskGetTickCount() - radio_retry_at) >= 0)
-        {
-            if (switch_radio(want) != ESP_OK)
-                radio_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
-        }
+        bean_webui_radio_t want = wanted_radio(interrupted);
+        if (want != radio && (int32_t)(xTaskGetTickCount() - radio_retry_at) >= 0 && switch_radio(want) != ESP_OK)
+            radio_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }

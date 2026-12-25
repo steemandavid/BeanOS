@@ -1,4 +1,5 @@
 #include "config_file.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,8 +16,10 @@ static const char *full(char *out, const char *directory, const char *name)
 
 static char *read_text(const char *path, bool *exists)
 {
+    errno   = 0;
     FILE *f = fopen(path, "rb");
-    *exists = f != NULL;
+    // CFG-03: only a file that is really not there is missing. One that cannot be opened is damaged
+    *exists = f != NULL || errno != ENOENT;
     if (f == NULL)
     {
         return NULL;

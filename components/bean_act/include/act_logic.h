@@ -100,6 +100,7 @@ typedef enum
 //
 // confirmed: this flight is confirmed (set while it runs; keep it true through
 //            LANDED - a landing of a real flight was a confirmed flight, ACT-03).
+// height_ok: height_m comes from a working barometer.
 // recovery_active: a recovery fire (drogue, main or a back-up) is due or still pending; while
 //            true, free actions wait (ACT-04). A back-up is the recovery itself.
 typedef struct
@@ -109,7 +110,12 @@ typedef struct
     act_phase_t phase;
     bool confirmed;
     bool recovery_active;
+    bool height_ok;
 } act_ctx_t;
+
+// B36 (David, 2026-12-25): the landing is only detected some 10 s after touchdown, so during the descent a free
+// pyro action needs a trusted height of at least this. The same limit as B14 for the parachutes.
+#define ACT_PYRO_DESCENT_MIN_M 15.0f
 
 // ACT-02: the delay is 0..60 s. The minimum altitude is a hard floor for every
 // trigger except "hoogte bij dalen": for that one the configured altitude IS the
@@ -238,6 +244,10 @@ void act_init(act_t *a, const act_cfg_t cfgs[ACT_CHANNELS]);
 // flight). The glue calls it after it has handled a landing; the core calls it
 // itself on FALSE_LAUNCH and DISARM.
 void act_reset(act_t *a);
+
+// Continue after a reset in flight (FL-12) with a stored copy: what already happened stays, and a delay that was
+// running continues. shift_us moves the stored times to the new clock (it may wrap around). NULL-safe.
+void act_restore(act_t *a, const act_t *kept, uint64_t shift_us);
 
 // Feed one flight event (see the ACT_EV_* notes in act_event_t). NULL-safe.
 void act_event(act_t *a, const act_ctx_t *ctx, act_event_t ev);

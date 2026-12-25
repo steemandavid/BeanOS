@@ -51,7 +51,10 @@ int act_run_step(act_run_t *r,
     }
     for (int ch = 0; ch < ACT_RUN_CHANNELS && n < max; ch++)
         if (r->waiting[ch])
-            out[n++] = (act_run_cmd_t){ ch, ACT_RUN_POLL, false };
+        {
+            const act_cfg_t *cfg = act_cfg_of(a, (act_channel_t)ch);
+            out[n++]             = (act_run_cmd_t){ ch, ACT_RUN_POLL, cfg != NULL && cfg->fn == ACT_FN_BACKUP };
+        }
     return n;
 }
 

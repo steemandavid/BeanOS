@@ -290,7 +290,10 @@ static void recover_files(void)
         }
         if (log_file.length == 0)
         { // reserved, but never launched
-            storage_delete_file(name);
+            if (storage_delete_file(name) != ESP_OK)
+            {
+                skip++; // otherwise the search finds it again, without end
+            }
             continue;
         }
         bool valid = read_header(&header);

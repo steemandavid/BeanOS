@@ -62,11 +62,13 @@ extern "C"
     // deploy selected" gate; the apogee gate does not apply.
     pyro_reason_t bean_pyro_on_main(int channel, bool dual_set, uint32_t delay_ms);
 
-    // V5 (FSD 13.1): the back-up of a failed recovery (ACT-04) or a free action on a pyro channel (ACT-02,
+    // V5 (FSD 13.1): the back-up of a parachute (ACT-10, backup = true) or a free action on a pyro channel (ACT-02,
     // ACT-03). The flight decided the moment (the act layer runs the delay), so delay_ms is normally 0 and
     // there is no phase gate here. Every other gate is the one of a parachute: recovery_set, armed, a
     // confirmed flight and not fired before. PYRO_BUSY: ask again on the next run.
-    pyro_reason_t bean_pyro_fire(int channel, bool recovery_set, uint32_t delay_ms);
+    // ACT-04: a free action is only taken when no other request or pulse is under way, and its pulse ends early
+    // (after PYRO_PULSE_MIN_MS) when a parachute is asked.
+    pyro_reason_t bean_pyro_fire(int channel, bool recovery_set, uint32_t delay_ms, bool backup);
 
     // What became of the last request of a channel: PYRO_PENDING while it waits, PYRO_FIRED once the pulse
     // started (at_us, esp_timer clock), PYRO_USB only in a bench simulation, PYRO_CANCELLED after a disarm.

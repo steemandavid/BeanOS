@@ -25,10 +25,26 @@ jobs:
     - name: Settings page needs cJSON and a browser
       run: |
         sudo apt-get update && sudo apt-get install -y libcjson-dev
-        pip install playwright && playwright install --with-deps chromium-headless-shell
-    - name: Flights, log, storage, settings and web page
+        pip install playwright cryptography && playwright install --with-deps chromium-headless-shell
+    - name: All PC tests (tests/host/README.md)
       working-directory: tests/host
-      run: python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_battery test_pyro test_servo test_act test_act_run test_page
+      run: python3 -m unittest -v
+  dongle:
+    name: Telemetry dongle
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.0.1
+    strategy:
+      matrix:
+        target: [ esp32s3, esp32c3 ]
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build dongle
+      shell: bash
+      working-directory: dongle
+      run: |
+        . /opt/esp/idf/export.sh
+        idf.py set-target ${{ matrix.target }} build
   build:
     runs-on: ubuntu-latest
     container: 

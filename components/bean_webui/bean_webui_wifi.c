@@ -23,10 +23,12 @@ typedef enum
 } webui_wifi_mode_t;
 
 static webui_wifi_mode_t wifi_mode = WEBUI_WIFI_MODE_APSTA;
-static wifi_config_t ap_config; // kept for the "sta" fallback path
+static wifi_config_t ap_config, sta_config; // kept for a later start and for the "sta" fallback path
 static int sta_retries          = 0;
 static bool ap_fallback_started = false;
-static volatile bool stopped    = false;
+static volatile bool quiet      = false; // no connecting: WiFi is off, or in flight only the telemetry uses it
+static bool running             = false; // esp_wifi_start was done
+static bool telemetry           = false; // the ESP-NOW frames use the station side, so that side is always on
 static char hostname[32];
 
 // What the start already did, so that a repeated start continues where it failed (n1)
@@ -66,10 +68,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         switch (event_id)
         {
         case WIFI_EVENT_STA_START:
-            esp_wifi_connect();
+            if (!quiet && wifi_mode != WEBUI_WIFI_MODE_AP)
+                esp_wifi_connect();
             break;
         case WIFI_EVENT_STA_DISCONNECTED:
-            if (stopped)
+            if (quiet || wifi_mode == WEBUI_WIFI_MODE_AP)
                 break;
             sta_retries++;
             if (wifi_mode == WEBUI_WIFI_MODE_STA && sta_retries >= WEBUI_STA_FALLBACK_RETRIES)
@@ -103,6 +106,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
 static esp_err_t mdns_start(void)
 {
+    mdns_free(); // after a start that failed halfway it can still run
     ESP_RETURN_ON_ERROR(mdns_init(), TAG, "mDNS init failed");
     ESP_RETURN_ON_ERROR(mdns_hostname_set(hostname), TAG, "mDNS hostname failed");
     mdns_instance_name_set("Skybean flight logger");
@@ -135,10 +139,19 @@ static webui_wifi_mode_t parse_mode(const cJSON *wifi_cfg, const char *sta_ssid)
     return parsed;
 }
 
-static void build_ap_config(const cJSON *ap_cfg)
+// telemetry_channel: 0 without telemetry
+static void build_ap_config(const cJSON *ap_cfg, int telemetry_channel)
 {
+    // B30: one radio cannot be on two channels, and with a phone connected the channel cannot change any more. So the
+    // access point starts on the telemetry channel, and arming with a phone does not stop the frames
+    int channel = cfg_int(ap_cfg, "channel", 6);
+    if (telemetry_channel > 0 && channel != telemetry_channel)
+    {
+        ESP_LOGW(TAG, "Access point on telemetry channel %d instead of %d", telemetry_channel, channel);
+        channel = telemetry_channel;
+    }
     ap_config = (wifi_config_t){
-        .ap = { .channel        = cfg_int(ap_cfg, "channel", 6),
+        .ap = { .channel        = channel,
                 .max_connection = cfg_int(ap_cfg, "max_connections", 2),
                 .authmode       = WIFI_AUTH_WPA2_PSK },
     };
@@ -167,14 +180,15 @@ static void build_ap_config(const cJSON *ap_cfg)
     }
 }
 
-esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
+esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg, int telemetry_channel)
 {
+    telemetry             = telemetry_channel > 0;
     const cJSON *wifi_cfg = cJSON_GetObjectItem(webui_cfg, "wifi");
     const cJSON *sta_cfg  = cJSON_GetObjectItem(wifi_cfg, "sta");
     const char *sta_ssid  = cfg_str(sta_cfg, "ssid", "");
 
     wifi_mode = parse_mode(wifi_cfg, sta_ssid);
-    build_ap_config(cJSON_GetObjectItem(wifi_cfg, "ap"));
+    build_ap_config(cJSON_GetObjectItem(wifi_cfg, "ap"), telemetry_channel);
 
     strlcpy(hostname, cfg_str(webui_cfg, "mdns_hostname", "skybean"), sizeof(hostname));
 
@@ -207,34 +221,13 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg)
         handlers_ready = true;
     }
 
-    wifi_mode_t esp_mode = (wifi_mode == WEBUI_WIFI_MODE_AP)    ? WIFI_MODE_AP
-                           : (wifi_mode == WEBUI_WIFI_MODE_STA) ? WIFI_MODE_STA
-                                                                : WIFI_MODE_APSTA;
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(esp_mode), TAG, "wifi set mode failed");
-
-    if (wifi_mode != WEBUI_WIFI_MODE_STA)
-        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "wifi AP config failed");
-
+    memset(&sta_config, 0, sizeof(sta_config));
     if (wifi_mode != WEBUI_WIFI_MODE_AP)
     {
-        wifi_config_t sta = { 0 };
-        memcpy(sta.sta.ssid, sta_ssid, strnlen(sta_ssid, sizeof(sta.sta.ssid)));
-        strlcpy((char *)sta.sta.password, cfg_str(sta_cfg, "password", ""), sizeof(sta.sta.password));
-        // STA join failures must never take down the AP, so errors only log
-        if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK)
-            ESP_LOGW(TAG, "STA config invalid");
+        memcpy(sta_config.sta.ssid, sta_ssid, strnlen(sta_ssid, sizeof(sta_config.sta.ssid)));
+        strlcpy((char *)sta_config.sta.password, cfg_str(sta_cfg, "password", ""), sizeof(sta_config.sta.password));
     }
-
     configured = true;
-    ESP_RETURN_ON_ERROR(bean_webui_wifi_start(), TAG, "WiFi start failed");
-    if (wifi_mode != WEBUI_WIFI_MODE_STA)
-        ESP_LOGI(TAG, "Access point \"%.32s\" started, web UI at http://192.168.4.1", (char *)ap_config.ap.ssid);
-    if (wifi_mode != WEBUI_WIFI_MODE_AP)
-        ESP_LOGI(TAG,
-                 "Joining \"%s\" as station%s",
-                 sta_ssid,
-                 wifi_mode == WEBUI_WIFI_MODE_STA ? " (AP fallback if it is not found)" : "");
-
     return ESP_OK;
 }
 
@@ -252,16 +245,53 @@ esp_err_t bean_webui_wifi_stop(void)
 {
     if (!driver_ready)
         return ESP_OK; // nothing that can transmit
-    stopped = true;
+    quiet = true;
     mdns_free();
-    return esp_wifi_stop();
+    ESP_RETURN_ON_ERROR(esp_wifi_stop(), TAG, "wifi stop failed");
+    running = false;
+    return ESP_OK;
+}
+
+esp_err_t bean_webui_wifi_telemetry_only(void)
+{
+    quiet = true; // first, so the disconnect below does not start a new attempt
+    mdns_free();
+    if (running)
+        esp_wifi_disconnect(); // an error only means that there was no connection
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi set mode failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
+    running = true;
+    ESP_LOGI(TAG, "Access point and network off, the radio is for the telemetry");
+    return ESP_OK;
 }
 
 esp_err_t bean_webui_wifi_start(void)
 {
-    stopped     = false;
-    sta_retries = 0;
+    bool was_running     = running;
+    quiet                = false;
+    sta_retries          = 0;
+    ap_fallback_started  = false;
+    wifi_mode_t esp_mode = wifi_mode == WEBUI_WIFI_MODE_STA                ? WIFI_MODE_STA
+                           : wifi_mode == WEBUI_WIFI_MODE_AP && !telemetry ? WIFI_MODE_AP
+                                                                           : WIFI_MODE_APSTA;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(esp_mode), TAG, "wifi set mode failed");
+    if (wifi_mode != WEBUI_WIFI_MODE_STA)
+        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "wifi AP config failed");
+    // STA join failures must never take down the AP, so errors only log
+    if (wifi_mode != WEBUI_WIFI_MODE_AP && esp_wifi_set_config(WIFI_IF_STA, &sta_config) != ESP_OK)
+        ESP_LOGW(TAG, "STA config invalid");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
+    running = true;
+    if (was_running && wifi_mode != WEBUI_WIFI_MODE_AP)
+        esp_wifi_connect(); // the station side was already on, so no start event comes
+
+    if (wifi_mode != WEBUI_WIFI_MODE_STA)
+        ESP_LOGI(TAG, "Access point \"%.32s\" started, web UI at http://192.168.4.1", (char *)ap_config.ap.ssid);
+    if (wifi_mode != WEBUI_WIFI_MODE_AP)
+        ESP_LOGI(TAG,
+                 "Joining \"%.32s\" as station%s",
+                 (char *)sta_config.sta.ssid,
+                 wifi_mode == WEBUI_WIFI_MODE_STA ? " (AP fallback if it is not found)" : "");
     if (mdns_start() != ESP_OK)
         ESP_LOGW(TAG, "mDNS failed to start, device reachable by IP only");
     return ESP_OK;

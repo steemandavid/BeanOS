@@ -20,9 +20,9 @@ class Device:
     def __init__(s):
         s.dir = tempfile.mkdtemp(); s.config = cfg.DEFAULTS; cfg.save(s.dir, s.config); s.state = "PRELAUNCH"; s.restart = False; s.warnings = ""; s.posts = []; s.boot = time.time(); s.files = {}; s.reboots = 0
         s.session = None; s.expiry = 0; s.wrong = 0; s.closed = 0; s.running = s.password(); s.code = None; s.code_until = 0; s.attempts = 0; s.review = False
-        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0                 # V7 OTA (B31/B32)
+        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0; s.battery = 3950; s.telemetry_problem = ""; s.silent = False                 # V7 OTA (B31/B32)
     def password(s): return s.config["bean_webui"]["wifi"]["ap"]["password"]
-    def recovery(s): return any(v.get("function") in ("drogue", "main") for v in s.config.get("act", {}).values())
+    def recovery(s): return any(v.get("function") != "off" for k, v in s.config.get("act", {}).items() if k[0] == "p")      # B25: any pyro function
     def ground(s): return s.state in ("PRELAUNCH", "LANDED")
     def login(s, body):                                                  # SAF-11, N10
         if time.time() < s.closed: return 429, {"error": "too many wrong passwords, try again in 30 seconds"}
@@ -55,8 +55,11 @@ class Device:
         s.state = "ARMED"; return 200, s.status()
     def status(s):
         return dict(armed=s.state == "ARMED", flight_state=s.state, ready=not s.review, problems="settings were damaged or repaired, check and save them first" if s.review else "", config_warnings=s.warnings, config_needs_review=s.review, restart_needed=s.restart, slow_only=False, free_kb=1936, max_height_m=0, longest_gap_us=3000,
-                    missed_samples=0, dropped_records=0, battery_mv=3950, usb_powered=False, charging=False, uptime_ms=int((time.time()-s.boot)*1000), fw_version="fake", idf_version="-", free_heap=90000,
-                    ota_confirm_pending=s.ota_pending)
+                    missed_samples=0, dropped_records=0, battery_mv=s.battery, usb_powered=False, charging=False, uptime_ms=int((time.time()-s.boot)*1000), fw_version="fake", idf_version="-", free_heap=90000,
+                    ota_confirm_pending=s.ota_pending, telemetry_problem=s.telemetry_problem)
+    def disarm(s):                                                       # bean_flight_disarm: not in flight; LAUNCH is not confirmed yet
+        if s.state in IN_FLIGHT: return 409, {"error": "not possible in this flight state"}
+        s.state = "PRELAUNCH"; return 200, s.status()
     def update(s, incoming, check):
         u = cfg.update(incoming, s.config); ok = u["ok"]
         if ok and not check: cfg.save(s.dir, u["config"]); s.config = u["config"]; s.restart |= u["restart"]; s.warnings = ""; s.review = False; s.ota_pending = False  # save_and_use clears the OTA confirm flag (B32)
@@ -69,8 +72,10 @@ class Device:
             return True
         except Exception:
             return False
-    def ota(s, body):                                                    # V7 OTA (B31): [image][64-byte r||s]
+    def ota(s, body, check=False):                                       # V7 OTA (B31): [image][64-byte r||s]
         if s.state != "PRELAUNCH": return 409, {"error": "settings can only change before arming"}
+        if s.battery < 3700: return 409, {"error": "battery too low for an update, charge above 3.7 V first"}
+        if check: return 200, {"ready": True}
         if len(body) <= 64: return 400, {"error": "empty upload, or too small to hold a signature"}
         if not s.verify_ota(body[:-64], body[-64:]): return 400, {"error": "the signature does not match the firmware key"}
         s.ota_pending = True; s.ota_accepted += 1; s.reboots += 1; return 200, {"updated": True, "rebooting": True}
@@ -78,25 +83,29 @@ class Device:
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"; dev = None
     def log_message(s, *a): pass
-    def send(s, code, body, typ="application/json", extra={}):
+    def send(s, code, body, typ="application/json", extra={}, private=False):
+        """private: set_cors_private, for the login, the arm code and a refused command. Otherwise set_cors"""
+        cors = ({"Access-Control-Allow-Origin": "null"} if s.headers.get("Origin") == "null" else {}) if private else {"Access-Control-Allow-Origin": "*"}
         b = body.encode() if isinstance(body, str) else json.dumps(body).encode(); s.send_response(code)
-        for k, v in {"Content-Type": typ, "Content-Length": len(b), **extra}.items(): s.send_header(k, str(v))
+        for k, v in {"Content-Type": typ, "Content-Length": len(b), **cors, **extra}.items(): s.send_header(k, str(v))
         s.end_headers(); s.wfile.write(b)
     def error(s, code, text): s.send(code, text, "text/html")
     def allowed(s):                                                      # require_privilege. Sends the refusal itself
         d = s.dev; origin = s.headers.get("Origin")
-        if origin is not None and origin != "null" and (len(origin) >= 127 or origin.lower() not in ("http://" + s.headers["Host"].lower(), "https://" + s.headers["Host"].lower())): s.send(403, {"error": "commands from another page are refused"}); return False
-        if not d.session or s.headers.get("X-Bean-Session") != d.session or time.time() >= d.expiry: s.send(401, {"error": "login required"}); return False
-        if d.state in IN_FLIGHT: s.send(409, {"error": "the craft is in flight; commands wait for the landing"}); return False  # TEL-09
+        if origin is not None and origin != "null" and (len(origin) >= 127 or origin.lower() not in ("http://" + s.headers["Host"].lower(), "https://" + s.headers["Host"].lower())): s.send(403, {"error": "commands from another page are refused"}, private=True); return False
+        if not d.session or s.headers.get("X-Bean-Session") != d.session or time.time() >= d.expiry: s.send(401, {"error": "login required"}, private=True); return False
+        if d.state in IN_FLIGHT: s.send(409, {"error": "the craft is in flight; commands wait for the landing"}, private=True); return False  # TEL-09
         return True
+    def do_OPTIONS(s): s.send(200, "", extra={"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, X-Bean-Session"})
     def do_GET(s):
         d = s.dev; u = urlparse(s.path); q = parse_qs(u.query); name = q.get("name", [""])[0]
+        if d.silent: s.close_connection = True; return                     # out of range
         if u.path == "/":
             with open(PAGE, encoding="utf-8") as f: s.send(200, f.read(), "text/html")
         elif u.path == "/ws": s.live()
         elif u.path == "/api/status": s.send(200, d.status())
         elif u.path == "/api/armcode":
-            if s.allowed(): s.send(200, d.new_code())
+            if s.allowed(): s.send(200, d.new_code(), private=True)
         elif u.path in ("/api/logs/summary", "/api/logs/download") and not d.ground(): s.send(409, {"error": "logs can be read before arming or after landing"})
         elif u.path == "/api/logs/download": s.send(200, "log", "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'}) if name in d.files else s.error(404, "no such log")
         elif u.path == "/api/logs": s.send(200, {"files": [dict(name=n, size=200000, active=False) for n in d.files]})
@@ -106,13 +115,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else: s.error(404, "not found")
     def do_POST(s):
         d = s.dev; u = urlparse(s.path); body = s.rfile.read(int(s.headers.get("Content-Length") or 0)); check = "check=1" in u.query
-        if u.path == "/api/disarm": d.state = "PRELAUNCH"; s.send(200, d.status()); return
-        if u.path == "/api/login": s.send(*d.login(body)); return
+        if u.path == "/api/disarm": s.send(*d.disarm()); return
+        if u.path == "/api/login": s.send(*d.login(body), private=True); return
         if not s.allowed(): return
         d.posts.append((s.path, body.decode("utf-8", "replace")))          # only the commands that passed the login; an OTA upload is binary
         if u.path == "/api/arm": s.send(*d.arm(body))
         elif u.path == "/api/reboot": d.restart = False; d.session = None; d.running = d.password(); d.reboots += 1; s.send(200, {"rebooting": True})
-        elif u.path == "/api/ota": s.send(*d.ota(body))
+        elif u.path == "/api/ota": s.send(*d.ota(body, check))
         elif not u.path.startswith("/api/config"): s.error(404, "not found")
         elif d.state != "PRELAUNCH": s.send(409, {"error": "settings can only change before arming"})
         elif u.path == "/api/config": j = cfg.parse(body); s.error(400, "this is not a readable JSON file") if j is None else s.send(*d.update(body, check))

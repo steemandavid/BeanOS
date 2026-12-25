@@ -24,6 +24,8 @@ typedef struct
     int64_t shutdown_ms;
     int live_hz;
     int tel_hz;
+    char tel_key[64], tel_mac[18]; // telemetry.key and telemetry.dongle_mac
+    uint8_t drogue_channels, main_channels, backup_channels; // bit n: pyro channel n has this function
 } config_live_t;
 
 esp_err_t bean_context_init(bean_context_t **ctx);

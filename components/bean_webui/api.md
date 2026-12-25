@@ -16,7 +16,7 @@ Communication is split into two pathways:
 The web UI is a **single self-contained `index.html`** (no external assets). It runs in two modes:
 
 * **Served from the device** at `http://<host>/` — API host is taken from `location.host`.
-* **Opened locally** from `file://` during development — the user enters the device's IP/hostname in the connect bar (persisted in `localStorage`). The read endpoints carry `Access-Control-Allow-Origin: *` and `OPTIONS /api/*` answers CORS preflights, so a locally-opened page can read the device. A `file://` page is a foreign page for the privileged commands (§2.0), so it can read but not arm, change settings, delete logs or reboot.
+* **Opened locally** from `file://` during development — the user enters the device's IP/hostname in the connect bar (persisted in `localStorage`). The read endpoints carry `Access-Control-Allow-Origin: *` and `OPTIONS /api/*` answers CORS preflights, so a locally-opened page can read the device. A `file://` page has the origin `null`. It is a local tool (B27): after a login it can also send the privileged commands (§2.0).
 
 ### Sensor hardware
 
@@ -47,7 +47,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 **Stays open:** `POST /api/disarm` (SAF-05, the safe direction) and every other `GET` (status, logs, settings).
 
-**Foreign pages are refused:** a request that carries an `Origin` header must point at the same host and port it arrives on (its own `Host` header), case-insensitive; otherwise the command is refused with `403 {"error":"commands from another page are refused"}`. An `Origin` that is too long (127 characters or more) is refused too. A request without an `Origin` header (curl, a ground station, a native app) is allowed and only needs the login. `Origin: null` (a `file://` page) counts as a foreign page. The web UI served from the device matches its own host, so its `Origin` is accepted automatically. Consequence: the local `file://` development mode can still read everything, but cannot log in or send the privileged commands.
+**Foreign pages are refused:** a request that carries an `Origin` header must point at the same host and port it arrives on (its own `Host` header), case-insensitive; otherwise the command is refused with `403 {"error":"commands from another page are refused"}`. An `Origin` that is too long (127 characters or more) is refused too. A request without an `Origin` header (curl, a ground station, a native app) is allowed and only needs the login. `Origin: null` (a `file://` page, such as `tools/groundstation.html`) is accepted as a local tool (B27), and still needs the login. The web UI served from the device matches its own host, so its `Origin` is accepted automatically.
 
 ### 2.1 Get device status
 * **Endpoint:** `GET /api/status`
@@ -71,6 +71,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "usb_powered": true,
     "charging": false,
     "ota_confirm_pending": false,
+    "telemetry_problem": "",
     "uptime_ms": 123456,
     "fw_version": "6686859",
     "idf_version": "v6.0.1",
@@ -84,6 +85,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   * `restart_needed`: saved settings wait for a restart.
   * `slow_only`: armed automatically with less than 150 kB free, so only slow logging.
   * `ota_confirm_pending`: after a firmware update (V7), auto-arm is suppressed until the settings are saved successfully once (B32). A successful `POST /api/config` clears it.
+  * `telemetry_problem`: why telemetry is not sent as set (wrong channel, a key without a dongle MAC), empty when all is well or telemetry is off.
   * `longest_gap_us`, `missed_samples`, `dropped_records`: since arming.
   * `battery_mv`: `-1` until the first measurement.
 
@@ -158,7 +160,7 @@ The three `POST` requests need a login (§2.0) and must come from the device's o
  "errors":[{"path":"flight.launch_accel_g","text":"must be a number from 1.5 to 5"}],
  "changes":[{"path":"flight.imu_fast_hz","from":400,"to":200},{"path":"bean_webui.wifi.sta.password"}],
  "notes":["bean_battery.low_voltage has a new name"],
- "warnings":["more than one drogue without a back-up function"]}
+ "warnings":["more than one drogue: only the first channel fires, make the other a back-up"]}
 ```
 * `restart`: a change works after a restart (WiFi, host name, web page on or off). The rest works immediately, or from the next arming.
 * `changes` never contains a password, only its path.
@@ -214,7 +216,8 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
 * **Endpoint:** `POST /api/ota`
 * **Login:** required (§2.0), like every command: an update needs a login and must come from the device's own page, so `401`/`403` refusals come first.
 * **Body:** the raw update file: the app image, then a fixed 64-byte ECDSA P-256 signature (raw `r||s`) behind it. The build machine makes it with `tools/sign_ota.py sign build/BeanOS.bin` (see `docs/SETUP.md`); the page has an upload button for the signed file. The craft checks the image header (ESP32-S3 magic and chip id) and the signature against the public key compiled into the firmware (B31), before anything becomes bootable.
-* **Gates (OTA-03):** the update runs only in `PRELAUNCH` (the same lock as the settings) and on a battery of at least 3700 mV. Any other state gives `409 {"error":"reason"}`. The lock is checked again per chunk, so an arm that arrives while the body is still being received aborts the upload and nothing becomes bootable.
+* **Gates (OTA-03):** the update runs only in `PRELAUNCH` (the same lock as the settings) and on a battery of at least 3700 mV. A fault of a sensor, the storage or the settings does not refuse the update: the new firmware checks them at its first start and goes back to the old one when they fail (OTA-05). A refusal gives `409 {"error":"reason"}`. With USB connected the battery cannot be measured (the reading is about 4.55 V), so there the voltage limit does not work; a power cut leaves the old firmware bootable. The lock is checked again per chunk, so an arm that arrives while the body is still being received aborts the upload and nothing becomes bootable.
+* **Ask first:** `POST /api/ota?check=1` without a body gives `200 {"ready":true}`, or the refusal that the upload would get. Use it before every upload: a refusal in the middle of a large body closes the connection, and many clients then never show the reason.
 * **Success Response (200 OK):** `{"updated":true,"rebooting":true}` — the device restarts ~0.5 s later and boots the new firmware from the now-inactive slot. Rollback is on (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`): if the new firmware never marks itself valid, the bootloader returns to the old slot (OTA-05).
 * **Errors:** `401` login required, `403` foreign page, `409` armed or battery too low, `400` empty upload or one too small to hold a signature, `400` "this image is not an ESP32-S3 app image" (bad magic or chip id), `400` "the signature does not match the firmware key", `413` the image is too large for the firmware slot (1.9 MB), `500` no free slot or verification failed.
 * **What stays as it was (OTA-06, OTA-07):** the active slot is never written while uploading, so a power cut at any moment leaves the old firmware bootable; conf.json and the flight logs live on the external flash and are not touched. After an update, auto-arm is suppressed until the settings are saved successfully once (`ota_confirm_pending` in `/api/status`, B32).
@@ -229,7 +232,10 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
   Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS
   Access-Control-Allow-Headers: Content-Type, X-Bean-Session
   ```
-  Every `/api` response (including errors) also carries `Access-Control-Allow-Origin: *` once, **except** the login, the arm code and the SAF-11 refusals (`401`, `403`, `429`). Those have no such header, so a foreign page cannot read them.
+  Every `/api` response (including errors) also carries `Access-Control-Allow-Origin: *` once, **except** the login, the arm code and the SAF-11 refusals (`401`, `403`, `429`). Those have no such header, so a foreign page cannot read them. A `file://` page does get them: its `Origin: null` is answered with `Access-Control-Allow-Origin: null` (B27).
+
+### 2.9 Request bodies
+The server handles one request at a time. A body that arrives too slowly is refused and the connection is closed, so it cannot hold up a disarm. After a refusal the server reads at most 16 kB of an unread body, and closes the connection when there is more.
 
 ---
 

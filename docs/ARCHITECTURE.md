@@ -8,7 +8,8 @@
 | `recorder` | 0 | 6 | Moves records from the 64 kB ring buffer to the external flash, writes `events.txt` |
 | `flight_service` | 0 | 2 | Free space, battery check and automatic arming |
 | `signals` | 0 | 1 | LEDs and buzzer follow the flight state |
-| main loop | 0 | 1 | Starts the web UI, switches WiFi off in flight and on after landing |
+| main loop | 0 | 1 | Starts the web UI, switches the radio between web UI, telemetry only and off, tries again when that fails |
+| `telemetry` | 0 | 3 | Sends 1 to 10 frames per second while the state is not `PRELAUNCH` (V6) |
 
 `bean_battery` and `bean_webui` have their own low-priority tasks.
 
@@ -28,7 +29,7 @@ After an unexpected reset in flight, the state comes back from RTC memory and th
 
 The pyro outputs are locked low at the start of `app_main`. Only the fire task in `components/bean_pyro/bean_pyro.c` can drive them, after a decision by `pyro_logic.c` in a confirmed flight. The USB pin plays no part in a confirmed flight.
 
-After a reset in flight both the flight and the pyros continue. The state of the four pyro slots is kept in RTC memory and is written before each pulse, so a brownout by a pulse never fires the same channel again. The pyros stay unarmed after a power loss or an outage of more than 10 s, and nothing fires after a restart while the barometer shows less than 15 m. If the barometer fails for 3 s under the drogue, the main parachute fires at any height.
+After a reset in flight both the flight and the pyros continue. The state of the four pyro slots is kept in RTC memory and is written before each pulse, so a brownout by a pulse never fires the same channel again. The pyros stay unarmed after a power loss or an outage of more than 10 s, and nothing fires after a restart while the barometer shows less than 15 m. A start that only the height shows does not confirm a flight while the accelerometer works and measures no thrust (B35). If the barometer fails for 3 s under the drogue, the main parachute fires at any height.
 
 ## Channel functions (V5)
 
@@ -47,6 +48,7 @@ Rules that hold in the executor and in the glue:
 - A back-up is one of the recovery fires: while it waits its second or its request is pending, free actions wait.
 - Only the drogue waits inside the executor (the apogee lock and delay). A back-up and a free action are asked when the act layer lists them.
 - The fire task handles one request at a time, so a pulse can only start after the previous one ended. A free action is not asked while the drogue, the main or a back-up is pending.
+- A free action on a pyro channel never fires below 15 m during the descent (B36).
 - Nothing fires after landing: the landing disarms every pyro. The trigger "landing" is therefore not a choice for a pyro channel, only for a servo.
 - After a reset in flight the decisions start again with the events that already happened. An action that fired is refused as already fired, one that was still waiting continues after its delay.
 
@@ -62,7 +64,17 @@ As a USB stick the device does nothing else. When USB has been unplugged for 2 s
 
 `components/bean_servo/servo_logic.c` is the decision core for the two servos (S0, S1). It is pure C with no hardware or RTOS dependency, so it runs in the PC tests (`tests/host/test_servo.py`). A servo holds a position (unlike a pyro, which pulses high then returns low), so the logic is about *when* a servo may move and *where* it ends up. It clamps the pulse endpoints to 500–2500 µs and the motion time to 50 ms–10 s (ACT-05). Before start the servo sits at its rest position; in flight it moves at most once. A restart in flight erases the record of that movement, so until landing nothing is commanded: no return to rest and no free action (ACT-03, ACT-06). A new session on the ground ends this. A test movement is only allowed in `PRELAUNCH` and returns to rest after the motion time (ACT-07).
 
-`bean_servo.c` is the device executor. It is gated OFF by default: the normal build only logs the decision, and a build with `BEAN_SERVO_SIM` also records it for tests. No build drives the pins, because on this hardware S0 and S1 ran hot and the drive path stays empty until O2/O15 are resolved (FSD 13.1). `app_main` only sets both pins to a low output (`io_servos_low`). Nothing calls `bean_servo` yet; pass `!bean_flight_interrupted()` to `bean_servo_init`.
+`bean_servo.c` is the device executor. It is gated OFF by default: the normal build only logs the decision, and a build with `BEAN_SERVO_SIM` also records it for tests. No build drives the pins, because on this hardware S0 and S1 ran hot and the drive path stays empty until O2/O15 are resolved (FSD 13.1). `app_main` only sets both pins to a low output (`io_servos_low`). `app_main` starts it, and the act layer in `bean_flight.c` asks it for the free actions on S0 and S1.
+
+## Radio, web server and updates (V6, V7)
+
+There is one radio, and one radio has one channel. With telemetry on, the access point therefore uses `telemetry.channel`, and it goes off in a confirmed flight whatever `wifi_off_in_flight` says. A home network can pull the radio to its own channel on the bench; the status then shows it in `telemetry_problem` (B30). In flight the device never searches for a home network.
+
+The web server is one task, so one slow request would hold up a disarm. All handlers go through `dispatch()` in `bean_webui_http.c`, which never waits long for a body and closes the connection when much of it is unread.
+
+`components/bean_ota` writes an update to the other firmware slot. `app_main` calls `bean_ota_boot_check()` at the first start of a new firmware: sensors, storage and settings must work, otherwise the old firmware comes back. Automatic arming stays off until the settings are saved once (B32).
+
+The dongle (`dongle/`) is a separate project that shares `tel_logic.c` and `tel_sha256.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi.
 
 ## Settings
 
@@ -82,7 +94,7 @@ See `partitions.csv`:
 | nvs     | data | nvs     | 0x9000   | 20 KB    | Non-volatile storage |
 | otadata | data | ota     | 0xe000   | 8 KB     | Which application slot is active |
 | app0    | app  | ota_0   | 0x10000  | 1920 KB  | Application |
-| app1    | app  | ota_1   | 0x1f0000 | 1920 KB  | Second slot, for later updates over WiFi |
+| app1    | app  | ota_1   | 0x1f0000 | 1920 KB  | Second slot, for updates over WiFi |
 | journal | data | 0x40    | 0x3f0000 | 64 KB    | Copy of file list changes, see below |
 
 ## External flash
