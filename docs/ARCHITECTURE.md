@@ -74,7 +74,7 @@ The web server is one task, so one slow request would hold up a disarm. All hand
 
 `components/bean_ota` writes an update to the other firmware slot. `app_main` calls `bean_ota_boot_check()` at the first start of a new firmware: sensors, storage and settings must work, otherwise the old firmware comes back. Automatic arming stays off until the settings are saved once (B32).
 
-The dongle (`dongle/`) is a separate project that shares `tel_logic.c` and `tel_sha256.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi.
+The dongle (`dongle/`) is a separate project that shares `tel_logic.c` and `tel_sha256.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi. It has four tabs (Configuration, Arming, Flight, Post-flight) under a fixed bar. Everything in it that decides something (the decoder, the judgement of the flight, the GO list, the charges that can be live) is pure code in the script block `gs-core`, so the PC tests run it with `node`. The judgement only informs: nothing of it goes to the device.
 
 ## Settings
 

@@ -5,277 +5,420 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyBean ground station</title>
 <!--
-  SkyBean ground station (FSD 13.2, B17, TEL-01..TEL-11): one HTML file, no install, no internet.
-  Two modes in this one file:
-    Flight mode   — live V6 telemetry frames from the craft over the telemetry dongle (ESP-NOW →
-                    USB serial), received with Web Serial (Chrome/Edge only).
-    Platform mode — the craft's own HTTP API over WiFi, with the same controls as the web UI:
-                    login (SAF-11), two-step arm (TEL-07/SAF-12), settings (TEL-06), reboot.
-  The frame decoder and CRC live in the script block with id="gs-core"; they are the same
-  CRC-16/CCITT-FALSE as tel_logic.c, and tests/host/test_groundstation.py checks the two
-  against each other. Open this file straight from disk (file://); nothing is loaded from
-  anywhere else (TEL-10).
+  SkyBean ground station (FSD 13.2 and 13.2.1, B17, B37, TEL-01..TEL-18): one HTML file, no install, no internet.
+  Two connections, both opened from the fixed bar, that work at the same time:
+    Dongle: live V6 telemetry frames from the craft (ESP-NOW, then USB serial), read with Web Serial (Chrome/Edge only).
+    WiFi:   the craft's own HTTP API, with the same controls as the web UI: login (SAF-11), two-step arm
+            (TEL-07/SAF-12), settings (TEL-06), restart, firmware update.
+  Four tabs, in the order of a flight (TEL-12): Configuration, Arming, Flight, Post-flight.
+  Everything that can be tested without a browser lives in the script block with id="gs-core": the frame decoder and CRC
+  (the same as tel_logic.c), the judgement of the flight (TEL-16), the GO list (TEL-17) and the charges that can still be
+  live (TEL-18). tests/host/test_groundstation.py checks them. Open this file straight from disk (file://); nothing is
+  loaded from anywhere else (TEL-10).
 -->
 <style>
-  :root { --bg: #14181f; --card: #1d232d; --text: #e6e9ee; --muted: #8b94a3;
-          --accent: #4da3ff; --armed: #e5484d; --safe: #46a758; --warn: #d9a514; --line: #2c3442; }
+  :root { --bg: #14181f; --card: #1d232d; --text: #e6e9ee; --muted: #9aa3b2;
+          --accent: #4da3ff; --armed: #e5484d; --badtext: #ff7b7f; --safe: #46a758; --oktext: #63c174; --warn: #d9a514; --line: #2c3442; }
+  /* Everything is in rem, and the rem follows the window: what fits at 1366 x 650 also fits at every larger size (TEL-13) */
+  html { font-size: clamp(13px, min(1vw, 2.1vh), 24px); }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-           padding: 10px 14px; border-bottom: 1px solid var(--line); position: sticky; top: 0;
-           background: var(--bg); z-index: 5; }
-  h1 { font-size: 17px; margin: 0 8px 0 0; }
-  .tabs { display: flex; gap: 6px; }
-  .tab { background: var(--card); color: var(--text); border: 1px solid var(--line);
-         border-radius: 8px; padding: 6px 14px; cursor: pointer; font: inherit; }
-  .tab.active { border-color: var(--accent); color: var(--accent); }
-  main { padding: 14px; max-width: 1000px; margin: 0 auto; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-          padding: 12px 14px; margin-bottom: 12px; }
-  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em;
-             color: var(--muted); margin: 0 0 8px; }
-  button { background: var(--accent); color: #0b1220; border: 0; border-radius: 8px;
-           padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         display: flex; flex-direction: column; min-height: 100vh; }
+  p { margin: 0; }
+  [hidden], .hidden { display: none !important; }
+  .muted { color: var(--muted); }
+  .small { font-size: .85rem; }
+  .bad { color: var(--badtext); }
+  .warn { color: var(--warn); }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: .6rem; padding: .6rem .8rem; min-width: 0; min-height: 0; }
+  .card h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 .4rem; }
+  button { background: var(--accent); color: #0b1220; border: 0; border-radius: .5rem; padding: .4rem .9rem; font: inherit; font-weight: 600; cursor: pointer; }
   button:disabled { opacity: .45; cursor: default; }
   button.ghost { background: none; color: var(--text); border: 1px solid var(--line); }
   button.danger { background: var(--armed); color: #fff; }
-  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--line);
-                  border-radius: 6px; padding: 6px 8px; font: inherit; }
-  input:focus, select:focus { outline: 1px solid var(--accent); }
-  .muted { color: var(--muted); }
-  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 700;
-           background: #2a3140; }
+  button.ghost.danger { background: none; color: var(--badtext); border-color: var(--armed); }
+  button.link { background: none; color: var(--accent); padding: 0; font-weight: 400; text-transform: none; letter-spacing: 0; text-decoration: underline; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: .4rem; padding: .25rem .4rem; font: inherit; min-width: 0; }
+  .badge { display: inline-block; padding: .05rem .6rem; border-radius: 99rem; font-weight: 700; background: #2a3140; }
   .badge.armed { background: var(--armed); color: #fff; }
-  .badge.safe { background: var(--safe); color: #fff; }
-  .badge.warn { background: var(--warn); color: #201800; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-  .stat { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
-  .stat .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
-  .stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .stat .v.small { font-size: 16px; }
-  .stat.stale .v { color: var(--warn); }
-  .stat.staled .v { color: var(--armed); }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-  .badge.unknown { border: 1px solid var(--armed); color: var(--armed); background: none; }
-  .chip { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line);
-          font-size: 13px; color: var(--muted); background: var(--bg); }
+  .badge.safe { background: #2f7d41; color: #fff; }
+  .badge.unknown { border: 1px solid var(--armed); color: var(--badtext); background: none; }
+
+  /* ---- the fixed bar (TEL-14) and the tabs ---- */
+  header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); padding: .4rem .7rem 0; }
+  #bar { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)) auto; gap: .4rem; }
+  .cell { display: block; text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--line); border-left: .3rem solid var(--line);
+          border-radius: .4rem; padding: .15rem .6rem; font-weight: 400; min-width: 0; overflow-wrap: anywhere; }
+  .cell .k { display: block; font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .cell .v { display: block; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .cell.ok { border-left-color: var(--safe); } .cell.ok .v { color: var(--oktext); }
+  .cell.warn { border-left-color: var(--warn); } .cell.warn .v { color: var(--warn); }
+  .cell.bad { border-left-color: var(--armed); } .cell.bad .v { color: var(--badtext); }
+  .cell.old .v { color: var(--muted); }
+  #bar-disarm { font-size: 1.1rem; min-width: 8rem; }
+  .tabs { display: flex; gap: .4rem; align-items: end; padding-top: .4rem; }
+  .tab { background: none; color: var(--muted); border: 1px solid transparent; border-bottom: 0; border-radius: .5rem .5rem 0 0; padding: .25rem 1.1rem; }
+  .tab.active { background: var(--card); border-color: var(--line); color: var(--text); }
+  .tab.lit { background: var(--warn); color: #201800; }
+  .tabs h1 { font-size: 1rem; margin: 0 0 .3rem auto; color: var(--muted); font-weight: 600; }
+  #playback { background: #3a2f0c; color: #ffe08a; padding: .25rem .8rem; }
+
+  main { flex: 1; min-height: 0; padding: .6rem .7rem; }
+  main > section { display: grid; gap: .6rem; height: 100%; }
+  .col { display: flex; flex-direction: column; gap: .6rem; min-width: 0; min-height: 0; }
+  .grow { flex: 1; min-height: 0; }
+
+  /* ---- connections panel ---- */
+  #conn-panel { position: fixed; z-index: 6; top: 3.9rem; right: 1rem; width: 62rem; max-width: calc(100vw - 2rem); display: grid; gap: .6rem;
+                grid-template-columns: 1fr 1fr; background: var(--bg); border: 1px solid var(--accent); border-radius: .7rem; padding: .7rem; box-shadow: 0 1rem 3rem #000a; }
+  #conn-panel .card { display: grid; gap: .45rem; align-content: start; }
+
+  /* ---- configuration ---- */
+  #page-config { grid-template-columns: 30rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  #plan-list, #cfg-notes { margin: 0; padding-left: 1.2rem; }
+  .bands { display: grid; grid-template-columns: 1fr 4.5rem auto 4.5rem auto; gap: .3rem .4rem; align-items: center; }
+  .bands input { width: 100%; }
+  .bands input.wrong { border-color: var(--armed); }
+  #cfg-form { display: flex; flex-direction: column; height: 100%; gap: .5rem; }
+  .groups { display: flex; gap: .3rem; flex-wrap: wrap; }
+  .groups button { background: none; border: 1px solid var(--line); color: var(--text); padding: .25rem .8rem; }
+  .groups button.active { border-color: var(--accent); color: var(--accent); }
+  .groups button.changed::after { content: ' \2022 changed'; color: var(--warn); font-size: .8rem; }
+  .group { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem 1.4rem; align-content: start; }
+  .field > label { display: block; font-weight: 600; }
+  .field input[type=text], .field input[type=password], .field select { width: 100%; }
+  .field .in { display: flex; gap: .4rem; align-items: center; margin: .1rem 0; }
+  .field .help { font-size: .82rem; color: var(--muted); }
+  .field .error { color: var(--badtext); font-size: .85rem; }
+  .field.changed > label::after, .chan td.changed::after { content: ' \2022'; color: var(--warn); }
+  .chan { grid-column: 1 / -1; border-collapse: collapse; width: 100%; table-layout: fixed; }
+  .chan th { text-align: left; font-weight: 600; padding: .2rem .5rem .2rem 0; }
+  .chan th:first-child { width: 11.5rem; }
+  .chan td { padding: .2rem .4rem .2rem 0; white-space: nowrap; }
+  .chan td input, .chan td select { width: calc(100% - .7rem); }
+  .chan td.na { opacity: .4; }
+  .chan td.wrong input, .chan td.wrong select { border-color: var(--armed); }
+  .maint { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; border-top: 1px solid var(--line); padding-top: .7rem; }
+
+  /* ---- arming ---- */
+  #page-arm { grid-template-columns: 56rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  #go { display: flex; gap: 1.2rem; align-items: center; }
+  #go-word { font-size: 3.2rem; font-weight: 800; line-height: 1.1; white-space: nowrap; }
+  #go.ok #go-word { color: var(--oktext); } #go.bad #go-word { color: var(--badtext); } #go.wait #go-word { color: var(--warn); font-size: 2.2rem; }
+  #go-list { list-style: none; margin: 0; padding: 0; display: grid; }
+  #go-list li { display: grid; grid-template-columns: 3.2rem 7.5rem minmax(0, 1fr) auto; gap: .5rem; align-items: center; border-top: 1px solid var(--line); padding: .3rem 0; min-height: 3.6rem; }
+  #go-list .m { font-weight: 800; } #go-list .ok { color: var(--oktext); } #go-list .no { color: var(--badtext); }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; }
+  .stat { background: var(--bg); border: 1px solid var(--line); border-radius: .4rem; padding: .2rem .5rem; min-width: 0; }
+  .stat .k { font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .stat .v { font-weight: 700; font-variant-numeric: tabular-nums; }
+  #radio-proof { font-size: 1.15rem; font-weight: 700; }
+
+  /* ---- flight ---- */
+  #page-flight { grid-template-rows: auto auto minmax(0, 1fr); }
+  #hero { display: grid; grid-template-columns: minmax(0, 1.9fr) repeat(4, minmax(0, 1fr)); gap: .6rem; }
+  #hero .card { height: 8.4rem; }
+  #hero .big { font-size: 2.6rem; font-weight: 800; line-height: 1.15; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #hero .big.long { font-size: 1.5rem; }
+  #verdict { border-left: .5rem solid var(--muted); }
+  #verdict .word { font-size: 2rem; font-weight: 800; line-height: 1.15; }
+  #verdict.nominal { border-left-color: var(--safe); } #verdict.nominal .word { color: var(--oktext); }
+  #verdict.check { border-left-color: var(--warn); } #verdict.check .word { color: var(--warn); }
+  #verdict.problem { background: #3b1618; border-color: var(--armed); } #verdict.problem .word { color: #ff9a9d; }
+  .old .big { color: var(--muted); }
+  #st-age.stale .v { color: var(--warn); } #st-age.staled .v { color: var(--badtext); }
+  #phases { display: flex; gap: .4rem; }
+  #phases .step { flex: 1; min-width: 0; border: 1px solid var(--line); border-top: .25rem solid var(--line); border-radius: .4rem; background: var(--card); padding: .15rem .6rem; }
+  #phases .step b { display: block; }
+  #phases .done { border-top-color: var(--accent); } #phases .late, #phases .missing { border-color: var(--armed); background: #3b1618; }
+  #phases .wait { color: var(--muted); }
+  #flight-body { display: grid; grid-template-columns: minmax(0, 1fr) 23rem; gap: .6rem; min-height: 0; }
+  #charts { display: flex; flex-direction: column; padding: .4rem .5rem; }
+  .plot { position: relative; flex: 1.15; min-height: 3.5rem; }
+  .plot.tall { flex: 2.3; min-height: 8rem; }
+  .plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .chips { display: flex; flex-wrap: wrap; gap: .25rem; }
+  .chip { padding: 0 .5rem; border-radius: 99rem; border: 1px solid var(--line); font-size: .82rem; color: var(--muted); background: var(--bg); }
   .chip.on { border-color: var(--accent); color: var(--accent); font-weight: 700; }
-  .chip.bad { border-color: var(--armed); color: var(--armed); font-weight: 700; }
-  canvas { width: 100%; height: 180px; display: block; }
-  .chart-title { font-size: 13px; color: var(--muted); margin: 6px 0 2px; }
-  ol#events-list { margin: 0; padding-left: 22px; max-height: 180px; overflow-y: auto; }
-  ol#events-list li { font-variant-numeric: tabular-nums; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .field { margin-bottom: 10px; }
-  .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 3px; }
-  .field .bad { color: var(--armed); font-size: 13px; margin: 3px 0 0; }
-  .field.changed label { color: var(--accent); }
-  dialog { background: var(--card); color: var(--text); border: 1px solid var(--line);
-           border-radius: 10px; max-width: 480px; width: 92%; }
+  .chip.bad { border-color: var(--armed); color: var(--badtext); font-weight: 700; }
+  ol.events { margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+
+  /* ---- post-flight ---- */
+  #page-post { grid-template-columns: 44rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  #charge-list { display: grid; grid-template-columns: 1fr 1fr; gap: .4rem; margin: 0 0 .4rem; padding: 0; list-style: none; }
+  #charge-list li { border: 1px solid var(--line); border-radius: .4rem; padding: .3rem .6rem; }
+  #charge-list .live { border: 2px solid var(--armed); background: #3b1618; }
+  #charge-list b { display: block; }
+  #results { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  #results th, #results td { text-align: left; border-top: 1px solid var(--line); padding: .16rem .4rem .16rem 0; font-weight: 400; }
+  #results td { font-weight: 700; } #results thead th { border: 0; color: var(--muted); }
+
+  dialog { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: .7rem; max-width: 42rem; width: 92%; max-height: 90vh; overflow: auto; }
   dialog::backdrop { background: rgba(0,0,0,.6); }
-  dialog h3 { margin: 0 0 8px; }
-  dialog ul { margin: 8px 0; padding-left: 20px; }
-  .hidden { display: none; }
-  footer { color: var(--muted); font-size: 12px; padding: 4px 14px 18px; text-align: center; }
+  dialog h3 { margin: 0 0 .5rem; } dialog p { white-space: pre-line; }
+  dialog ul { margin: .5rem 0; padding-left: 1.3rem; }
+  dialog input { width: 100%; margin: .6rem 0; font-size: 1.2rem; }
+
+  /* From 1366 x 650 nothing scrolls. A smaller window may scroll (TEL-13) */
+  @media (min-width: 1366px) and (min-height: 650px) { body { height: 100vh; overflow: hidden; } }
+  @media (max-width: 1365px), (max-height: 649px) {
+    main { display: flex; flex-direction: column; }
+    main > section { height: auto; min-height: 36rem; flex: 1 0 auto; }
+    .plot { min-height: 6rem; } .plot.tall { min-height: 14rem; }
+  }
+  @media (max-width: 1100px) {
+    #bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    #page-config, #page-arm, #page-post, #flight-body, .maint { grid-template-columns: minmax(0, 1fr); }
+    #page-config, #page-arm, #page-post { grid-template-rows: none; }
+    #hero { grid-template-columns: 1fr 1fr; } #verdict { grid-column: 1 / -1; }
+    #hero .card { height: auto; }
+    .tabs { flex-wrap: wrap; } #phases { flex-wrap: wrap; }
+    #conn-panel { top: 1rem; grid-template-columns: 1fr; max-height: 95vh; overflow: auto; }
+    .group { grid-template-columns: 1fr 1fr; }
+  }
 </style>
 </head>
 <body>
 
 <header>
-  <h1>SkyBean ground station</h1>
+  <div id="bar">
+    <div class="cell" id="b-phase"><span class="k">phase</span><span class="v">–</span></div>
+    <div class="cell" id="b-armed"><span class="k">armed</span><span class="v">–</span></div>
+    <button class="cell" id="b-wifi" title="Open the connections"><span class="k">WiFi to the craft ▾</span><span class="v">not connected</span></button>
+    <button class="cell" id="b-radio" title="Open the connections"><span class="k">radio, age of data ▾</span><span class="v">no dongle</span></button>
+    <div class="cell" id="b-batt"><span class="k">battery</span><span class="v">–</span></div>
+    <button class="cell" id="b-rec" title="Open the recording"><span class="k">recording ▾</span><span class="v">off</span></button>
+    <button class="danger" id="bar-disarm" disabled>Disarm</button>
+  </div>
   <nav class="tabs">
-    <button id="tab-flight" class="tab active">Flight (dongle)</button>
-    <button id="tab-platform" class="tab">Platform (WiFi)</button>
+    <button id="tab-config" class="tab active">1 Configuration</button>
+    <button id="tab-arm" class="tab">2 Arming</button>
+    <button id="tab-flight" class="tab">3 Flight</button>
+    <button id="tab-post" class="tab">4 Post-flight</button>
+    <h1>SkyBean ground station</h1>
   </nav>
-  <span id="hdr-note" class="muted"></span>
 </header>
 
-<main>
-<!-- ============================== FLIGHT MODE ============================== -->
-<section id="page-flight">
+<div id="playback" class="row hidden"><span>PLAYBACK of <b id="playback-name"></b>. This is a recorded flight, not the craft. The bar above stays live.</span>
+  <button id="playback-stop" class="ghost">Back to live</button></div>
 
+<!-- ============================== CONNECTIONS (TEL-14) ============================== -->
+<div id="conn-panel" class="hidden" role="region" aria-label="Connections and recording">
   <div class="card">
-    <h2>Telemetry dongle</h2>
+    <h2>WiFi: the craft's own web server</h2>
     <div class="row">
-      <button id="serial-btn">Connect dongle</button>
-      <span id="serial-state" class="muted">not connected</span>
-      <label class="row muted" style="margin-left:auto"><input type="checkbox" id="accept-all">
-        accept all senders (off: lock to the first sender seen, TEL-08)</label>
-    </div>
-    <p id="serial-note" class="muted"></p>
-    <div class="row muted" style="font-size:13px">
-      <span>sender: <b id="sender-mac">–</b></span>
-      <span>frames: <b id="stat-ok">0</b></span>
-      <span>lost: <b id="stat-lost">0</b></span>
-      <span>bad CRC: <b id="stat-badcrc">0</b></span>
-      <span>bad length: <b id="stat-badlen">0</b></span>
-      <span>filtered: <b id="stat-filtered">0</b></span>
-      <span>rate: <b id="stat-rate">–</b></span>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2 id="live-title">Live telemetry (TEL-03)</h2>
-    <p id="playback" class="bad hidden">PLAYBACK of <b id="playback-name"></b>. This is a recorded flight, not the
-      craft. <button id="playback-stop" class="ghost">Back to live</button></p>
-    <div class="grid" id="live-grid">
-      <div class="stat"><div class="k">fase</div><div class="v small"><span id="v-state" class="badge">–</span></div></div>
-      <div class="stat" id="st-age"><div class="k">age of last frame</div><div class="v" id="v-age">–</div></div>
-      <div class="stat"><div class="k">height</div><div class="v" id="v-height">–</div></div>
-      <div class="stat"><div class="k">vertical speed</div><div class="v" id="v-vz">–</div></div>
-      <div class="stat"><div class="k">acceleration</div><div class="v" id="v-accel">–</div></div>
-      <div class="stat"><div class="k">tilt</div><div class="v" id="v-tilt">–</div></div>
-      <div class="stat"><div class="k">battery</div><div class="v" id="v-batt">–</div></div>
-      <div class="stat"><div class="k">seq / tBoot</div><div class="v small" id="v-seq">–</div></div>
-    </div>
-    <div class="row" style="margin-top:10px">
-      <span class="muted" style="font-size:13px">channels:</span>
-      <span class="chips" id="chan-chips"></span>
-      <span class="muted" style="font-size:13px;margin-left:10px">flags:</span>
-      <span class="chips" id="flag-chips"></span>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>Highest measured values</h2>
-    <div class="grid" id="max-grid">
-      <div class="stat"><div class="k">max height</div><div class="v" id="x-height">–</div></div>
-      <div class="stat"><div class="k">max climb</div><div class="v" id="x-vzup">–</div></div>
-      <div class="stat"><div class="k">max fall</div><div class="v" id="x-vzdn">–</div></div>
-      <div class="stat"><div class="k">max acceleration</div><div class="v" id="x-accel">–</div></div>
-      <div class="stat"><div class="k">max tilt</div><div class="v" id="x-tilt">–</div></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>Height and vertical speed over time (TEL-04)</h2>
-    <div class="chart-title">height (m)</div>
-    <canvas id="chart-h"></canvas>
-    <div class="chart-title">vertical speed (m/s)</div>
-    <canvas id="chart-v"></canvas>
-    <p class="muted" style="font-size:13px;margin:6px 0 0">Dashed lines mark events. Playback of a recorded file
-    draws here too, so a past flight can be reviewed (TEL-04).</p>
-  </div>
-
-  <div class="card">
-    <h2>Events</h2>
-    <ol id="events-list"></ol>
-    <p id="events-empty" class="muted">No events yet.</p>
-  </div>
-
-  <div class="card">
-    <h2>Recording (TEL-05, B6)</h2>
-    <div class="row">
-      <button id="rec-start">Start recording</button>
-      <button id="rec-stop" disabled>Stop</button>
-      <button id="rec-csv" class="ghost" disabled>Download CSV</button>
-      <button id="rec-bin" class="ghost" disabled>Download binary</button>
-      <label class="ghost" style="padding:8px 16px;border-radius:8px;cursor:pointer">
-        Play a recorded file…<input type="file" id="rec-file" accept=".bin" hidden></label>
-    </div>
-    <p id="rec-status" class="muted"></p>
-    <p class="muted" style="font-size:13px">The recording is the raw binary frames, 23 bytes each
-    (the same bytes the craft sends). Chrome/Edge save the new frames to the chosen file every
-    3 seconds, so the log survives closing the browser; other browsers keep it in memory and download it on request.
-    The CSV button converts what is on the screen to CSV at download (B6).</p>
-  </div>
-
-</section>
-
-<!-- ============================== PLATFORM MODE ============================== -->
-<section id="page-platform" class="hidden">
-
-  <div class="card">
-    <h2>Connect to the craft</h2>
-    <div class="row">
-      <input id="host-input" placeholder="192.168.1.114 or skybean.local" size="28">
+      <input id="host-input" placeholder="192.168.4.1" size="16" aria-label="address of the craft">
       <button id="connect-btn">Connect</button>
       <button id="disconnect-btn" class="ghost" disabled>Disconnect</button>
-      <span id="conn-state" class="muted">not connected</span>
     </div>
-    <p class="muted" style="font-size:13px">This page talks to the craft's own HTTP API over WiFi,
-    with the same controls as the web page on the craft: login for the commands that change the
-    craft (SAF-11), a two-step arm with the code the craft shows (TEL-07, SAF-12), and settings
-    with the same checks as the web UI (TEL-06). Works from file:// too (B27).</p>
+    <p id="conn-state" class="muted">not connected</p>
+    <p class="muted small">For settings, arming and the log. In flight the craft can switch WiFi off: that is normal.</p>
   </div>
-
   <div class="card">
-    <h2>craft status</h2>
-    <div class="grid">
-      <div class="stat"><div class="k">flight state</div><div class="v small"><span id="p-state" class="badge">–</span>
-        <span id="p-armed" class="badge safe">not armed</span></div></div>
-      <div class="stat"><div class="k">height</div><div class="v" id="p-height">–</div></div>
-      <div class="stat"><div class="k">tilt</div><div class="v" id="p-tilt">–</div></div>
-      <div class="stat"><div class="k">acceleration (z)</div><div class="v" id="p-acc">–</div></div>
-      <div class="stat"><div class="k">pressure</div><div class="v" id="p-press">–</div></div>
-      <div class="stat"><div class="k">temperature</div><div class="v" id="p-temp">–</div></div>
-      <div class="stat"><div class="k">battery</div><div class="v" id="p-batt">–</div></div>
-      <div class="stat"><div class="k">power</div><div class="v small" id="p-power">–</div></div>
-      <div class="stat"><div class="k">free storage</div><div class="v small" id="p-free">–</div></div>
-      <div class="stat"><div class="k">firmware</div><div class="v small" id="p-fw">–</div></div>
-      <div class="stat"><div class="k">uptime</div><div class="v small" id="p-uptime">–</div></div>
-      <div class="stat"><div class="k">free heap</div><div class="v small" id="p-heap">–</div></div>
+    <h2>Dongle: the telemetry radio</h2>
+    <div class="row"><button id="serial-btn">Connect dongle</button><span id="serial-state" class="muted">not connected</span></div>
+    <p id="serial-note" class="warn small"></p>
+    <label class="row muted small"><input type="checkbox" id="accept-all"> accept all senders (off: lock to one craft, TEL-08)</label>
+    <div class="row small"><span>sender: <b id="sender-mac">–</b></span><button id="sender-release" class="ghost small" disabled>Release the sender</button></div>
+  </div>
+  <div class="card">
+    <h2>Recording (TEL-05)</h2>
+    <div class="row"><button id="rec-start">Start recording…</button><button id="rec-stop" class="ghost" disabled>Stop</button></div>
+    <p id="rec-status" class="muted">Every frame stays in memory. Record to a file to keep them when the page closes.</p>
+  </div>
+  <div class="card">
+    <h2>Radio details</h2>
+    <div class="row muted small">
+      <span>frames: <b id="stat-ok">0</b></span><span>lost: <b id="stat-lost">0</b></span><span>bad CRC: <b id="stat-badcrc">0</b></span>
+      <span>bad line: <b id="stat-badlen">0</b></span><span>filtered: <b id="stat-filtered">0</b></span><span>rate: <b id="stat-rate">–</b></span>
+      <span>seq / tBoot: <b id="v-seq">–</b></span>
     </div>
-    <p id="p-problems" class="bad hidden"></p>
+    <div class="row" style="justify-content:flex-end"><button id="conn-close" class="ghost">Close</button></div>
   </div>
+</div>
 
-  <div class="card">
-    <h2>arm / disarm (TEL-07)</h2>
-    <div class="row">
-      <button id="arm-btn" disabled>…</button>
-      <span id="arm-note" class="muted">Settings can only change before arming (CFG-06); the craft
-      refuses configuration changes in flight (TEL-09).</span>
+<main>
+<!-- ============================== 1. CONFIGURATION ============================== -->
+<section id="page-config">
+  <div class="col">
+    <div class="card">
+      <h2>What happens in this flight</h2>
+      <ul id="plan-list"></ul>
+      <p id="plan-note" class="muted small"></p>
+    </div>
+    <div class="card grow">
+      <h2>Warnings</h2>
+      <p id="ota-confirm" class="warn" hidden>An update is installed: auto-arm stays off until the settings are saved once.</p>
+      <ul id="cfg-notes"></ul>
+      <p id="cfg-nonotes" class="muted">None.</p>
+    </div>
+    <div class="card">
+      <h2>Rocket class (on this laptop only)</h2>
+      <select id="class-select" aria-label="rocket class"></select>
+      <div class="bands" style="margin-top:.5rem">
+        <span>One parachute or main</span><input id="band-single-0" inputmode="decimal" aria-label="slowest, single"><span>to</span><input id="band-single-1" inputmode="decimal" aria-label="fastest, single"><span>m/s</span>
+        <span>Drogue</span><input id="band-drogue-0" inputmode="decimal" aria-label="slowest, drogue"><span>to</span><input id="band-drogue-1" inputmode="decimal" aria-label="fastest, drogue"><span>m/s</span>
+      </div>
+      <p id="class-note" class="muted small" style="margin-top:.4rem"></p>
+      <button id="band-reset" class="link small">Back to the numbers of this class</button>
     </div>
   </div>
-
   <div class="card">
-    <h2>settings (TEL-06)</h2>
-    <p id="cfg-state" class="muted"></p>
-    <form id="cfg-form" class="hidden">
-      <div id="cfg-basic"></div>
-      <details id="cfg-more"><summary>Advanced</summary><div id="cfg-advanced"></div></details>
-      <div class="row" style="margin-top:10px">
+    <div id="cfg-empty">
+      <h2>Settings of the craft (TEL-06)</h2>
+      <p style="margin:.6rem 0">Connect to the craft over WiFi to read and change its settings.</p>
+      <button id="cfg-connect">Connect…</button>
+    </div>
+    <form id="cfg-form" class="hidden" novalidate>
+      <div class="groups" id="cfg-groups"></div>
+      <div class="grow" id="cfg-pages" style="display:flex;flex-direction:column"></div>
+      <div class="row">
         <button type="submit" id="cfg-save" disabled>Save settings</button>
-        <button type="button" id="cfg-export" class="ghost" disabled>Export</button>
         <button type="button" id="cfg-import" class="ghost" disabled>Import…</button>
+        <button type="button" id="cfg-export" class="ghost" disabled>Export</button>
         <input type="file" id="cfg-file" accept=".json" hidden>
         <button type="button" id="cfg-restore" class="ghost" disabled>Previous settings</button>
         <button type="button" id="cfg-reset" class="ghost danger" disabled>Reset to defaults</button>
       </div>
+      <p id="cfg-state" class="warn"></p>
     </form>
-  </div>
-
-  <div class="card">
-    <h2>restart</h2>
-    <button id="reboot-btn" class="ghost" disabled>Restart the craft</button>
-    <span class="muted" style="margin-left:8px">Needs the login (SAF-11). The page comes back after a few seconds.</span>
-  </div>
-
-  <div class="card">
-    <h2>firmware update (V7 OTA)</h2>
-    <p class="muted">Upload a signed image, made with tools/sign_ota.py ([app image] plus a
-      64-byte signature). The craft takes it only before arming and with the battery above 3.7 V,
-      and restarts into it. A bad signature is refused and nothing changes.</p>
-    <p id="ota-confirm" class="warn" hidden>An update is installed: auto-arm stays off until the
-      settings are saved once.</p>
-    <div class="row">
-      <button id="ota-pick" class="ghost" disabled>Choose signed image…</button>
-      <input type="file" id="ota-file" accept=".bin" hidden>
-      <span id="ota-progress" class="muted"></span>
+    <div id="maint" class="maint hidden">
+      <div>
+        <h2>Restart</h2>
+        <button type="button" id="reboot-btn" class="ghost" disabled>Restart the craft</button>
+        <p class="muted small">Needs the login. The connection comes back after a few seconds.</p>
+      </div>
+      <div>
+        <h2>Firmware update</h2>
+        <div class="row"><button type="button" id="ota-pick" class="ghost" disabled>Choose signed image…</button>
+          <input type="file" id="ota-file" accept=".bin" hidden><span id="ota-progress" class="muted"></span></div>
+        <p class="muted small">An image signed with tools/sign_ota.py. Only before arming and above 3.7 V. The craft refuses a wrong signature and then changes nothing.</p>
+      </div>
     </div>
   </div>
+</section>
 
+<!-- ============================== 2. ARMING ============================== -->
+<section id="page-arm" class="hidden">
+  <div class="card">
+    <div id="go" class="bad"><span id="go-word">NO-GO</span><span id="go-text"></span></div>
+    <ul id="go-list"></ul>
+  </div>
+  <div class="col">
+    <div class="card">
+      <h2>Arm / disarm (TEL-07)</h2>
+      <div class="row"><button id="arm-btn" disabled>…</button><span id="arm-note" class="muted small">Asks for the login, the safety switch and the
+        code of the craft. The craft decides: this list only warns.</span></div>
+    </div>
+    <div class="card">
+      <h2>Second check, after arming: the radio</h2>
+      <p id="radio-proof" class="muted">The craft sends only while it is armed, so the radio cannot be tested before.</p>
+    </div>
+    <div class="card grow">
+      <h2>The craft over WiFi</h2>
+      <div class="stats">
+        <div class="stat"><div class="k">state</div><div class="v"><span id="p-state" class="badge">–</span></div></div>
+        <div class="stat"><div class="k">armed</div><div class="v"><span id="p-armed" class="badge">–</span></div></div>
+        <div class="stat"><div class="k">height</div><div class="v" id="p-height">–</div></div>
+        <div class="stat"><div class="k">tilt</div><div class="v" id="p-tilt">–</div></div>
+        <div class="stat"><div class="k">acceleration (z)</div><div class="v" id="p-acc">–</div></div>
+        <div class="stat"><div class="k">pressure</div><div class="v" id="p-press">–</div></div>
+        <div class="stat"><div class="k">temperature</div><div class="v" id="p-temp">–</div></div>
+        <div class="stat"><div class="k">battery</div><div class="v" id="p-batt">–</div></div>
+        <div class="stat"><div class="k">power</div><div class="v" id="p-power">–</div></div>
+        <div class="stat"><div class="k">free storage</div><div class="v" id="p-free">–</div></div>
+        <div class="stat"><div class="k">uptime</div><div class="v" id="p-uptime">–</div></div>
+        <div class="stat"><div class="k">free heap</div><div class="v" id="p-heap">–</div></div>
+      </div>
+      <p class="small muted" style="margin-top:.4rem">firmware <b id="p-fw">–</b></p>
+      <p id="p-problems" class="warn small hidden"></p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== 3. FLIGHT ============================== -->
+<section id="page-flight" class="hidden">
+  <div id="hero">
+    <div class="card" id="verdict">
+      <h2 id="live-title">Live telemetry</h2>
+      <div class="word" id="verdict-word">– NO DATA</div>
+      <p id="verdict-why" class="small"></p>
+      <p id="verdict-last" class="small muted"></p>
+    </div>
+    <div class="card"><h2>Height</h2><div class="big v" id="v-height">–</div><p class="muted small">highest <span id="hero-max">–</span></p></div>
+    <div class="card"><h2>Vertical speed</h2><div class="big v" id="v-vz">–</div><p class="muted small" id="vz-word">&nbsp;</p></div>
+    <div class="card"><h2>Since launch</h2><div class="big v" id="v-time">–</div><p class="muted small" id="v-state">–</p></div>
+    <div class="card" id="st-age"><h2>Last packet</h2><div class="big v" id="v-age">–</div><p class="v small" id="age-word">no packet yet</p></div>
+  </div>
+  <div id="phases"></div>
+  <div id="flight-body">
+    <div class="card" id="charts">
+      <div class="plot tall"><canvas id="chart-h" role="img" aria-label="height over time"></canvas></div>
+      <div class="plot" style="flex:1.3"><canvas id="chart-v" role="img" aria-label="vertical speed over time"></canvas></div>
+      <div class="plot"><canvas id="chart-a" role="img" aria-label="acceleration over time"></canvas></div>
+      <div class="plot" style="flex:1.25"><canvas id="chart-t" role="img" aria-label="tilt over time"></canvas></div>
+    </div>
+    <div class="card col">
+      <div class="stats">
+        <div class="stat"><div class="k">accel.</div><div class="v" id="v-accel">–</div></div>
+        <div class="stat"><div class="k">tilt</div><div class="v" id="v-tilt">–</div></div>
+        <div class="stat"><div class="k">battery</div><div class="v" id="v-batt">–</div></div>
+      </div>
+      <div><h2>Channels</h2><div class="chips" id="chan-chips"></div></div>
+      <div><h2>Flags</h2><div class="chips" id="flag-chips"></div></div>
+      <div class="grow"><h2 class="row">Events <button id="events-all" class="link hidden"></button></h2>
+        <ol id="events-list" class="events"></ol>
+        <p id="events-empty" class="muted">No events yet.</p></div>
+      <div class="small">
+        <h2>Compare with</h2>
+        <div class="row"><label for="expected">expected height</label><input id="expected" size="5" inputmode="decimal"><span>m</span></div>
+        <div class="row" style="margin-top:.3rem"><label class="muted" for="ref-file" id="ref-name">an earlier recording</label>
+          <button id="ref-pick" class="ghost small">Choose…</button><input type="file" id="ref-file" accept=".bin" hidden></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== 4. POST-FLIGHT ============================== -->
+<section id="page-post" class="hidden">
+  <div class="col">
+    <div class="card">
+      <h2>Safety first: charges (TEL-18)</h2>
+      <ul id="charge-list"></ul>
+      <p class="small">"Pulse sent" does not prove that the charge went off. Switch the craft off before you touch a charge.</p>
+    </div>
+    <div class="card grow">
+      <h2>Results</h2>
+      <table id="results"><thead><tr><th></th><th>radio</th><th id="log-head">log of the craft</th></tr></thead><tbody id="results-body"></tbody></table>
+      <p id="log-note" class="muted small" style="margin-top:.3rem"></p>
+    </div>
+  </div>
+  <div class="col">
+    <div class="card grow plotcard" style="display:flex;flex-direction:column"><h2 id="post-title">The whole flight</h2><div class="plot"><canvas id="chart-post" role="img" aria-label="height of the whole flight"></canvas></div></div>
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:.6rem">
+      <div class="card"><h2 class="row">Events <button id="post-events-all" class="link hidden"></button></h2><ol id="post-events" class="events"></ol></div>
+      <div class="card" style="display:grid;gap:.5rem;align-content:start">
+        <h2 style="margin:0">Files</h2>
+        <div class="row"><span class="small" style="width:6.5rem">Radio</span><button id="rec-csv" class="ghost" disabled>Download CSV</button><button id="rec-bin" class="ghost" disabled>Download binary</button></div>
+        <div class="row"><span class="small" style="width:6.5rem">Recording</span><button id="play-pick" class="ghost">Play a recorded file…</button><input type="file" id="rec-file" accept=".bin" hidden></div>
+        <div class="row"><span class="small" style="width:6.5rem">Craft log</span><select id="log-pick" aria-label="flight on the craft" disabled><option>none</option></select>
+          <button id="log-csv" class="ghost" disabled>CSV</button><button id="log-bin" class="ghost" disabled>Log</button></div>
+        <p id="play-note" class="small muted"></p>
+        <h2 style="margin:0">Next</h2>
+        <div class="row"><button id="next-btn" disabled>Ready for next flight</button><span class="muted small">Also stops the radio.</span></div>
+      </div>
+    </div>
+  </div>
 </section>
 </main>
-
-<footer>One file, no install, no internet (TEL-10). Frames: magic 0xA1 · seq u16 · tBoot u32 · staat · vlaggen ·
-batterij · hoogte · vz · versnelling · helling · kanalen · gebeurtenissen · CRC-16/CCITT-FALSE.</footer>
 
 <dialog id="dlg">
   <h3 id="dlg-title"></h3>
   <p id="dlg-text"></p>
   <ul id="dlg-list"></ul>
+  <input id="dlg-input" hidden aria-labelledby="dlg-text">
   <div class="row" style="justify-content:flex-end">
     <button id="dlg-yes"></button>
     <button id="dlg-no" class="ghost"></button>
@@ -388,6 +531,12 @@ function parseDongleLine(line) {
   return { kind: 'frame', mac: mac.toUpperCase().match(/../g).join(':'), bytes: frame };
 }
 
+// What a line "# ..." says about the dongle: { channel }, or null when it is not a line of the dongle
+function dongleSays(text) {
+  const m = /^(?:channel|ok, listening on channel) (\d+)\b/.exec(text);
+  return m ? { channel: Number(m[1]) } : /^(?:BeanOS telemetry dongle|rx ok \d)/.test(text) ? {} : null;
+}
+
 // The CSV rows of the decoded frames, B6: CSV at download.
 const CSV_HEADER = 'seq,tboot_ms,t_s,state,flags,battery_mv,height_m,vz_ms,accel_ms2,tilt_deg,channels,events';
 function csvRow(f) {
@@ -399,11 +548,320 @@ function framesToCsv(frames) {
   return CSV_HEADER + '\n' + frames.map(csvRow).join('\n') + '\n';
 }
 
+/* ---------------------------------------------------------------- the settings of the channels */
+
+const PYROS = ['p0', 'p1', 'p2', 'p3'], SERVO_CH = ['s0', 's1'];
+const TRIGGER_TEXT = { start: 'at the start', burnout: 'after burnout', apogee: 'at apogee', landing: 'after landing',
+                       altitude_up: 'while climbing', altitude_down: 'while falling' };
+
+// What the judgement needs from the settings. The frame does not hold the functions of the channels, so they come from
+// the last settings that were read. null: unknown
+function planOf(cfg) {
+  if (!cfg || !cfg.act || !cfg.flight) return null;
+  const plan = { fn: [], drogue: 0, main: 0, backupDrogue: 0, backupMain: 0, free: 0,
+                 mainAlt: cfg.flight.main_altitude_m, delay: cfg.flight.apogee_delay_s || 0, lock: cfg.flight.apogee_lock_s || 0 };
+  PYROS.forEach((ch, i) => {
+    const c = cfg.act[ch] || {}, bit = 1 << i;
+    plan.fn.push(c.function === 'backup' ? 'back-up of the ' + (c.backup_of || 'drogue') : c.function || 'off');
+    if (c.function === 'drogue') plan.drogue |= bit;
+    else if (c.function === 'main') plan.main |= bit;
+    else if (c.function === 'backup') plan[c.backup_of === 'main' ? 'backupMain' : 'backupDrogue'] |= bit;
+    else if (c.function && c.function !== 'off') plan.free |= bit;
+  });
+  return plan;
+}
+
+// "P0 drogue at apogee", "P1 main at 150 m": what happens in the flight, one line for each channel with a function
+function planSummary(cfg) {
+  if (!cfg || !cfg.act || !cfg.flight) return [];
+  const lines = [], delay = cfg.flight.apogee_delay_s, lock = cfg.flight.apogee_lock_s;
+  for (const ch of [...PYROS, ...SERVO_CH]) {
+    const c = cfg.act[ch], name = ch.toUpperCase();
+    if (!c || c.function === 'off') continue;
+    if (c.function === 'drogue')
+      lines.push(`${name} drogue ${delay ? delay + ' s after' : 'at'} apogee${lock ? `, not before T+${lock} s` : ''}`);
+    else if (c.function === 'main') lines.push(`${name} main at ${cfg.flight.main_altitude_m} m`);
+    else if (c.function === 'backup') lines.push(`${name} back-up, 1 s after the ${c.backup_of}`);
+    else lines.push(`${name} free action ${TRIGGER_TEXT[c.trigger] || c.trigger}` +
+      (/^altitude/.test(c.trigger) ? ` at ${c.min_altitude_m} m` : c.min_altitude_m ? `, not below ${c.min_altitude_m} m` : '') +
+      (c.delay_s ? `, ${c.delay_s} s later` : ''));
+  }
+  return lines;
+}
+
+/* ---------------------------------------------------------------- following a flight */
+
+const S = { PRELAUNCH: 0, ARMED: 1, LAUNCH: 2, ASCENT: 3, DESCENT: 4, DROGUE: 5, MAIN: 6, LANDED: 7 };
+const falling = (state) => state >= S.DESCENT && state <= S.MAIN;
+const HEIGHT_LIMIT_DM = 32767;   // the frame cannot hold more: 3276.7 m
+const GAP_S = 1.5;               // the craft sends at least once per second; a longer hole makes a time an estimate
+const DROGUE_LATE_S = 2, MAIN_LATE_S = 3, MAIN_AFTER_DROGUE_S = 5, CHUTE_OPENS_S = 3, LOGGER_CHUTE_S = 5;
+
+const newFlight = () => ({
+  steps: { launch: null, burnout: null, apogee: null, drogue: null, main: null, landed: null }, // {t, est}
+  backupDrogue: null, backupMain: null,  // when a back-up fired
+  fired: 0, events: 0,                   // everything seen in this flight. The craft clears the channels at the landing
+  vzPeak: -Infinity, vzPeakT: 0,
+  belowSince: null, mainLate: false,
+  restarts: 0
+});
+
+// plan: from planOf, or null when the settings are unknown
+const newTracker = (plan) => ({ plan, n: 0, start: 0, prev: null, recent: [], ...newFlight() });
+
+// One decoded frame, with .t (seconds, never going back), .lost (frames missing before it) and .restart (the craft started
+// again). The times follow from the PHASE: the events stay set until a disarm, also after a false start
+function trackerAdd(tr, f) {
+  const p = tr.prev, index = tr.n++;
+  if (p && f.t < p.t) return;            // late
+  const est = !p || f.t - p.t > GAP_S || !!f.restart;
+  const inFlight = f.state >= S.LAUNCH && f.state <= S.MAIN;
+  if (f.state === S.ARMED && p && p.state !== S.ARMED) {
+    if (p.state !== S.LAUNCH) tr.start = index;             // a new session, not a false start
+    Object.assign(tr, newFlight());
+  } else if (inFlight && p && (p.state === S.LANDED || p.state === S.PRELAUNCH)) {
+    tr.start = index;                                       // the arming itself was missed
+    Object.assign(tr, newFlight());
+  } else if (f.state === S.PRELAUNCH && p && p.state === S.LAUNCH) {
+    Object.assign(tr, newFlight());                         // disarmed before the flight was confirmed
+  }
+  tr.prev = f;
+  if (f.restart) { tr.recent = []; if (tr.steps.launch && !tr.steps.landed) tr.restarts++; }
+  tr.recent.push([f.t, f.lost || 0]);
+  while (f.t - tr.recent[0][0] > 10) tr.recent.shift();
+
+  if (f.state < S.LAUNCH) return;
+  const s = tr.steps, plan = tr.plan, at = { t: f.t, est };
+  if (inFlight && !s.launch) s.launch = at;
+  tr.fired |= f.channels & 0x0F;
+  tr.events |= f.events;
+
+  if (f.state <= S.ASCENT && f.vz_dm_s > tr.vzPeak) { tr.vzPeak = f.vz_dm_s; tr.vzPeakT = f.t; }
+  // The burnout is not in the frame: it is the moment the speed was highest. Always an estimate
+  if (!s.burnout && tr.vzPeak > 50 && (falling(f.state) || f.vz_dm_s < tr.vzPeak * 0.95 - 5)) s.burnout = { t: tr.vzPeakT, est: true };
+  if (!s.apogee && falling(f.state)) s.apogee = at;
+
+  if (!s.drogue && (f.events & 4 || (plan && f.channels & plan.drogue))) s.drogue = at;
+  if (!s.main && (f.events & 8 || (plan && f.channels & plan.main))) s.main = at;
+  if (plan && f.channels & plan.backupDrogue) tr.backupDrogue ??= at;
+  if (plan && f.channels & plan.backupMain) tr.backupMain ??= at;
+
+  // A main that fails shows only because the craft STAYS in DROGUE
+  if (plan && plan.main && !s.main && falling(f.state)) {
+    if (f.height_dm < plan.mainAlt * 10) tr.belowSince ??= f.t; else tr.belowSince = null;
+    if (tr.belowSince !== null && f.t - tr.belowSince > MAIN_LATE_S && f.t - drogueDue(tr) >= MAIN_AFTER_DROGUE_S) tr.mainLate = true;
+  }
+  if (f.state === S.LANDED && !s.landed) s.landed = at;
+}
+
+// When the drogue is expected: the last of the two waits of the craft (FSD 452/453). null before the highest point
+function drogueDue(tr) {
+  const { apogee, launch } = tr.steps, plan = tr.plan || { delay: 0, lock: 0 };
+  return apogee ? Math.max(apogee.t + plan.delay, launch ? launch.t + plan.lock : 0) : null;
+}
+function drogueLate(tr) {
+  const due = drogueDue(tr);
+  if (!tr.plan || !tr.plan.drogue || tr.steps.drogue || due === null) return false;
+  return (tr.steps.landed ? tr.steps.landed.t : tr.prev.t) - due > DROGUE_LATE_S;
+}
+
+/* ---- the normal descent speeds (B38, estimates, O19): [slowest, fastest] in m/s ---- */
+
+const ROCKET_CLASSES = {
+  none: { name: 'Not chosen', single: [3, 10], drogue: [10, 30] },
+  low: { name: 'Low power (A to D)', single: [3, 7], drogue: [10, 30] },
+  mid: { name: 'Mid power (E to G)', single: [4, 8], drogue: [10, 25] },
+  high: { name: 'High power (H and up)', single: [4, 9], drogue: [15, 30] }
+};
+
+// Which band counts at time t: 'single' (one parachute or the main), 'drogue' or null (no judgement yet)
+function descentKind(tr, state, t) {
+  if (!falling(state)) return null;
+  const first = (a, b) => (a && b ? Math.min(a.t, b.t) : a ? a.t : b ? b.t : null);
+  const plan = tr.plan, main = first(tr.steps.main, tr.backupMain), drogue = first(tr.steps.drogue, tr.backupDrogue);
+  if (main !== null && t >= main) return t - main >= CHUTE_OPENS_S ? 'single' : null;
+  const dual = plan ? !!plan.main : state === S.DROGUE;     // without a main the drogue is the only parachute
+  if (drogue !== null && t >= drogue) return t - drogue >= CHUTE_OPENS_S ? (dual ? 'drogue' : 'single') : null;
+  if (plan && (plan.drogue || plan.main)) return null;      // nothing fired: the rules for the drogue and the main speak
+  return tr.steps.apogee && t - tr.steps.apogee.t >= LOGGER_CHUTE_S ? (dual ? 'drogue' : 'single') : null;
+}
+
+// The same as areas for the chart: [{t0, t1, kind}]
+function descentAreas(tr, frames, from) {
+  const out = [];
+  for (let i = from; i < frames.length; i++) {
+    const f = frames[i], kind = descentKind(tr, f.state, f.t), last = out[out.length - 1];
+    if (last && last.kind === kind && last.open) last.t1 = f.t;
+    else { if (last) last.open = false; if (kind) out.push({ t0: f.t, t1: f.t, kind, open: true }); }
+  }
+  return out;
+}
+
+/* ---------------------------------------------------------------- the judgement (TEL-16) */
+
+const PHASE_TEXT = ['The craft is disarmed.', 'Armed, waiting for the launch.', 'Launch detected, not confirmed yet.', 'Climbing.',
+                    'Descending.', 'Descending, first stage of the recovery.', 'Descending under the main parachute.', 'Landed.'];
+const NO_DATA_S = 10, LATE_S = 3, CLIMB_PART = 0.4;
+
+// age: seconds since the last good packet (0 for a recording). bands: {single, drogue}. mixed: frames of more than one craft
+// -> {level, reasons, last}. The worst rule wins. This only informs: the craft decides everything itself
+function judge(tr, bands, age, mixed) {
+  const f = tr.prev;
+  if (!f) return { level: 'NO DATA', reasons: ['No frame received yet. The craft sends from the moment it is armed.'], last: null };
+  const problem = [], check = [], s = tr.steps, plan = tr.plan;
+  if (f.flags & 8) problem.push('Sensor fault on the craft.');
+  if (drogueLate(tr)) problem.push(`The drogue has NOT fired${tr.backupDrogue ? ', its back-up did' : ''}.`);
+  if (tr.mainLate && !s.main) problem.push(`The main has NOT fired below ${plan.mainAlt} m${tr.backupMain ? ', its back-up did' : ''}.`);
+
+  const kind = descentKind(tr, f.state, f.t), down = -f.vz_dm_s / 10;
+  if (kind) {
+    const [lo, hi] = bands[kind], what = `${down.toFixed(1)} m/s, normal is ${lo} to ${hi}`;
+    // On the ground the craft needs some seconds to see that it has landed. That is not a slow descent
+    const maybeDown = f.height_dm < 200 || Math.abs(down) < 0.5;
+    if (down > 1.5 * hi) problem.push(`Falling much too fast: ${what}.`);
+    else if (down > hi) check.push(`Falling fast: ${what}.`);
+    else if (down < lo && !maybeDown) check.push(`Falling slowly: ${what}.`);
+  }
+  // Every rocket tips over near the highest point, so the tilt only counts while it still climbs fast (seen in the 34 real logs)
+  if ((f.state === S.LAUNCH || f.state === S.ASCENT) && f.tilt_deg > 30 && f.vz_dm_s > tr.vzPeak * CLIMB_PART) check.push(`Tilted ${f.tilt_deg}° in the climb.`);
+  if (f.flags & 16) check.push('Storage fault: the log on the craft may be incomplete.');
+  if (f.flags & 32) check.push('Configuration warning on the craft.');
+  if (tr.restarts) check.push('The craft restarted in flight.');
+  const lost = tr.recent.reduce((n, r) => n + r[1], 0), all = lost + tr.recent.length;
+  if (all >= 10 && lost / all > 0.2) check.push(`${Math.round(100 * lost / all)} % of the packets lost in the last 10 s.`);
+  if (mixed) check.push('Frames of more than one craft are mixed.');
+  if (!plan) check.push('The settings of the channels are unknown, so a parachute that does not fire is not seen.');
+  if (age > LATE_S && age <= NO_DATA_S) check.unshift(`No packet for ${Math.floor(age)} s.`);
+
+  const now = { level: problem.length ? 'PROBLEM' : check.length ? 'CHECK' : 'NOMINAL', reasons: [...problem, ...check] };
+  if (!now.reasons.length) now.reasons.push(PHASE_TEXT[f.state] || '');
+  if (age <= NO_DATA_S) return { ...now, last: null };
+  return { level: 'NO DATA', last: { ...now, t: f.t },
+           reasons: [f.state === S.PRELAUNCH ? 'The craft was disarmed. It only sends while it is armed.' : `No packet for ${Math.floor(age)} s.`] };
+}
+
+// The phase bar. status: done, wait, late, missing (it should have happened), unseen (it happened in a hole)
+function phaseSteps(tr) {
+  const s = tr.steps, plan = tr.plan, over = !!s.landed, out = [];
+  const add = (key, name, step, late) => out.push({ key, name, t: step && s.launch ? step.t - s.launch.t : null, est: !!step && step.est,
+    status: step ? 'done' : late ? (over ? 'missing' : 'late') : 'wait' });
+  add('launch', 'Launch', s.launch);
+  add('burnout', 'Burnout', s.burnout);
+  add('apogee', 'Apogee', s.apogee);
+  if (s.drogue || (plan && plan.drogue)) add('drogue', 'Drogue', s.drogue, drogueLate(tr) || over);
+  if (s.main || (plan && plan.main)) add('main', 'Main', s.main, tr.mainLate || over);
+  add('landed', 'Landed', s.landed);
+  const last = out.map((x) => x.status).lastIndexOf('done');
+  out.forEach((x, i) => { if (i < last && x.status === 'wait' && !['drogue', 'main'].includes(x.key)) x.status = 'unseen'; });
+  return out;
+}
+
+/* ---------------------------------------------------------------- after the flight */
+
+// TEL-18. status: live, fired, none. Without certainty a charge is live. now: the settings as they are at this moment, used
+// when there was no flight. Fired only means that there was a pulse, not that the charge went off
+function charges(tr, now) {
+  const flown = tr && (tr.steps.launch || tr.steps.landed), plan = flown ? tr.plan : now;
+  return PYROS.map((ch, i) => {
+    const bit = 1 << i, name = ch.toUpperCase(), fn = plan ? plan.fn[i] : 'function unknown';
+    // Joined after the landing: the channels are cleared then, but the events stay. Only certain with one such channel
+    const byEvent = !!flown && !!plan && [[4, plan.drogue], [8, plan.main], [128, plan.backupDrogue | plan.backupMain]].some(([ev, mask]) => tr.events & ev && mask === bit);
+    const fired = !!flown && (!!(tr.fired & bit) || byEvent);
+    return { name, fn, status: fired ? 'fired' : plan && fn === 'off' ? 'none' : 'live' };
+  });
+}
+
+// What the radio saw of this flight. Speeds in m/s, null: not known
+function flightResults(frames, tr) {
+  const s = tr.steps, r = { height: null, above: false, speed: null, accel: null, drogueSpeed: null, mainSpeed: null, landingSpeed: null,
+                            duration: null, estimate: false, lost: 0, got: 0 };
+  if (!s.launch) return r;
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const under = { drogue: [], single: [] };
+  const end = s.landed ? s.landed.t : Infinity;
+  for (let i = tr.start; i < frames.length; i++) {
+    const f = frames[i];
+    if (f.t < s.launch.t) continue;
+    if (f.t > end) break;
+    r.got++; r.lost += f.lost || 0;
+    r.height = Math.max(r.height ?? -Infinity, f.height_dm / 10);
+    r.above ||= f.height_dm === HEIGHT_LIMIT_DM;
+    r.speed = Math.max(r.speed ?? -Infinity, f.vz_dm_s / 10);
+    if (f.state <= S.ASCENT) r.accel = Math.max(r.accel ?? 0, f.accel_dm_s2 / 10); // later it is the shock of a parachute or the ground
+    if (falling(f.state) && f.vz_dm_s < -10) {
+      const kind = descentKind(tr, f.state, f.t);
+      if (kind) under[kind].push(-f.vz_dm_s / 10);
+    }
+  }
+  r.drogueSpeed = mean(under.drogue);
+  r.mainSpeed = mean(under.single);
+  // The touchdown: the last time it fell at half the speed of its last parachute. The estimate still moves a little on the ground
+  const usual = r.mainSpeed ?? r.drogueSpeed ?? 2;
+  let touch = frames.length - 1;
+  while (touch >= tr.start && !(frames[touch].t <= end && falling(frames[touch].state) && -frames[touch].vz_dm_s / 10 > usual / 2)) touch--;
+  if (s.landed && touch >= tr.start) {
+    const t = frames[touch].t, next = frames[touch + 1];
+    r.duration = t - s.launch.t;
+    r.estimate = s.launch.est || !next || next.t - t > GAP_S;
+    const near = frames.slice(tr.start, touch + 1).filter((f) => f.t > t - 4 && falling(f.state)).map((f) => -f.vz_dm_s / 10);
+    if (near.length >= 3 && !(next && next.t - t > GAP_S)) r.landingSpeed = mean(near);
+  }
+  return r;
+}
+
+/* ---------------------------------------------------------------- before the flight (TEL-17) */
+
+// in: status (of the craft, null without a recent answer), tilt (degrees or null), telemetry (the setting, or null), unsaved,
+// dongle, recording ('file', 'memory', 'error' or ''). -> [{key, level: ok | warn | no, name, text}]. GO: no 'no' in it.
+// The craft decides about the arming; this list blocks nothing
+function goList(x) {
+  const st = x.status, out = [];
+  const add = (key, name, level, text) => out.push({ key, name, level, text });
+  const unknown = 'Not known without a connection to the craft.';
+  if (!st) add('craft', 'Craft ready', 'no', 'No answer from the craft over WiFi.');
+  else if (!st.ready) add('craft', 'Craft ready', 'no', st.problems || 'The craft is not ready.');
+  else add('craft', 'Craft ready', st.problems ? 'warn' : 'ok', st.problems || 'Ready to arm.');
+  if (!st || x.tilt === null) add('tilt', 'Upright', 'no', st ? 'The tilt is not known yet.' : unknown);
+  else add('tilt', 'Upright', x.tilt < 20 ? 'ok' : 'no', `${Math.round(x.tilt)}° from vertical, ${x.tilt < 20 ? 'less' : 'must be less'} than 20°.`);
+  if (!st || !(st.battery_mv > 0)) add('battery', 'Battery', 'no', st ? 'The voltage is not known yet.' : unknown);
+  else if (st.usb_powered) add('battery', 'Battery', 'no', 'On USB power the battery cannot be measured. Unplug USB.');
+  else add('battery', 'Battery', st.battery_mv >= 3500 ? 'ok' : 'no', (st.battery_mv / 1000).toFixed(2) + ' V' + (st.battery_mv >= 3500 ? '.' : ', must be 3.5 V or more.'));
+  if (!st) add('memory', 'Memory', 'no', unknown);
+  else if (st.free_kb < 150 || st.slow_only) add('memory', 'Memory', 'no', `${st.free_kb} kB free, not enough for a complete log. Delete flights.`);
+  else add('memory', 'Memory', st.free_kb < 1200 ? 'warn' : 'ok', `${st.free_kb} kB free${st.free_kb < 1200 ? '. A very long flight may not fit' : ''}.`);
+  const settings = !st ? unknown : st.config_needs_review ? 'The craft repaired its settings. Check and save them.' : st.restart_needed ? 'Saved settings wait for a restart.'
+    : x.unsaved ? 'Changes on the Configuration tab are not saved.' : st.config_warnings ? 'Check and save them: ' + st.config_warnings : '';
+  add('settings', 'Settings', settings ? 'no' : 'ok', settings || 'Saved and in use.');
+  const radio = !st || !x.telemetry ? unknown : !x.telemetry.enabled ? 'Telemetry is off in the settings (Radio).' : st.telemetry_problem;
+  add('telemetry', 'Telemetry', radio ? 'no' : 'ok', radio || `On, ${x.telemetry.hz} frames per second.`);
+  // dongle: false, or what it said about itself (dongleSays), or null when it said nothing yet
+  const want = x.telemetry && x.telemetry.channel, on = x.dongle && x.dongle.channel;
+  const dongle = x.dongle === false ? 'Not connected.' : !x.dongle ? 'No answer from this port. Is it the dongle, and not the craft?'
+    : want && on && on !== want ? `It listens on channel ${on}, the craft sends on channel ${want} in flight.` : '';
+  add('dongle', 'Dongle', dongle ? 'no' : 'ok', dongle || (on ? `Connected, on channel ${on}.` : 'Connected.'));
+  add('recording', 'Recording', x.recording === 'file' ? 'ok' : 'no', { file: 'To a file.', memory: 'Only in memory, not to a file.', error: 'The file cannot be written.' }[x.recording] || 'Not started. Frames only stay in memory.');
+  return out;
+}
+
+// After arming: is the radio proven? same: do the frames come from the craft on WiFi (true, false, or null when not known)
+function radioProof(x) {
+  if (x.same === false && x.recent > 0) return { ok: false, text: 'The frames come from ANOTHER craft. Release the sender in the connections panel.' };
+  if (x.recent >= 3 && x.frameArmed && x.same) return { ok: true, text: 'Radio frames arriving, safe to walk away.' };
+  if (x.telemetryOff) return { ok: false, text: 'Telemetry is off in the settings: no radio frames will come.' };
+  if (!x.dongle) return { ok: false, text: 'The radio is not proven: the dongle is not connected.' };
+  if (x.recent > 0) return { ok: false, text: x.same ? 'First frames received, wait a moment.' : 'Frames arrive, but it is not sure that they come from this craft.' };
+  return { ok: false, text: 'The radio is NOT proven yet: no frames. Stay near the craft.' };
+}
+
+// The two clocks count from the same start, so they tell if the frames and the status are of the same craft
+const sameClock = (uptimeMs, statusAge, tbootMs, frameAge) => Math.abs((uptimeMs + statusAge * 1000) - (tbootMs + frameAge * 1000)) < 3000;
+
 // Exported for the node test only; the page itself uses the functions above directly.
 if (typeof module !== 'undefined' && module.exports)
-  module.exports = { crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
+  module.exports = { dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
                      parseDongleLine, framesToCsv, csvRow, CSV_HEADER, STATES, stateName,
-                     EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf };
+                     EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf, planOf, planSummary, newTracker, trackerAdd, judge,
+                     phaseSteps, charges, flightResults, goList, radioProof, sameClock, ROCKET_CLASSES, descentKind };
 </script>
 
 <script>
@@ -423,52 +881,88 @@ function setPath(o, path, v) {
   o[last] = v;
 }
 const PASSWORD_KEEP = Symbol('keep'); // a password field left untouched
+const seconds = () => performance.now() / 1000;
+const store = {
+  get(key, otherwise) { try { return JSON.parse(localStorage.getItem(key)) ?? otherwise; } catch (e) { return otherwise; } },
+  set(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) {} }
+};
 
-function ask(title, text, items, yes, danger) {
-  $('dlg-title').textContent = title;
-  $('dlg-text').textContent = text;
-  $('dlg-list').replaceChildren(...(items || []).map((t) => el('li', { textContent: t })));
-  $('dlg-yes').hidden = !yes;
-  $('dlg-yes').textContent = yes || '';
-  $('dlg-yes').className = danger ? 'danger' : '';
-  $('dlg-no').textContent = yes ? 'Cancel' : 'Close';
-  const dlg = $('dlg');
-  dlg.returnValue = '';
-  dlg.showModal();
-  return new Promise((resolve) => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'yes'), { once: true }));
+// Most of the screen is refreshed several times per second. Only touch what changed: a button that is replaced under the
+// mouse loses its click
+function text(id, t) { const e = typeof id === 'string' ? $(id) : id; if (e.textContent !== t) e.textContent = t; }
+function look(id, cls) { const e = typeof id === 'string' ? $(id) : id; if (e.className !== cls) e.className = cls; }
+function rebuild(id, key, make) { const e = $(id); key = JSON.stringify(key); if (e.builtFrom !== key) { e.builtFrom = key; e.replaceChildren(...make()); } }
+
+// A message has no known longest length, and a tab never scrolls (TEL-13): the start, and a button for all of it
+const longText = (t, max, title) => (t.length <= max ? [t]
+  : [t.slice(0, max).replace(/\s+\S*$/, '') + '… ', el('button', { type: 'button', className: 'link', textContent: 'read all', onclick: () => ask(title, '', t.split('; ')) })]);
+const setLong = (id, t, max, title) => rebuild(id, t, () => longText(t, max, title));
+
+/* One dialog at a time; the next one waits. Never alert(), confirm() or prompt(): they stop the whole page, with the
+   reception of the frames and the age of the last packet (TEL-15) */
+let dialogs = Promise.resolve();
+function openDialog({ title, text: words = '', items = [], yes = '', danger = false, input = null }) {
+  const shown = dialogs.then(() => new Promise((resolve) => {
+    $('dlg-title').textContent = title;
+    $('dlg-text').textContent = words;
+    $('dlg-list').replaceChildren(...items.map((t) => el('li', { textContent: t })));
+    $('dlg-yes').hidden = !yes;
+    $('dlg-yes').textContent = yes;
+    $('dlg-yes').className = danger ? 'danger' : '';
+    $('dlg-no').textContent = yes ? 'Cancel' : 'Close';
+    $('dlg-input').hidden = !input;
+    Object.assign($('dlg-input'), { value: '', type: 'text', autocomplete: 'off', inputMode: 'text' }, input || {});
+    const dlg = $('dlg');
+    dlg.returnValue = '';
+    dlg.addEventListener('close', () => {
+      const ok = dlg.returnValue === 'yes', value = $('dlg-input').value;
+      $('dlg-input').value = ''; // it can be a password
+      resolve(input ? (ok ? value : null) : ok);
+    }, { once: true });
+    dlg.showModal();
+  }));
+  dialogs = shown.catch(() => {});
+  return shown;
 }
+const ask = (title, words, items, yes, danger) => openDialog({ title, text: words, items, yes, danger });
 $('dlg-yes').addEventListener('click', () => $('dlg').close('yes'));
 $('dlg-no').addEventListener('click', () => $('dlg').close(''));
+$('dlg-input').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); $('dlg').close('yes'); } });
 
 const fmtUptime = (ms) => {
   const s = Math.floor(ms / 1000);
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
 };
+const ago = (s) => (s < 100 ? s.toFixed(s < 10 ? 1 : 0) + ' s' : Math.floor(s / 60) + ' min');
+const fmtHeight = (dm) => (dm === HEIGHT_LIMIT_DM ? 'above 3276 m' : (dm / 10).toFixed(1) + ' m');
 
-/* ================================================================ flight mode */
+/* ================================================================ the frames */
 
-const STALE_WARN_S = 3;    // TEL-03: warn when no frame for this long
-const STALE_BAD_S = 10;    // and call it out loudly after this
+const STALE_WARN_S = LATE_S, STALE_BAD_S = NO_DATA_S; // TEL-15
 
 // Everything that is shown about one flight. The live frames and a played file each have their own, so they never mix
-const newView = (name) => ({
+const newView = (name, plan = null) => ({
   name,                     // of the played file, '' for the live view
-  store: [],                // decoded frames, in arrival order; .t = flight seconds
+  store: [],                // decoded frames, in arrival order; .t = seconds since the first one, .raw = the bytes
+  tr: newTracker(plan),     // the flight in them: phases, channels, times
   t0: null,                 // tBoot of the first frame, so .t = (tBoot - t0)/1000
-  lastSeq: null, lastBoot: null, lastAt: null,
+  lastSeq: null, lastBoot: null,
   recv: { ok: 0, lost: 0, badcrc: 0, badlen: 0, filtered: 0 },
-  frameTimes: [],           // performance.now() of recent frames, for the rate display
+  frameTimes: [],           // when the last frames came in, for the rate
   eventsSeen: new Set(),
-  events: [],               // [flight seconds, name]
-  markerT: new Map(),       // event bit -> flight seconds of its first frame, for the chart markers
-  maxima: { height: -Infinity, vzup: -Infinity, vzdn: Infinity, accel: -Infinity, tilt: -Infinity }
+  events: []                // [seconds, name]
 });
 const live = newView('');
-let view = live;            // what is on the screen
+let view = live;            // what the Flight and Post-flight tabs show
+let reference = null;       // {name, points: [[seconds since the launch, height, speed]]}
 const macs = new Map();     // sender mac -> frame count
 let lockMac = null;         // TEL-08: locked sender address, null = accept all
 let versionWarned = false;
-let lastGoodAt = null;      // of the live frames
+let lastGoodAt = null;      // of the live frames, performance.now()
+let earlier = [];           // raw frames of a sender that was released: still in the binary download
+
+const liveAge = () => (lastGoodAt === null ? Infinity : (performance.now() - lastGoodAt) / 1000);
+const lastFrame = (v) => v.store[v.store.length - 1];
 
 // recording state
 let recording = false;
@@ -476,12 +970,11 @@ let recHandle = null;     // the chosen file, null when the frames only stay in 
 let memLog = [];          // every frame of this recording, also when there is a file: a failed write loses nothing
 let recSaved = 0;         // how many of them are safely in the file
 let recBad = 0, recError = '', recBusy = null, recTimer = null;
-
-/* ---- dongle line parsing and frame intake ---- */
+let unsaved = 0;          // frames that came in without a recording and were not downloaded
 
 let lineBuf = '';
-function feedText(text) {
-  lineBuf += text;
+function feedText(t) {
+  lineBuf += t;
   let idx;
   while ((idx = lineBuf.indexOf('\n')) >= 0) {
     const line = lineBuf.slice(0, idx);
@@ -494,7 +987,10 @@ function feedText(text) {
 function handleDongleLine(line) {
   const r = parseDongleLine(line);
   if (r.kind === 'info') {
-    $('serial-state').textContent = 'dongle says: ' + r.text;
+    const says = dongleSays(r.text);
+    if (says) dongleInfo = { ...dongleInfo, ...says };
+    $('serial-state').textContent = 'dongle says: ' + r.text.slice(0, 120);
+    scheduleRender();
     return;
   }
   if (r.kind === 'bad') {
@@ -504,287 +1000,663 @@ function handleDongleLine(line) {
     return;
   }
   // r.kind === 'frame'
+  dongleInfo ??= {}; // only the dongle sends these
   const b = r.bytes;
   if ((b[0] & 0x1F) !== 1 && !versionWarned) {
     versionWarned = true;
-    $('serial-note').textContent = 'Warning: telemetry version ' + (b[0] & 0x1F) +
-      ' is not version 1; the fields may not match this page.';
+    $('serial-note').textContent = 'Warning: telemetry version ' + (b[0] & 0x1F) + ' is not version 1; the fields may not match this page.';
   }
+  const f = decodeFrame(b);
   if (lockMac && r.mac !== lockMac) {
     live.recv.filtered++;
     scheduleRender();
     return;
   }
-  if (!lockMac && $('accept-all').checked === false) {
-    lockMac = r.mac; // lock to the first sender, like the dongle's "mac auto"
-    $('serial-note').textContent = 'Locked to sender ' + lockMac +
-      '. Tick "accept all senders" to hear other crafts too.';
+  if (!lockMac && !$('accept-all').checked) {
+    // The craft on WiFi is armed and this is another one: not the sender to lock to
+    if (statusFresh() && state !== 'PRELAUNCH' && !sameClock(uptime, statusAge(), f.tboot_ms, 0)) { live.recv.filtered++; scheduleRender(); return; }
+    if (macs.size && !macs.has(r.mac)) forgetLive();
+    lockMac = r.mac; // lock to one sender, like the dongle's "mac auto"
+    $('serial-note').textContent = '';
+    $('sender-release').disabled = false;
   }
   macs.set(r.mac, (macs.get(r.mac) || 0) + 1);
-  $('sender-mac').textContent = [...macs.keys()].join(' ');
-  const gap = lastGoodAt === null ? 0 : (performance.now() - lastGoodAt) / 1000;
-  addFrame(live, decodeFrame(b), gap);
+  $('sender-mac').textContent = [...macs.keys()].slice(-3).join(' ');
+  const gap = lastGoodAt === null ? 0 : liveAge(), before = live.tr.steps.launch, landed = live.tr.steps.landed;
+  f.raw = b.slice();
   lastGoodAt = performance.now();
-  if (recording) { memLog.push(b.slice()); recStatus(); }
+  if (live.tr.plan === null || !live.tr.steps.launch) usePlan(f, r.mac);
+  addFrame(live, f, gap);
+  if (recording) { memLog.push(f.raw); recStatus(); } else unsaved++;
   if (view !== live) show(live); // a flight goes before a file
   else if (live.recv.ok === 1) recStatus(); // the CSV button becomes useful with the first frame
+  // TEL-12: one jump at the launch, and only a light after the landing. A false start takes the launch back
+  if (!before && live.tr.steps.launch && !live.tr.steps.landed) {
+    if ($('dlg').open) $('dlg').close(''); // it would hide the flight
+    $('conn-panel').classList.add('hidden');
+    showTab('flight');
+  }
+  if (!landed && live.tr.steps.landed && tab !== 'post') $('tab-post').classList.add('lit');
 }
+
+// Another craft: its frames are another flight. What came in stays in the download
+function forgetLive() {
+  earlier.push(...live.store.map((f) => f.raw));
+  Object.assign(live, newView(''));
+  macs.clear();
+  if (view === live) show(live);
+}
+$('sender-release').addEventListener('click', () => {
+  lockMac = null;
+  $('sender-release').disabled = true;
+  $('serial-note').textContent = 'The next sender is used. When the craft on WiFi is armed, only that one.';
+});
+$('accept-all').addEventListener('change', () => { if ($('accept-all').checked) { lockMac = null; $('sender-release').disabled = true; } });
 
 // gap: seconds since the previous frame on the clock of the laptop, used when the clock of the craft starts again
 function addFrame(v, f, gap) {
   if (!f) { v.recv.badcrc++; return; }
   v.recv.ok++;
-  const prev = v.store[v.store.length - 1];
-  const restarted = v.lastBoot !== null && f.tboot_ms + 1000 < v.lastBoot; // a late frame is never a second old
-  if (restarted) {
+  const prev = lastFrame(v);
+  f.lost = 0;
+  f.restart = v.lastBoot !== null && f.tboot_ms + 1000 < v.lastBoot; // a late frame is never a second old
+  if (f.restart) {
     v.t0 = f.tboot_ms - (prev.t + gap) * 1000; // the time on the screen continues
-    addEvent(v, prev.t + gap, 'THE CRAFT RESTARTED', 0);
+    v.events.push([prev.t + gap, 'THE CRAFT RESTARTED']);
   } else if (v.lastSeq !== null) {
     const diff = (f.seq - v.lastSeq - 1) & 0xFFFF;
-    if (diff > 0 && diff < 1000) v.recv.lost += diff; // a jump means dropped frames
+    if (diff > 0 && diff < 1000) { f.lost = diff; v.recv.lost += diff; } // a jump means dropped frames
   }
   v.lastSeq = f.seq;
   v.lastBoot = f.tboot_ms;
   if (v.t0 === null) v.t0 = f.tboot_ms;
   f.t = (f.tboot_ms - v.t0) / 1000;
+  const start = v.tr.start;
   v.store.push(f);
+  trackerAdd(v.tr, f);
+  if (v.tr.start !== start) v.eventsSeen.clear(); // armed again: the events start again too
   if (v === live) {
     v.frameTimes.push(performance.now());
-    while (v.frameTimes.length && performance.now() - v.frameTimes[0] > 2000) v.frameTimes.shift();
+    while (performance.now() - v.frameTimes[0] > 3000) v.frameTimes.shift();
   }
-  for (const [bit, name] of EVENT_NAMES) if (f.events & bit && !v.eventsSeen.has(bit)) { v.eventsSeen.add(bit); addEvent(v, f.t, name, bit); }
-  trackMaxima(v.maxima, f);
-  dirtyCharts = true;
+  for (const [bit, name] of EVENT_NAMES) if (f.events & bit && !v.eventsSeen.has(bit)) { v.eventsSeen.add(bit); v.events.push([f.t, name]); }
   scheduleRender();
 }
 
-function trackMaxima(m, f) {
-  if (f.height_dm > m.height) m.height = f.height_dm;
-  if (f.vz_dm_s > m.vzup) m.vzup = f.vz_dm_s;
-  if (f.vz_dm_s < m.vzdn) m.vzdn = f.vz_dm_s;
-  if (f.accel_dm_s2 > m.accel) m.accel = f.accel_dm_s2;
-  if (f.tilt_deg > m.tilt) m.tilt = f.tilt_deg;
-}
+/* ---- the functions of the channels: from the last settings that were read of this craft ---- */
 
-function addEvent(v, t, name, bit) {
-  v.events.push([t, name]);
-  if (bit && !v.markerT.has(bit)) v.markerT.set(bit, t);
-  if (v === view) showEvent(t, name);
-}
+const PLAN_KEY = 'skybean_gs_plan_v1', PLAN_HOURS = 12;
+let known = store.get(PLAN_KEY, null); // {host, at, mac, plan}
+const planUsable = () => known && Date.now() - known.at < PLAN_HOURS * 3600e3;
 
-function showEvent(t, name) {
-  $('events-list').append(el('li', { textContent: `t+${t.toFixed(1)} s: ${name}` }));
-  $('events-list').scrollTop = 1e9;
-  $('events-empty').classList.add('hidden');
-}
-
-// Puts the live frames or a played file on the screen
-function show(v) {
-  view = v;
-  $('events-list').replaceChildren();
-  $('events-empty').classList.toggle('hidden', v.events.length > 0);
-  for (const [t, name] of v.events) showEvent(t, name);
-  $('playback').classList.toggle('hidden', v === live);
-  $('playback-name').textContent = v.name;
-  $('live-title').textContent = v === live ? 'Live telemetry (TEL-03)' : 'Recorded flight, not live';
-  $('st-age').className = 'stat';
-  dirtyCharts = true;
-  recStatus();
-  renderAge();
+function rememberPlan(settings) {
+  const plan = planOf(settings);
+  if (!plan) return;
+  known = { host, at: Date.now(), mac: null, plan }; // every craft has the address 192.168.4.1 on its own network, so the MAC must be proven again
+  store.set(PLAN_KEY, known);
+  if (lockMac && live.store.length) usePlan(lastFrame(live), lockMac);
   scheduleRender();
+}
+
+// Before the launch the plan can still change. After it only an unknown one can be filled in, and only while the craft
+// still has the settings it flew with: they are locked from arming to disarming
+function usePlan(f, mac) {
+  if (!planUsable()) return;
+  const same = statusFresh() ? sameClock(uptime, statusAge(), f.tboot_ms, f === lastFrame(live) ? liveAge() : 0) : null;
+  if (same && known.host === host && known.mac !== mac) { known.mac = mac; store.set(PLAN_KEY, known); }
+  const ours = known.mac ? known.mac === mac : same !== false;
+  const tr = live.tr, locked = statusFresh() && state !== 'PRELAUNCH';
+  const plan = ours ? known.plan : null;
+  if (tr.steps.launch || tr.steps.landed ? tr.plan || !plan || !(same && locked) : JSON.stringify(tr.plan) === JSON.stringify(plan)) return;
+  live.tr = newTracker(plan);
+  for (const old of live.store) trackerAdd(live.tr, old);
 }
 
 /* ---- rendering ---- */
 
-let dirtyCharts = false;
-function renderLive() {
-  const { store, recv, maxima, frameTimes } = view;
-  for (const k of ['ok', 'lost', 'badcrc', 'badlen', 'filtered']) $('stat-' + k).textContent = recv[k];
-  const f = store[store.length - 1];
-  if (!f) return;
-  const badge = $('v-state');
-  badge.textContent = stateName(f.state);
-  badge.className = 'badge ' + (f.flags & 1 ? 'armed' : 'safe');
-  $('v-height').textContent = (f.height_dm / 10).toFixed(1) + ' m';
-  $('v-vz').textContent = (f.vz_dm_s / 10).toFixed(1) + ' m/s';
-  const a = f.accel_dm_s2 / 10;
-  $('v-accel').textContent = a.toFixed(1) + ' m/s² (' + (a / 9.80665).toFixed(2) + ' g)';
-  $('v-tilt').textContent = f.tilt_deg + '°';
-  $('v-batt').textContent = f.batt_mv < 0 ? '–' : (f.batt_mv / 1000).toFixed(2) + ' V';
-  $('v-seq').textContent = f.seq + ' / ' + (f.tboot_ms / 1000).toFixed(1) + ' s';
-  const chips = (host, bits, table, badBits) => {
-    host.replaceChildren(...table.map(([bit, name]) => {
-      const on = bits & bit;
-      return el('span', { className: 'chip' + (on ? (badBits && badBits.includes(bit) ? ' bad' : ' on') : '') , textContent: name });
-    }));
-  };
-  chips($('chan-chips'), f.channels, CH_NAMES, []);
-  chips($('flag-chips'), f.flags, FLAG_NAMES, [8, 16, 32]);
-  const finite = (v) => v !== -Infinity && v !== Infinity;
-  $('x-height').textContent = finite(maxima.height) ? (maxima.height / 10).toFixed(1) + ' m' : '–';
-  $('x-vzup').textContent = finite(maxima.vzup) ? (maxima.vzup / 10).toFixed(1) + ' m/s' : '–';
-  $('x-vzdn').textContent = finite(maxima.vzdn) ? (maxima.vzdn / 10).toFixed(1) + ' m/s' : '–';
-  $('x-accel').textContent = finite(maxima.accel) ? (maxima.accel / 10).toFixed(1) + ' m/s²' : '–';
-  $('x-tilt').textContent = finite(maxima.tilt) ? maxima.tilt + '°' : '–';
-  $('stat-rate').textContent = frameTimes.length > 2 ? (frameTimes.length / 2).toFixed(1) + ' Hz' : '–';
+// Puts the live frames or a played file on the screen
+function show(v) {
+  view = v;
+  $('playback').classList.toggle('hidden', v === live);
+  $('playback-name').textContent = v.name.length > 60 ? v.name.slice(0, 57) + '…' : v.name;
+  text('live-title', v === live ? 'Live telemetry' : 'Recorded flight, not live');
+  if (v !== live) $('tab-post').classList.remove('lit');
+  recStatus();
+  renderNow();
 }
+
+function eventLines(v) {
+  const from = v.tr.steps.launch, base = from ? from.t : 0;
+  return v.events.map(([t, name]) => `${from ? 'T' : 't'}${t < base ? '−' : '+'}${Math.abs(t - base).toFixed(1)} s: ${name}`);
+}
+function renderEvents(list, more, max) {
+  const lines = eventLines(view);
+  rebuild(list, lines.slice(-max), () => lines.slice(-max).map((t) => el('li', { textContent: t })));
+  $(more).classList.toggle('hidden', lines.length <= max);
+  text(more, `All ${lines.length} events`);
+}
+for (const id of ['events-all', 'post-events-all']) $(id).addEventListener('click', () => ask('Events', '', eventLines(view)));
+
+const chips = (id, bits, table, badBits) => rebuild(id, [bits, table], () => table.map(([bit, name]) =>
+  el('span', { className: 'chip' + (bits & bit ? (badBits.includes(bit) ? ' bad' : ' on') : ''), textContent: name })));
+const WORD = { 'NO DATA': ['–', ''], PROBLEM: ['✖', 'problem'], CHECK: ['!', 'check'], NOMINAL: ['✓', 'nominal'] };
+
+function renderFlight() {
+  const { tr } = view, f = tr.prev, isLive = view === live, age = isLive ? liveAge() : 0;
+  const v = judge(tr, bands(), age, isLive && macs.size > 1);
+  const [mark, cls] = WORD[v.level];
+  text('verdict-word', mark + ' ' + v.level);
+  look('verdict', 'card ' + cls);
+  setLong('verdict-why', v.reasons.map((t) => t.replace(/\.$/, '')).join('; '), 125, 'Judgement');
+  text('verdict-last', v.last ? `Before that (${clock(tr, v.last.t)}): ${v.last.level}. ${v.last.reasons[0]}`.slice(0, 90) : '');
+
+  $('page-flight').classList.toggle('old', isLive && age > STALE_WARN_S);
+  rebuild('phases', phaseSteps(tr), () => phaseSteps(tr).map((s) => el('div', { className: 'step ' + s.status },
+    el('b', { textContent: { done: '✓ ', late: '✖ ', missing: '✖ ', unseen: '? ', wait: '' }[s.status] + s.name }),
+    el('span', { className: 'small', textContent: s.status === 'done' ? (s.t === null ? 'time not known' : (s.est ? '≈ ' : '') + 'T+' + s.t.toFixed(1) + ' s')
+      : { late: 'LATE', missing: 'did NOT fire', unseen: 'not seen', wait: 'not yet' }[s.status] }))));
+
+  const h = $('v-height');
+  text(h, f ? fmtHeight(f.height_dm) : '–');
+  look(h, 'big v' + (h.textContent.length > 10 ? ' long' : ''));
+  text('v-vz', f ? (f.vz_dm_s / 10).toFixed(1) + ' m/s' : '–');
+  look('v-vz', 'big v' + ($('v-vz').textContent.length > 9 ? ' long' : ''));
+  text('vz-word', !f ? '\u00a0' : f.vz_dm_s > 10 ? '▲ climbing' : f.vz_dm_s < -10 ? '▼ falling' : '● steady');
+  text('v-state', f ? stateName(f.state) : '–');
+  const s = tr.steps;
+  let since = null;
+  if (f && s.launch) since = s.landed ? s.landed.t - s.launch.t : f.t - s.launch.t + (isLive ? age : 0);
+  text('v-time', since === null ? '–' : (s.launch.est ? '≈ ' : '') + (since < 600 ? since.toFixed(1) + ' s' : Math.floor(since / 60) + ' min'));
+  const a = f ? f.accel_dm_s2 / 10 : 0;
+  text('v-accel', f ? a.toFixed(0) + ' m/s²' : '–');
+  $('v-accel').title = f ? (a / 9.80665).toFixed(1) + ' g' : '';
+  text('v-tilt', f ? f.tilt_deg + '°' : '–');
+  text('v-batt', f ? battery(f.batt_mv, f.flags & 2) : '–');
+  chips('chan-chips', f ? f.channels | (tr.steps.launch || tr.steps.landed ? tr.fired : 0) : 0, CH_NAMES, []);
+  chips('flag-chips', f ? f.flags : 0, FLAG_NAMES, [8, 16, 32]);
+  $('events-empty').classList.toggle('hidden', view.events.length > 0);
+  renderEvents('events-list', 'events-all', 4);
+  const top = view.store.length ? maxHeight(view) : null;
+  text('hero-max', top === null ? '–' : fmtHeight(top));
+  renderAge();
+}
+
+// The highest point of this session. Remembers how far it looked, so a long wait at the pad costs nothing
+function maxHeight(v) {
+  if (v.maxFrom !== v.tr.start || v.maxTr !== v.tr) { v.maxFrom = v.maxNext = v.tr.start; v.maxTr = v.tr; v.max = -Infinity; }
+  for (; v.maxNext < v.store.length; v.maxNext++) v.max = Math.max(v.max, v.store[v.maxNext].height_dm);
+  return v.max;
+}
+const battery = (mv, usb) => (mv <= 0 ? 'unknown' : usb ? 'on USB' : (mv / 1000).toFixed(2) + ' V'); // the voltage means nothing on USB
+const clock = (tr, t) => (tr.steps.launch ? 'T+' + Math.max(0, t - tr.steps.launch.t).toFixed(1) + ' s' : 't+' + t.toFixed(1) + ' s');
 
 function renderAge() {
-  const box = $('st-age'), v = $('v-age');
-  if (view !== live) { v.textContent = 'recorded'; box.className = 'stat'; return; }
-  if (lastGoodAt === null) { v.textContent = '–'; box.className = 'stat'; return; }
-  const age = (performance.now() - lastGoodAt) / 1000;
-  v.textContent = age.toFixed(1) + ' s';
-  box.className = 'stat' + (age > STALE_BAD_S ? ' staled' : age > STALE_WARN_S ? ' stale' : '');
+  if (view !== live) { text('v-age', 'recorded'); look('v-age', 'big v long'); text('age-word', 'not live'); look('st-age', 'card'); return; }
+  const age = liveAge();
+  look('v-age', 'big v');
+  text('v-age', lastGoodAt === null ? '–' : ago(age));
+  text('age-word', lastGoodAt === null ? 'no packet yet' : age > STALE_BAD_S ? 'ago: LOST' : age > STALE_WARN_S ? 'ago: LATE' : 'ago: OK');
+  look('st-age', 'card' + (lastGoodAt === null ? '' : age > STALE_BAD_S ? ' staled' : age > STALE_WARN_S ? ' stale' : ''));
 }
-setInterval(renderAge, 250);
+
+/* ---- post-flight (TEL-18) ---- */
+
+let craftLog = null; // {name, summary}
+function renderPost() {
+  const list = charges(view.tr, view === live && planUsable() ? known.plan : null);
+  rebuild('charge-list', list, () => list.map((c) => el('li', { className: c.status },
+    el('b', { textContent: { live: '⚠ ', fired: '✓ ', none: '' }[c.status] + c.name + ': ' + { live: 'charge may be LIVE', fired: 'pulse sent', none: 'not used' }[c.status] }),
+    el('span', { className: 'small muted', textContent: c.fn }))));
+
+  const r = flightResults(view.store, view.tr), log = view === live && craftLog && craftLog.summary;
+  const num = (v, unit, digits = 1) => (v === null || v === undefined ? '–' : v.toFixed(digits) + ' ' + unit);
+  const all = r.got + r.lost;
+  const rows = [
+    ['Highest point', r.above ? 'above 3276 m' : num(r.height, 'm'), log ? num(log.max_height_m, 'm') : ''],
+    ['Top speed', num(r.speed, 'm/s'), log ? '–' : ''],
+    ['Acceleration, climb', num(r.accel, 'm/s²', 0), log ? num(log.max_accel_ms2, 'm/s²', 0) + (log.accel_limited ? ' or more' : '') : ''],
+    ['Under the drogue', num(r.drogueSpeed, 'm/s'), log ? '–' : ''],
+    ['Under one parachute or the main', num(r.mainSpeed, 'm/s'), log ? '–' : ''],
+    ['Landing speed', num(r.landingSpeed, 'm/s'), log ? num(log.landing_speed_ms, 'm/s') : ''],
+    ['Duration', (r.estimate && r.duration !== null ? '≈ ' : '') + num(r.duration, 's'), log ? num(log.duration_s, 's') : ''],
+    ['Lost packets', all ? `${r.lost} of ${all} (${(100 * r.lost / all).toFixed(1)} %)` : '–', log ? '–' : '']
+  ];
+  rebuild('results-body', rows, () => rows.map(([name, ...v]) => el('tr', {}, el('th', { textContent: name }), ...v.map((t) => el('td', { textContent: t })))));
+  text('log-head', log ? craftLog.name : 'log of the craft');
+  renderEvents('post-events', 'post-events-all', 6);
+  drawPost();
+}
+
+let craftLogBusy = false, craftLogKey = '';
+const onGround = () => state === 'PRELAUNCH' || state === 'LANDED'; // only then the craft reads its logs
+// The list of flights on the craft, once for each connection and each landing
+async function loadCraftLog() {
+  const key = connection + '/' + (state === 'LANDED') + '/' + (live.tr.steps.landed ? live.tr.start : '');
+  if (!host || !statusFresh() || !onGround() || craftLogBusy || craftLogKey === key) return;
+  craftLogBusy = true;
+  const mine = connection;
+  try {
+    const res = await fetch(api('/api/logs'), { signal: AbortSignal.timeout(5000) });
+    const files = (await res.json()).files.filter((f) => /^flight_\d+\.bin$/.test(f.name));
+    if (mine !== connection) return;
+    if (files.some((f) => f.active)) { text('log-note', 'The craft is still saving its log.'); return; } // asked again with the next status
+    const names = files.map((f) => f.name).sort((a, b) => parseInt(b.slice(7), 10) - parseInt(a.slice(7), 10));
+    $('log-pick').replaceChildren(...(names.length ? names : ['none']).map((n) => el('option', { textContent: n, value: n })));
+    for (const id of ['log-pick', 'log-csv', 'log-bin']) $(id).disabled = !names.length;
+    craftLogKey = key;
+    craftLog = null;
+    text('log-note', names.length ? '' : 'There is no flight on the craft.');
+    if (names.length) await loadSummary(names[0]);
+  } catch (e) {
+    if (mine === connection) text('log-note', 'The list of flights could not be read. Trying again.');
+  } finally { craftLogBusy = false; }
+}
+async function loadSummary(name) {
+  const mine = connection;
+  text('log-note', 'Reading ' + name + '…');
+  let summary = null;
+  try {
+    const res = await fetch(api('/api/logs/summary?name=' + encodeURIComponent(name)), { signal: AbortSignal.timeout(20000) });
+    if (res.ok) summary = await res.json();
+  } catch (e) {}
+  if (mine !== connection || $('log-pick').value !== name) return;
+  craftLog = { name, summary };
+  text('log-note', summary ? 'The log of the craft counts: it measures 100 to 400 times per second.' : 'No result in ' + name + '.');
+  scheduleRender();
+}
+$('log-pick').addEventListener('change', () => loadSummary($('log-pick').value));
+// In a hidden frame: a normal link would leave this page when the craft answers with an error
+function fetchFile(path) {
+  if (!host) return;
+  $('dl')?.remove();
+  document.body.append(el('iframe', { id: 'dl', hidden: true, src: api(path) }));
+}
+$('log-bin').addEventListener('click', () => fetchFile('/api/logs/download?name=' + encodeURIComponent($('log-pick').value)));
+$('log-csv').addEventListener('click', () => fetchFile('/api/logs/download?format=csv&name=' + encodeURIComponent($('log-pick').value)));
+
+/* ---- the fixed bar (TEL-14) and the arming tab ---- */
+
+// The newest answer about the phase, from the radio or WiFi
+function phaseNow() {
+  const f = lastFrame(live), same = sameCraft();
+  const radio = f && !(same === false && statusFresh()) ? { state: stateName(f.state), armed: !!(f.flags & 1), age: liveAge() } : null;
+  const wifi = state ? { state, armed: armed || IN_FLIGHT.includes(state) || state === 'LAUNCH', age: statusAge() } : null;
+  return !radio ? wifi : !wifi || radio.age < wifi.age ? radio : wifi;
+}
+// true or false when both are fresh enough to compare, null when not
+function sameCraft() {
+  const f = lastFrame(live);
+  return f && statusAge() < 30 && liveAge() < 30 ? sameClock(uptime, statusAge(), f.tboot_ms, liveAge()) : null;
+}
+
+function cell(id, t, cls) { look(id, 'cell ' + cls); text($(id).lastElementChild, t); }
+
+function renderBar() {
+  const p = phaseNow(), f = lastFrame(live), age = liveAge(), fresh = p && p.age <= STALE_WARN_S;
+  cell('b-phase', !p ? 'unknown' : fresh ? p.state : `${p.state}, ${ago(p.age)} ago`, !p || !fresh ? 'old' : '');
+  // TEL-03: an old "not armed" is no safe state
+  cell('b-armed', !p ? 'unknown' : fresh ? (p.armed ? 'ARMED' : 'not armed') : `may be ARMED (${ago(p.age)} old)`, !p ? 'old' : fresh ? (p.armed ? 'bad' : 'ok') : 'warn');
+  // ARM-05: the craft switches WiFi off in flight, so that is no error
+  const flying = p && (IN_FLIGHT.includes(p.state) || (live.tr.steps.launch && !live.tr.steps.landed));
+  if (!host) cell('b-wifi', 'not connected', 'old');
+  else if (statusFresh()) cell('b-wifi', '✓ connected', 'ok');
+  else if (flying) cell('b-wifi', 'off in flight, normal', 'old');
+  else cell('b-wifi', statusAt === null ? 'connecting…' : `no answer for ${ago(statusAge())}`, 'warn');
+
+  if (!f) cell('b-radio', port ? 'no frames yet' : 'no dongle', 'old');
+  else cell('b-radio', (age > STALE_BAD_S ? '✖ LOST ' : age > STALE_WARN_S ? '! LATE ' : '✓ ') + ago(age), age > STALE_BAD_S ? (f.state === S.PRELAUNCH ? 'old' : 'bad') : age > STALE_WARN_S ? 'warn' : 'ok');
+  const viaRadio = f && age < statusAge(), mv = viaRadio ? f.batt_mv : battMv, usb = viaRadio ? f.flags & 2 : battUsb, old = Math.min(age, statusAge());
+  if (mv === null) cell('b-batt', 'unknown', 'old');
+  else cell('b-batt', battery(mv, usb) + (old > STALE_WARN_S ? `, ${ago(old)} ago` : !usb && mv > 0 && mv < 3500 ? ' LOW' : ''),
+    old > STALE_WARN_S || usb || mv <= 0 ? 'old' : mv < 3500 ? 'bad' : 'ok');
+  const rec = recState();
+  cell('b-rec', { file: '● to a file', memory: '! in memory only', error: '✖ NOT SAVED', '': 'off' }[rec], { file: 'ok', memory: 'warn', error: 'bad', '': 'old' }[rec]);
+
+  // SAF-05: usable as long as the craft can accept it, also without a recent status. In a confirmed flight it refuses
+  const btn = $('bar-disarm');
+  btn.disabled = !host || disarmBusy || (!!fresh && (IN_FLIGHT.includes(p.state) || p.state === 'PRELAUNCH'));
+  btn.title = !host ? 'Needs the WiFi connection to the craft' : fresh && IN_FLIGHT.includes(p.state) ? 'The craft refuses this in a confirmed flight' : '';
+  $('next-btn').disabled = !host || !statusFresh() || state !== 'LANDED' || disarmBusy;
+}
+
+const recState = () => (!recording ? '' : !recHandle ? 'memory' : recError ? 'error' : 'file');
+const FIX = {
+  craft: ['Connect…', () => openPanel()], dongle: ['Connect…', () => connectSerial()], recording: ['Record to a file…', () => startRecording()],
+  settings: ['Open', () => showTab('config')], telemetry: ['Open', () => { showTab('config'); showGroup('Radio'); }]
+};
+function renderArm() {
+  const st = statusFresh() ? lastStatus : null, telemetry = cfg ? cfg.telemetry : null;
+  const flying = st && IN_FLIGHT.includes(state), isArmed = st && (armed || state === 'LAUNCH');
+  const f = lastFrame(live), proof = radioProof({ same: sameCraft(), recent: live.frameTimes.filter((t) => performance.now() - t < 3000).length,
+    frameArmed: !!f && !!(f.flags & 1), dongle: !!port || liveAge() < 3, telemetryOff: !!telemetry && !telemetry.enabled });
+  const list = goList({ status: st, tilt: wsFresh() ? tilt : null, telemetry, unsaved: !!cfg && formChanges() !== null, dongle: !!port && dongleInfo, recording: recState() });
+  const bad = list.filter((x) => x.level === 'no');
+  if (isArmed || flying) {
+    look('go', proof.ok || flying ? 'ok' : 'wait');
+    text('go-word', flying ? 'IN FLIGHT' : proof.ok ? '✓ ARMED' : '! ARMED');
+    text('go-text', flying ? 'The craft accepts no commands until it has landed.' : proof.text);
+  } else {
+    look('go', bad.length ? 'bad' : 'ok');
+    text('go-word', bad.length ? '✖ NO-GO' : '✓ GO');
+    text('go-text', bad.length ? `${bad.length} of ${list.length} points need attention: ${bad.map((x) => x.name.toLowerCase()).join(', ')}.` : 'All points are in order.');
+  }
+  const fix = { ...FIX };
+  if (port && dongleInfo && telemetry) fix.dongle = ['Set channel ' + telemetry.channel, () => tellDongle('channel ' + telemetry.channel)];
+  else if (port) fix.dongle = ['Other port…', () => openPanel()];
+  rebuild('go-list', [list, telemetry && telemetry.channel, !!port], () => list.map((x) => el('li', {},
+    el('span', { className: 'm ' + x.level + (x.level === 'warn' ? ' warn' : ''), textContent: { ok: '✓ OK', warn: '! OK', no: '✖ NO' }[x.level] }),
+    el('b', { textContent: x.name }), el('span', {}, ...longText(x.text, 110, x.name)),
+    x.level === 'no' && fix[x.key] && !(x.key === 'craft' && st) ? el('button', { type: 'button', className: 'ghost small', textContent: fix[x.key][0], onclick: fix[x.key][1] }) : '')));
+  text('radio-proof', isArmed || flying ? (proof.ok ? '✓ ' : '✖ ') + proof.text : 'The craft sends only while it is armed, so the radio cannot be tested before.');
+  look('radio-proof', isArmed || flying ? (proof.ok ? 'ok' : 'bad') : 'muted');
+  $('radio-proof').style.color = isArmed && proof.ok ? 'var(--oktext)' : '';
+}
 
 let renderPending = false;
+function renderNow() {
+  renderBar();
+  text('stat-rate', live.frameTimes.length > 2 && liveAge() < 3 ? (live.frameTimes.length / 3).toFixed(1) + ' Hz' : '–');
+  for (const k of ['ok', 'lost', 'badcrc', 'badlen', 'filtered']) text('stat-' + k, String((view === live ? live : view).recv[k]));
+  const f = lastFrame(live);
+  text('v-seq', f ? f.seq + ' / ' + (f.tboot_ms / 1000).toFixed(1) + ' s' : '–');
+  if (tab === 'arm') renderArm();
+  if (tab === 'flight') { renderFlight(); drawCharts(); }
+  if (tab === 'post') renderPost();
+}
 function scheduleRender() {
   if (renderPending) return;
   renderPending = true;
-  requestAnimationFrame(() => {
-    renderPending = false;
-    renderLive();
-    if (dirtyCharts) { dirtyCharts = false; drawCharts(); }
-  });
+  requestAnimationFrame(() => { renderPending = false; renderNow(); });
+}
+// Without frames the ages go on (TEL-15). A hidden page gets no animation frames, so not through scheduleRender
+setInterval(() => { renderBar(); if (tab === 'arm') renderArm(); if (tab === 'flight') renderFlight(); if (tab === 'post') loadCraftLog(); }, 250);
+
+/* ---------------------------------------------------------------- the charts (TEL-04): one time axis */
+
+const INK = { line: '#4da3ff', grid: '#2c3442', text: '#9aa3b2', strong: '#e6e9ee', area: 'rgba(154,163,178,.20)', ref: '#8b7fb0' };
+let hover = null; // the time under the mouse, on all charts
+
+function niceStep(range, target) {
+  const raw = range / target, mag = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / mag;
+  return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
 }
 
-/* ---- the two hand-drawn charts (TEL-04) ---- */
-
-function drawChart(canvas, frames, pick, color, label) {
-  const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth || 600, h = 180;
-  if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
-  const g = canvas.getContext('2d');
+// o: frames, from (index), x0, x1, zero (the time that is called 0), pick, label, unit, least [lowest, highest] always in view,
+// lines [{v, name}], areas [{t0, t1, lo, hi}] (also for the expected band of TEL-19), marks [{t, name}], names (write them), ref [[t, v]], axis
+function drawChart(canvas, o) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return; // on a hidden tab
+  const dpr = window.devicePixelRatio || 1, em = parseFloat(getComputedStyle(document.documentElement).fontSize);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const g = canvas.getContext('2d'), size = em * 0.8;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
-  const pad = { l: 46, r: 10, t: 8, b: 18 };
+  g.font = size + 'px system-ui, sans-serif';
+  const pad = { l: 3.6 * em, r: 0.6 * em, t: 1.2 * em, b: o.axis ? 1.4 * em : 0.2 * em }; // the title has its own strip, so it never hides a peak
   const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-  g.font = '11px system-ui, sans-serif';
-  if (!frames.length) {
-    g.fillStyle = '#8b94a3';
-    g.fillText('no data yet', pad.l + 8, h / 2);
-    return;
+  const title = (extra) => { g.textAlign = 'left'; g.fillStyle = INK.strong; g.fillText(o.label + extra, pad.l, 0.95 * em); };
+  if (!o.frames.length) { title(': no data yet'); return; }
+
+  let [lo, hi] = o.least;
+  const see = (v) => { if (v < lo) lo = v; if (v > hi) hi = v; };
+  for (let i = o.from; i < o.frames.length; i++) if (o.frames[i].t <= o.x1) see(o.pick(o.frames[i]));
+  for (const l of o.lines || []) see(l.v);
+  for (const [t, v] of o.ref || []) if (t <= o.x1) see(v);
+  const room = (hi - lo) * 0.06;
+  lo -= room; hi += room;
+  const X = (t) => pad.l + (t - o.x0) / (o.x1 - o.x0) * pw, Y = (v) => pad.t + (hi - v) / (hi - lo) * ph;
+
+  g.lineWidth = 1; g.strokeStyle = INK.grid; g.fillStyle = INK.text;
+  const ys = niceStep(hi - lo, Math.max(2, ph / (2.4 * em)));
+  g.textAlign = 'right';
+  for (let v = Math.ceil(lo / ys) * ys; v <= hi; v += ys) {
+    g.beginPath(); g.moveTo(pad.l, Y(v)); g.lineTo(w - pad.r, Y(v)); g.stroke();
+    if (Y(v) > pad.t + size * 0.5 && Y(v) < h - pad.b - size * 0.2) g.fillText(String(+v.toFixed(ys < 1 ? 1 : 0)), pad.l - 0.4 * em, Y(v) + size * 0.35);
   }
-  let xmin = 0, xmax = Math.max(1, frames[frames.length - 1].t);
-  let vmin = Infinity, vmax = -Infinity;
-  for (const f of frames) {
-    const v = pick(f);
-    if (v < vmin) vmin = v;
-    if (v > vmax) vmax = v;
+  const xs = niceStep(o.x1 - o.x0, 9);
+  g.textAlign = 'center';
+  for (let t = Math.ceil((o.x0 - o.zero) / xs) * xs + o.zero; t <= o.x1; t += xs) {
+    g.beginPath(); g.moveTo(X(t), pad.t); g.lineTo(X(t), h - pad.b); g.stroke();
+    if (o.axis && X(t) < w - 2 * em) g.fillText((+(t - o.zero).toFixed(1)) + ' s', X(t), h - 0.3 * em);
   }
-  if (vmax - vmin < 1e-9) { vmax += 1; vmin -= 1; }
-  const padV = (vmax - vmin) * 0.08;
-  vmin -= padV; vmax += padV;
-  const X = (t) => pad.l + (t - xmin) / (xmax - xmin) * pw;
-  const Y = (v) => pad.t + (vmax - v) / (vmax - vmin) * ph;
-  // grid: y ticks on nice steps, x ticks on nice second steps
-  const niceStep = (range, target) => {
-    const raw = range / target, mag = Math.pow(10, Math.floor(Math.log10(raw)));
-    const n = raw / mag;
-    return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
+
+  g.save();
+  g.beginPath(); g.rect(pad.l, pad.t, pw, ph); g.clip();
+  g.fillStyle = INK.area;
+  for (const a of o.areas || []) g.fillRect(X(a.t0), Y(a.hi), Math.max(2, X(a.t1) - X(a.t0)), Y(a.lo) - Y(a.hi));
+  const line = (points, color, width) => {
+    g.strokeStyle = color; g.lineWidth = width; g.lineJoin = 'round';
+    g.beginPath();
+    let first = true;
+    for (const [t, v] of points) { if (first) g.moveTo(X(t), Y(v)); else g.lineTo(X(t), Y(v)); first = false; }
+    g.stroke();
   };
-  g.strokeStyle = '#2c3442'; g.fillStyle = '#8b94a3'; g.lineWidth = 1;
-  const ys = niceStep(vmax - vmin, 4);
-  for (let v = Math.ceil(vmin / ys) * ys; v <= vmax; v += ys) {
-    const y = Y(v);
-    g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
-    g.textAlign = 'right';
-    g.fillText(Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1), pad.l - 5, y + 3);
+  if (o.ref) line(o.ref, INK.ref, 1.5);
+  g.setLineDash([6, 4]);
+  for (const l of o.lines || []) line([[o.x0, l.v], [o.x1, l.v]], INK.text, 1);
+  g.setLineDash([2, 3]);
+  for (const m of o.marks) { g.strokeStyle = INK.text; g.lineWidth = 1; g.beginPath(); g.moveTo(X(m.t), pad.t); g.lineTo(X(m.t), h - pad.b); g.stroke(); }
+  g.setLineDash([]);
+  line((function* () { for (let i = o.from; i < o.frames.length; i++) yield [o.frames[i].t, o.pick(o.frames[i])]; })(), INK.line, 2);
+  g.restore();
+
+  g.fillStyle = INK.text; g.textAlign = 'right';
+  for (const l of o.lines || []) g.fillText(l.name, w - pad.r - 0.3 * em, Y(l.v) - 0.25 * em);
+  if (o.names) {
+    // A name that would touch the one before it goes a line lower
+    const ends = [];
+    g.textAlign = 'left'; g.fillStyle = INK.strong;
+    for (const m of [...o.marks].sort((a, b) => a.t - b.t)) {
+      const wide = g.measureText(m.name).width, x = Math.min(Math.max(X(m.t) + 0.25 * em, pad.l), w - pad.r - wide);
+      let r = ends.findIndex((e) => e < x);
+      if (r < 0) r = ends.length;
+      ends[r] = x + wide + 0.5 * em;
+      g.fillText(m.name, x, pad.t + size * (1.05 + 1.15 * r));
+    }
   }
-  const xs = niceStep(xmax - xmin, 8);
-  for (let t = 0; t <= xmax; t += xs) {
-    const x = X(t);
-    g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, h - pad.b); g.stroke();
-    g.textAlign = 'center';
-    g.fillText(t.toFixed(xs < 1 ? 1 : 0) + ' s', x, h - 5);
+  let read = '';
+  if (hover !== null && hover >= o.x0 && hover <= o.x1) {
+    let near = null;
+    for (let i = o.from; i < o.frames.length; i++) if (!near || Math.abs(o.frames[i].t - hover) < Math.abs(near.t - hover)) near = o.frames[i];
+    if (near) {
+      g.strokeStyle = INK.strong; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(X(near.t), pad.t); g.lineTo(X(near.t), h - pad.b); g.stroke();
+      g.fillStyle = INK.line; g.beginPath(); g.arc(X(near.t), Y(o.pick(near)), 4, 0, 7); g.fill();
+      read = `:  ${o.pick(near).toFixed(1)} ${o.unit} at ${(near.t - o.zero).toFixed(1)} s`;
+    }
   }
-  g.textAlign = 'left';
-  g.fillText(label, pad.l + 4, pad.t + 10);
-  // the data itself; stride when there are more points than pixels
-  const stride = Math.max(1, Math.floor(frames.length / (pw * 2)));
-  g.strokeStyle = color; g.lineWidth = 1.6;
-  g.beginPath();
-  for (let i = 0; i < frames.length; i += stride) {
-    const x = X(frames[i].t), y = Y(pick(frames[i]));
-    i === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
-  }
-  const last = frames[frames.length - 1];
-  g.lineTo(X(last.t), Y(pick(last)));
-  g.stroke();
-  // event markers: dashed vertical line and a label, alternating heights to reduce overlap
-  let k = 0;
-  for (const [bit, t] of view.markerT) {
-    const name = EVENT_NAMES.find(([b]) => b === bit)[1];
-    if (t < xmin || t > xmax) continue;
-    const x = X(t);
-    g.strokeStyle = '#8b94a3'; g.setLineDash([3, 3]);
-    g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, h - pad.b); g.stroke();
-    g.setLineDash([]);
-    g.fillStyle = '#e6e9ee';
-    g.textAlign = 'center';
-    g.fillText(name, Math.min(Math.max(x, pad.l + 20), w - pad.r - 20), pad.t + 10 + (k++ % 2) * 11);
-  }
+  title(read);
+  canvas.span = { x0: o.x0, x1: o.x1, l: pad.l, w: pw };
 }
 
+const firstFrom = (frames, t, i) => { while (i < frames.length && frames[i].t < t) i++; return i; };
+// The part of the time that is shown: the flight, or the last minute before it
+function span(v, whole) {
+  const { tr, store: frames } = v, last = lastFrame(v), launch = tr.steps.launch, landed = tr.steps.landed;
+  if (!last) return { frames, from: 0, x0: 0, x1: 60, zero: 0 };
+  if (!launch) return { frames, from: firstFrom(frames, last.t - 60, tr.start), x0: Math.max(0, last.t - 60), x1: Math.max(last.t, 10), zero: 0 };
+  const x0 = Math.max(frames[tr.start].t, launch.t - 3), end = landed ? Math.min(last.t, landed.t + 5) : last.t;
+  return { frames, from: firstFrom(frames, x0, tr.start), x0, x1: Math.max(end, whole ? x0 + 1 : launch.t + 15), zero: launch.t };
+}
+function marksOf(tr) {
+  const s = tr.steps, out = [];
+  for (const [key, name] of [['launch', 'launch'], ['burnout', 'burnout'], ['apogee', 'apogee'], ['drogue', 'drogue'], ['main', 'main'], ['landed', 'landed']])
+    if (s[key]) out.push({ t: s[key].t, name: (s[key].est ? '≈ ' : '') + name });
+  if (tr.backupDrogue) out.push({ t: tr.backupDrogue.t, name: 'back-up' });
+  if (tr.backupMain) out.push({ t: tr.backupMain.t, name: 'back-up' });
+  return out;
+}
+const refPoints = (zero, i, flown) => (reference && flown ? reference.points.map((p) => [p[0] + zero, p[i]]) : null);
+
+function heightChart(v, s) {
+  const plan = v.tr.plan, lines = [];
+  if (plan && plan.main) lines.push({ v: plan.mainAlt, name: `main at ${plan.mainAlt} m` });
+  if (expected > 0) lines.push({ v: expected, name: `expected ${expected} m` });
+  return { ...s, pick: (f) => f.height_dm / 10, label: 'height (m)', unit: 'm', least: [0, 10], lines, marks: marksOf(v.tr), names: true, ref: refPoints(s.zero, 1, v.tr.steps.launch) };
+}
 function drawCharts() {
-  drawChart($('chart-h'), view.store, (f) => f.height_dm / 10, '#4da3ff', 'height (m)');
-  drawChart($('chart-v'), view.store, (f) => f.vz_dm_s / 10, '#46a758', 'vertical speed (m/s)');
+  const s = span(view), tr = view.tr, flown = tr.steps.launch, marks = marksOf(tr), b = bands();
+  const areas = flown ? descentAreas(tr, view.store, s.from).map((a) => ({ t0: a.t0, t1: a.t1, lo: -b[a.kind][1], hi: -b[a.kind][0] })) : [];
+  drawChart($('chart-h'), heightChart(view, s));
+  drawChart($('chart-v'), { ...s, marks, pick: (f) => f.vz_dm_s / 10, label: 'vertical speed (m/s)' + (areas.length ? ', grey: normal descent' : ''), unit: 'm/s', least: [-5, 5], areas, ref: refPoints(s.zero, 2, flown) });
+  drawChart($('chart-a'), { ...s, marks, pick: (f) => f.accel_dm_s2 / 10, label: 'acceleration (m/s²), 9.8 at rest', unit: 'm/s²', least: [0, 20] });
+  drawChart($('chart-t'), { ...s, marks, pick: (f) => f.tilt_deg, label: 'tilt (°)', unit: '°', least: [0, 30], axis: true });
 }
-window.addEventListener('resize', () => { dirtyCharts = true; scheduleRender(); });
+function drawPost() {
+  text('post-title', view === live ? 'The whole flight' : 'The whole flight (recorded, not live)');
+  drawChart($('chart-post'), { ...heightChart(view, span(view, true)), axis: true });
+}
+for (const id of ['chart-h', 'chart-v', 'chart-a', 'chart-t', 'chart-post']) {
+  $(id).addEventListener('mousemove', (ev) => {
+    const s = $(id).span;
+    if (s) { hover = s.x0 + (ev.offsetX - s.l) / s.w * (s.x1 - s.x0); scheduleRender(); }
+  });
+  $(id).addEventListener('mouseleave', () => { hover = null; scheduleRender(); });
+}
+window.addEventListener('resize', scheduleRender);
 
-/* ---- Web Serial ---- */
+/* ---- what to compare with ---- */
+
+let expected = store.get('skybean_gs_expected_v1', 0);
+$('expected').value = expected || '';
+$('expected').addEventListener('input', () => {
+  const v = Number($('expected').value.trim().replace(',', '.'));
+  expected = v > 0 && v < 100000 ? v : 0;
+  store.set('skybean_gs_expected_v1', expected);
+  scheduleRender();
+});
+
+async function readRecording(file) {
+  const buf = new Uint8Array(await file.arrayBuffer()), n = Math.floor(buf.length / 23), v = newView(file.name);
+  for (let i = 0; i < n * 23; i += 23) addFrame(v, decodeFrame(buf.slice(i, i + 23)), 1);
+  return { v, n };
+}
+$('ref-pick').addEventListener('click', () => {
+  if (!reference) { $('ref-file').click(); return; }
+  reference = null;
+  text('ref-name', 'an earlier recording');
+  text('ref-pick', 'Choose…');
+  scheduleRender();
+});
+$('ref-file').addEventListener('change', async () => {
+  const file = $('ref-file').files[0];
+  $('ref-file').value = '';
+  if (!file) return;
+  const { v } = await readRecording(file), launch = v.tr.steps.launch;
+  if (!launch) { await ask('No flight in this file', 'There is no launch in it, so it cannot be compared.', []); return; }
+  reference = { name: file.name, points: v.store.slice(v.tr.start).map((f) => [f.t - launch.t, f.height_dm / 10, f.vz_dm_s / 10]).filter((p) => p[0] >= -3) };
+  text('ref-name', 'purple line: ' + (file.name.length > 22 ? file.name.slice(0, 20) + '…' : file.name));
+  text('ref-pick', 'Remove');
+  scheduleRender();
+});
+
+/* ---- rocket class and normal descent speeds (B38). On this laptop, never on the craft ---- */
+
+const CLASS_KEY = 'skybean_gs_class_v1';
+const chosen = Object.assign({ cls: 'none', own: {} }, store.get(CLASS_KEY, {}));
+if (!ROCKET_CLASSES[chosen.cls]) chosen.cls = 'none';
+const bands = () => ({ single: chosen.own[chosen.cls]?.single || ROCKET_CLASSES[chosen.cls].single, drogue: chosen.own[chosen.cls]?.drogue || ROCKET_CLASSES[chosen.cls].drogue });
+$('class-select').append(...Object.entries(ROCKET_CLASSES).map(([value, c]) => el('option', { value, textContent: c.name })));
+function showBands() {
+  $('class-select').value = chosen.cls;
+  const b = bands();
+  for (const kind of ['single', 'drogue']) for (const i of [0, 1]) { $(`band-${kind}-${i}`).value = b[kind][i]; $(`band-${kind}-${i}`).classList.remove('wrong'); }
+  text('class-note', 'Normal descent speeds, used for the judgement in flight. ' + (chosen.own[chosen.cls] ? 'Your own numbers.' : 'Estimates, not proven yet.') +
+    (chosen.cls === 'low' ? ' A drogue is unusual in this class.' : ''));
+  $('band-reset').classList.toggle('hidden', !chosen.own[chosen.cls]);
+}
+$('class-select').addEventListener('change', () => { chosen.cls = $('class-select').value; store.set(CLASS_KEY, chosen); showBands(); scheduleRender(); });
+for (const kind of ['single', 'drogue']) for (const i of [0, 1]) $(`band-${kind}-${i}`).addEventListener('change', () => {
+  const pair = [0, 1].map((k) => Number($(`band-${kind}-${k}`).value.replace(',', '.') || NaN)), ok = pair[0] >= 0 && pair[1] > pair[0] && pair[1] < 200;
+  for (const k of [0, 1]) $(`band-${kind}-${k}`).classList.toggle('wrong', !ok);
+  if (!ok) { text('class-note', 'Not used: the first number must be lower than the second.'); return; }
+  chosen.own[chosen.cls] = { ...bands(), [kind]: pair };
+  store.set(CLASS_KEY, chosen);
+  showBands();
+  scheduleRender();
+});
+$('band-reset').addEventListener('click', () => { delete chosen.own[chosen.cls]; store.set(CLASS_KEY, chosen); showBands(); scheduleRender(); });
+
+/* ================================================================ Web Serial */
 
 let port = null, reader = null, serialDec = null;
+let dongleInfo = null; // what the dongle on this port said about itself, null: nothing yet
 const hasSerial = 'serial' in navigator;
 if (!hasSerial) {
   $('serial-btn').disabled = true;
-  $('serial-note').textContent = 'This browser has no Web Serial. Use Chrome or Edge for the dongle (B17); platform mode works everywhere.';
+  $('serial-note').textContent = 'This browser has no Web Serial. Use Chrome or Edge for the dongle (B17). WiFi works everywhere.';
 }
 
 async function connectSerial() {
-  if (!hasSerial) return;
+  if (!hasSerial) { openPanel(); return; }
+  if (port) return;
+  let picked;
   try {
-    port = await navigator.serial.requestPort();
+    // The dongle is an ESP32 with its own USB (B28). Without this the list is full of ports that do not exist
+    picked = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
   } catch (e) {
-    $('serial-note').textContent = 'No dongle chosen: ' + (e && e.message ? e.message : e);
+    $('serial-note').textContent = 'No dongle chosen.';
     return;
   }
   try {
-    await port.open({ baudRate: 115200 });
+    await picked.open({ baudRate: 115200 });
   } catch (e) {
     $('serial-note').textContent = 'Could not open the dongle: ' + (e && e.message ? e.message : e);
-    port = null;
+    openPanel();
     return;
   }
+  port = picked;
+  dongleInfo = null;
   serialDec = new TextDecoder();
   lineBuf = '';
   $('serial-btn').textContent = 'Disconnect dongle';
   $('serial-state').textContent = 'connected';
   $('serial-note').textContent = '';
+  scheduleRender();
   readLoop();
+  askDongle(picked);
+}
+
+// One command to the dongle, true when it is sent. It never goes on to the craft (TEL-09)
+async function tellDongle(line) {
+  if (!port || !port.writable || port.writable.locked) return false;
+  const w = port.writable.getWriter();
+  try { await w.write(new TextEncoder().encode('\n' + line + '\n')); return true; } catch (e) { return false; } finally { w.releaseLock(); }
+}
+// Which port is this, and on which channel does it listen? Opening the port can restart the dongle, so ask until it answers
+async function askDongle(opened) {
+  for (let i = 0; i < 10 && port === opened && !(dongleInfo && dongleInfo.channel); i++) {
+    await tellDongle('stats');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 }
 
 async function readLoop() {
   const opened = port;
-  reader = port.readable.getReader();
   try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      feedText(serialDec.decode(value, { stream: true }));
+    // A serial error (a break, an overrun) ends one stream; the port then has a new one. A dongle that is gone has none
+    while (port === opened && opened.readable) {
+      reader = opened.readable.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          feedText(serialDec.decode(value, { stream: true }));
+        }
+      } catch (e) {
+        lineBuf = ''; // half a line
+      } finally {
+        try { reader.releaseLock(); } catch (e) {}
+        reader = null;
+      }
     }
-  } catch (e) {
-    // the dongle was unplugged or the port went away
   } finally {
-    try { reader.releaseLock(); } catch (e) {}
-    reader = null;
     port = null;
     try { await opened.close(); } catch (e) {} // otherwise it cannot be opened again
     $('serial-btn').textContent = 'Connect dongle';
     $('serial-state').textContent = 'disconnected';
     $('serial-note').textContent = 'The dongle is not connected any more. Recording goes on when you connect it again.';
+    scheduleRender();
   }
 }
 
@@ -792,25 +1664,22 @@ $('serial-btn').addEventListener('click', () => {
   if (port) { const r = reader; port = null; if (r) r.cancel().catch(() => {}); }
   else connectSerial();
 });
-$('accept-all').addEventListener('change', () => {
-  if ($('accept-all').checked) lockMac = null;
-});
 
 /* ---- recording and playback (TEL-05, B6) ---- */
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
 function recStatus() {
-  $('rec-csv').disabled = !(memLog.length || view.store.length);
-  $('rec-bin').disabled = !memLog.length;
+  $('rec-csv').disabled = !view.store.length;
+  $('rec-bin').disabled = !(live.store.length || earlier.length);
   $('rec-start').disabled = recording;
   $('rec-stop').disabled = !recording;
-  if (!recording) return; // the last message stays, so playback and stop notes survive
+  if (!recording) return; // the last message stays, so stop notes survive
   const bad = recBad ? `, ${recBad} bad lines dropped` : '';
   $('rec-status').textContent = !recHandle
     ? `Recording in memory: ${memLog.length} frames${bad}. Download them when the flight is over: they are gone when this page closes.`
     : recError
-      ? `NOT SAVED: ${recError} ${memLog.length - recSaved} of ${memLog.length} frames are only in memory. Trying again; use "Download binary" to be sure.`
+      ? `NOT SAVED: ${recError} ${memLog.length - recSaved} of ${memLog.length} frames are only in memory. Trying again; use "Download binary" on the Post-flight tab to be sure.`
       : `Recording to ${recHandle.name}: ${recSaved} of ${memLog.length} frames saved${bad}.`;
   $('rec-status').classList.toggle('bad', !!recError);
 }
@@ -848,7 +1717,7 @@ function joined(raws) {
   return all;
 }
 
-$('rec-start').addEventListener('click', async () => {
+async function startRecording() {
   if (recording) return;
   let handle = null;
   if (window.showSaveFilePicker) {
@@ -863,14 +1732,17 @@ $('rec-start').addEventListener('click', async () => {
       handle = null; // memory only
     }
   }
+  await recBusy;
   recHandle = handle;
-  memLog = [];
-  recSaved = recBad = 0;
+  memLog = live.store.slice(live.tr.start).map((f) => f.raw); // started late: the frames since the arming are still here
+  recSaved = recBad = unsaved = 0;
   recError = '';
   recording = true;
   recTimer = handle && setInterval(saveFrames, REC_SAVE_MS);
   recStatus();
-});
+  scheduleRender();
+}
+$('rec-start').addEventListener('click', startRecording);
 
 $('rec-stop').addEventListener('click', async () => {
   if (!recording) return;
@@ -880,17 +1752,20 @@ $('rec-stop').addEventListener('click', async () => {
   await recBusy; // a save that is under way does not have the last frames yet
   await saveFrames();
   $('rec-status').textContent = !recHandle
-    ? `${memLog.length} frames in memory. Use "Download binary" for the raw file, "Download CSV" for a spreadsheet.`
+    ? `${memLog.length} frames in memory. "Download binary" on the Post-flight tab gives the raw file, "Download CSV" a spreadsheet.`
     : recError
-      ? `NOT SAVED completely: ${recError} ${recSaved} of ${memLog.length} frames are in ${recHandle.name}. Use "Download binary" now for all of them.`
+      ? `NOT SAVED completely: ${recError} ${recSaved} of ${memLog.length} frames are in ${recHandle.name}. Use "Download binary" on the Post-flight tab now for all of them.`
       : `Recorded ${memLog.length} frames to ${recHandle.name}.`;
   $('rec-status').classList.toggle('bad', !!recError);
   recStatus();
+  scheduleRender();
 });
-window.addEventListener('beforeunload', (ev) => { if (memLog.length > recSaved && (recording || recError)) ev.preventDefault(); });
+window.addEventListener('beforeunload', (ev) => {
+  if ((memLog.length > recSaved && (recording || recError)) || (unsaved && live.tr.steps.launch)) ev.preventDefault();
+});
 
-function downloadBlob(text, name, type) {
-  const url = URL.createObjectURL(new Blob([text], { type: type || 'text/plain' }));
+function downloadBlob(data, name, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
   const a = el('a', { href: url, download: name });
   document.body.append(a);
   a.click();
@@ -898,53 +1773,62 @@ function downloadBlob(text, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-$('rec-csv').addEventListener('click', () => {
-  // What is on the screen: with the flight time, and with the frames from before the recording
-  const frames = view.store.length ? view.store : memLog.map((raw) => decodeFrame(raw)).filter(Boolean);
-  if (!frames.length) return;
-  downloadBlob(framesToCsv(frames), `groundstation_${stamp()}.csv`, 'text/csv');
+$('rec-csv').addEventListener('click', () => { // what is on the screen, with the flight time
+  if (view.store.length) downloadBlob(framesToCsv(view.store), `groundstation_${stamp()}.csv`, 'text/csv');
+});
+$('rec-bin').addEventListener('click', () => { // every frame since this page was opened, recorded or not
+  const raws = [...earlier, ...live.store.map((f) => f.raw)];
+  if (!raws.length) return;
+  downloadBlob(joined(raws), `groundstation_${stamp()}.bin`, 'application/octet-stream');
+  unsaved = 0;
 });
 
-$('rec-bin').addEventListener('click', () => {
-  if (!memLog.length) return;
-  downloadBlob(joined(memLog), `groundstation_${stamp()}.bin`, 'application/octet-stream');
-});
-
+$('play-pick').addEventListener('click', () => $('rec-file').click());
 $('rec-file').addEventListener('change', async () => {
   const input = $('rec-file');
   const file = input.files[0];
   input.value = '';
   if (!file) return;
-  if (lastGoodAt !== null && performance.now() - lastGoodAt < STALE_BAD_S * 1000) {
-    $('rec-status').textContent = 'Frames are coming in from the craft. Disconnect the dongle before you play a file.';
+  if (liveAge() < STALE_BAD_S) {
+    $('play-note').textContent = 'Frames are coming in from the craft. Disconnect the dongle before you play a file.';
     return;
   }
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const n = Math.floor(buf.length / 23);
-  const played = newView(file.name); // its own view: the live frames stay as they are (TEL-04)
-  for (let i = 0; i < n * 23; i += 23) addFrame(played, decodeFrame(buf.slice(i, i + 23)), 1);
-  show(played);
-  if (!recording) $('rec-status').textContent = `Playing back ${file.name}: ${played.store.length} of ${n} frames had a good CRC.`;
+  const { v, n } = await readRecording(file); // its own view: the live frames stay as they are (TEL-04)
+  if (liveAge() < STALE_BAD_S) return; // a flight goes before a file
+  show(v);
+  $('play-note').textContent = `${v.store.length} of ${n} frames had a good CRC.`;
 });
-$('playback-stop').addEventListener('click', () => show(live));
+$('playback-stop').addEventListener('click', () => { $('play-note').textContent = ''; show(live); });
 
-/* ================================================================ platform mode */
+/* ================================================================ the craft over WiFi */
 
+const IN_FLIGHT = ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN']; // confirmed: the craft accepts no commands (TEL-09)
 let host = '';
 let armed = false, ready = false, state = '', needsReview = false;
+let lastStatus = null, statusAt = null, uptime = 0; // the last answer, when it came, and the clock of the craft in it
+let battMv = null, battUsb = false, tilt = null, wsAt = null;
 let ws = null, wsBackoff = 1000, statusTimer = null, wsTimer = null, settingsTimer = null;
 let connection = 0; // counts the clicks on Connect, so answers and retries of an older one are dropped
 let sessionToken = null; // SAF-11
 let cfg = null;
-const fields = new Map(); // path -> {read, rule, box, error}
+let disarmBusy = false;
+const fields = new Map(); // path -> {read, rule, box, error, group}
 
 const api = (path) => `http://${host}${path}`;
+const statusAge = () => (statusAt === null ? Infinity : seconds() - statusAt);
+const statusFresh = () => !!host && !!state && statusAge() < 4; // asked every second, with 3 s to answer
+const wsFresh = () => wsAt !== null && seconds() - wsAt < 4;
 
-try { host = localStorage.getItem('skybean_gs_host_v1') || ''; } catch (e) {}
-$('host-input').value = host;
+try { $('host-input').value = localStorage.getItem('skybean_gs_host_v1') || ''; } catch (e) {}
+
+function openPanel() { $('conn-panel').classList.remove('hidden'); if (!host) $('host-input').focus(); }
+for (const id of ['b-wifi', 'b-radio', 'b-rec']) $(id).addEventListener('click', () => ($('conn-panel').classList.contains('hidden') ? openPanel() : $('conn-panel').classList.add('hidden')));
+$('conn-close').addEventListener('click', () => $('conn-panel').classList.add('hidden'));
+$('cfg-connect').addEventListener('click', openPanel);
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !$('dlg').open) $('conn-panel').classList.add('hidden'); });
 
 $('connect-btn').addEventListener('click', () => {
-  const h = $('host-input').value.trim();
+  const h = $('host-input').value.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   if (!h) { $('host-input').focus(); return; }
   try { localStorage.setItem('skybean_gs_host_v1', h); } catch (e) {}
   disconnect();
@@ -957,6 +1841,7 @@ $('connect-btn').addEventListener('click', () => {
   statusTimer = setInterval(refreshStatus, 1000);
   loadSettings();
 });
+$('host-input').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('connect-btn').click(); });
 
 function disconnect() {
   connection++;
@@ -969,13 +1854,23 @@ function disconnect() {
   statusBusy = false;
   state = '';
   armed = ready = false;
-  cfg = null;
+  cfg = lastStatus = statusAt = battMv = tilt = wsAt = craftLog = null;
+  craftLogKey = '';
+  $('log-pick').replaceChildren(el('option', { textContent: 'none' }));
+  for (const id of ['log-pick', 'log-csv', 'log-bin']) $(id).disabled = true;
+  text('log-note', '');
   showUnknown();
   $('conn-state').textContent = 'not connected';
   $('disconnect-btn').disabled = true;
   $('cfg-form').classList.add('hidden');
+  $('cfg-empty').classList.remove('hidden');
+  $('maint').classList.add('hidden');
   $('cfg-state').textContent = '';
+  $('ota-confirm').hidden = true;
+  $('p-problems').classList.add('hidden');
   updateArmButton();
+  showPlan();
+  scheduleRender();
 }
 $('disconnect-btn').addEventListener('click', disconnect);
 
@@ -987,15 +1882,20 @@ async function refreshStatus() {
   const mine = connection;
   statusBusy = true;
   try {
-    const st = await (await fetch(api('/api/status'), { signal: AbortSignal.timeout(3000) })).json();
+    const res = await fetch(api('/api/status'), { signal: AbortSignal.timeout(3000) });
+    const st = await res.json();
     if (mine !== connection) return;
+    if (typeof st.flight_state !== 'string') throw new Error('not a status');
     applyStatus(st);
   } catch (e) {
     if (mine !== connection) return;
     ready = false; // no arming without a fresh status, but disarm must stay usable (SAF-05)
     showUnknown();
-    $('conn-state').textContent = 'no answer from the craft, retrying…';
+    const p = phaseNow();
+    $('conn-state').textContent = p && IN_FLIGHT.includes(p.state) ? 'WiFi is off in flight: normal. Trying again until the landing…' : 'no answer from the craft, retrying…';
     updateArmButton();
+    updateCfgLock();
+    $('ota-pick').disabled = true;
   }
   statusBusy = false;
 }
@@ -1010,74 +1910,113 @@ function showUnknown() {
 }
 
 function applyStatus(st) {
+  const before = state;
+  lastStatus = st;
+  statusAt = seconds();
+  uptime = st.uptime_ms;
   armed = st.armed;
   state = st.flight_state;
   ready = st.ready;
   needsReview = !!st.config_needs_review;
+  battMv = st.battery_mv;
+  battUsb = !!st.usb_powered;
   const badge = $('p-state');
   badge.textContent = st.flight_state;
   badge.className = 'badge ' + (armed ? 'armed' : 'safe');
   $('p-armed').textContent = armed ? 'ARMED' : 'not armed';
   $('p-armed').className = 'badge ' + (armed ? 'armed' : 'safe');
   $('p-free').textContent = st.free_kb + ' kB';
-  $('p-batt').textContent = st.battery_mv < 0 ? '–' : (st.battery_mv / 1000).toFixed(2) + ' V';
+  $('p-batt').textContent = battery(st.battery_mv, false);
   $('p-power').textContent = st.usb_powered ? (st.charging ? 'USB, charging' : 'USB') : 'battery';
   $('p-fw').textContent = st.fw_version;
   $('p-uptime').textContent = fmtUptime(st.uptime_ms);
   $('p-heap').textContent = Math.round(st.free_heap / 1024) + ' kB';
   const notes = [st.problems, st.config_warnings, st.telemetry_problem, st.slow_only ? 'slow logging only, not enough space' : ''].filter(Boolean);
-  $('p-problems').textContent = notes.join('; ');
+  setLong('p-problems', notes.join('; '), 130, 'Warnings of the craft');
   $('p-problems').classList.toggle('hidden', !notes.length);
   $('conn-state').textContent = 'connected';
   updateArmButton();
   updateCfgLock();
+  showNotes(notes.join('; ').split('; ').filter(Boolean));
   // V7 OTA: an update is accepted before arming only, the same lock as the settings
   $('ota-pick').disabled = state !== 'PRELAUNCH';
   $('ota-confirm').hidden = !st.ota_confirm_pending; // B32
+  // Another page or phone can have changed the settings: read what this flight flies with
+  if (before === 'PRELAUNCH' && state === 'ARMED') readPlan();
+  scheduleRender();
+}
+
+async function readPlan() {
+  const mine = connection;
+  try {
+    const settings = await (await fetch(api('/api/config'), { signal: AbortSignal.timeout(5000) })).json();
+    if (mine === connection) rememberPlan(settings);
+  } catch (e) {}
 }
 
 function updateArmButton() {
   const btn = $('arm-btn');
   const ground = state === 'PRELAUNCH';
-  btn.textContent = !state ? '…' : state === 'LANDED' ? 'Ready for next flight' : ground ? 'Arm' : 'Disarm';
-  btn.className = armed ? 'danger' : '';
-  btn.disabled = !state || ['ASCENT', 'DESCENT', 'DROGUE', 'MAIN'].includes(state) || (ground && !ready);
+  btn.textContent = !state ? 'Arm' : state === 'LANDED' ? 'Ready for next flight' : ground ? 'Arm…' : 'Disarm';
+  btn.className = !state || ground || state === 'LANDED' ? '' : 'danger';
+  btn.disabled = !state || disarmBusy || IN_FLIGHT.includes(state) || (ground && !ready);
   $('reboot-btn').disabled = !state;
 }
 
+// SAF-05: no login. Only when the craft is surely armed there is one question, against a slip of the mouse at the pad
+async function disarm() {
+  if (!host || disarmBusy) return;
+  const fresh = statusFresh();
+  if (fresh && state === 'ARMED' && !await ask('Disarm the craft?', 'It then does nothing at a launch: no parachute, no log.', [], 'Disarm', true)) return;
+  if (fresh && state === 'LANDED' && !await ask('Ready for next flight?', 'The craft stops sending on the radio, so do this when you have found it.', [], 'Ready')) return;
+  disarmBusy = true;
+  updateArmButton();
+  renderBar();
+  const mine = connection;
+  try {
+    const { res, body } = await postJson('/api/disarm', null);
+    if (mine !== connection) return;
+    if (res.ok) applyStatus(body);
+    else { refreshStatus(); ask('Not disarmed', body.error || 'The craft refused.', []); }
+  } catch (e) {
+    if (mine === connection) ask('NOT DISARMED', 'No answer from the craft. It can still be armed. Check the connection and try again.', []);
+  } finally {
+    disarmBusy = false;
+    updateArmButton();
+    renderBar();
+  }
+}
+$('bar-disarm').addEventListener('click', disarm);
+$('next-btn').addEventListener('click', disarm);
+
 $('arm-btn').addEventListener('click', async () => {
+  if (state !== 'PRELAUNCH') { disarm(); return; }
   const btn = $('arm-btn');
   btn.disabled = true;
   try {
-    if (state !== 'PRELAUNCH') {
-      // SAF-05: disarm stays one-click.
-      if (state === 'ARMED' && !confirm('Disarm the craft?')) { btn.disabled = false; return; }
-      const { res, body } = await postJson('/api/disarm', null);
-      if (!res.ok) { alert(body.error); refreshStatus(); return; }
-      applyStatus(body);
-      return;
-    }
     // SAF-11 (FSD 485): arming is a command, so it needs a login first.
     const first = await postPriv('/api/arm', null);
-    if (!first.res) { refreshStatus(); return; }
+    if (!first.res) return;
     // SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays. A logger
     // flight has no pyros, so the first post already succeeds and we are done.
     if (first.res.ok) { applyStatus(first.body); return; }
-    if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
+    if (first.body.error !== 'arm code required') { await ask('Not armed', first.body.error || 'The craft refused.', []); return; }
     // SAF-09 (FSD 483): before arming the pyros, confirm the mechanical safety switch is in place.
-    if (!confirm('Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.')) { refreshStatus(); return; }
+    if (!await ask('Arm the pyros?', 'Confirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.', [], 'The switch is in place', true)) return;
     // A code works once and only a few attempts are allowed, so every attempt starts with a fresh code
     for (;;) {
       const code = await askArmCode();
-      if (code === null) { refreshStatus(); return; }
+      if (code === null) return;
       const second = await postPriv('/api/arm', { code, switch_confirmed: true });
-      if (!second.res) { refreshStatus(); return; }
+      if (!second.res) return;
       if (second.res.ok) { applyStatus(second.body); return; }
-      alert(second.body.error);
-      if (second.body.error !== 'arm code wrong or expired') { refreshStatus(); return; }
+      await ask('Not armed', second.body.error || 'The craft refused.', []);
+      if (second.body.error !== 'arm code wrong or expired') return;
     }
   } catch (e) {
-    alert('No answer from the craft. Check the connection and try again.');
+    await ask('Not sure if the craft is armed', 'No answer from the craft. Check the connection and look at the state before you try again.', []);
+  } finally {
+    updateArmButton();
     refreshStatus();
   }
 });
@@ -1087,7 +2026,8 @@ async function postJson(path, obj) {
   const res = await fetch(api(path), {
     method: 'POST',
     headers: obj ? { 'Content-Type': 'application/json' } : {},
-    body: obj ? JSON.stringify(obj) : null
+    body: obj ? JSON.stringify(obj) : null,
+    signal: AbortSignal.timeout(8000)
   });
   let body;
   try { body = await res.json(); } catch (e) { body = {}; }
@@ -1116,19 +2056,19 @@ async function askArmCode() {
     if (!res) return null;
     let body = {};
     try { body = await res.json(); } catch (e) {}
-    if (!res.ok || !body.code) { alert(body.error || 'Could not read the arm code from the craft.'); return null; }
-    const typed = prompt('Type the 4-digit arm code shown by the craft:\n' + body.code);
+    if (!res.ok || !body.code) { await ask('No arm code', body.error || 'Could not read the arm code from the craft.', []); return null; }
+    const typed = await openDialog({ title: 'Arm code', text: 'Type the 4-digit arm code shown by the craft: ' + body.code, yes: 'Arm', danger: true, input: { inputMode: 'numeric' } });
     if (typed === null) return null;
     const n = Number(typed.trim());
     if (Number.isInteger(n) && n >= 1000 && n <= 9999) return n;
-    alert('That is not a 4-digit code. You get a fresh one.');
+    await ask('Arm code', 'That is not a 4-digit code. You get a fresh one.', []);
   }
 }
 
 /* ---- SAF-11 (FSD 485): login for the commands that change the craft ---- */
 
 async function askLogin() {
-  const pw = prompt('Enter the WiFi password to log in');
+  const pw = await openDialog({ title: 'Log in to the craft', text: 'Enter the WiFi password of the craft.', yes: 'Log in', input: { type: 'password', autocomplete: 'current-password' } });
   if (pw === null) return false;
   try {
     const res = await fetch(api('/api/login'), {
@@ -1168,28 +2108,26 @@ async function privilegedFetch(path, init) {
 function connectWs() {
   if (!host) return;
   ws = new WebSocket(`ws://${host}/ws`);
-  ws.onopen = () => { wsBackoff = 1000; $('conn-state').textContent = 'connected'; };
+  ws.onopen = () => { wsBackoff = 1000; };
   ws.onmessage = (ev) => {
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
+    wsAt = seconds();
+    tilt = d.tilt;
     $('p-height').textContent = d.h.toFixed(1) + ' m';
     $('p-tilt').textContent = d.tilt.toFixed(0) + '°';
     $('p-press').textContent = (d.p / 100).toFixed(2) + ' hPa';
     $('p-temp').textContent = d.tc.toFixed(2) + ' °C';
     $('p-acc').textContent = d.az.toFixed(2);
     if (d.state !== undefined && d.state !== state) {
-      state = d.state;
-      armed = d.armed;
       ready = false; // until the status arrives
       updateArmButton();
-      updateCfgLock();
       refreshStatus();
     }
   };
   ws.onclose = () => {
     ws = null;
     if (host) {
-      $('conn-state').textContent = 'websocket down, retrying…';
       wsTimer = setTimeout(connectWs, wsBackoff);
       wsBackoff = Math.min(wsBackoff * 2, 8000);
     }
@@ -1197,6 +2135,66 @@ function connectWs() {
 }
 
 /* ---- settings (TEL-06): built from the craft's own rules, same endpoints as the web UI ---- */
+
+/* The craft sends type, limits and defaults. Here only the words, as on its own page:
+   path: [group, label, unit, help, names of the options]. A path that is not here still shows, in the group Other */
+const ON_START = 'Needs a restart.';
+const WORDS = {
+  'flight.main_altitude_m': ['Recovery', 'Main parachute height', 'm', 'The main parachute opens below this height.'],
+  'flight.apogee_delay_s': ['Recovery', 'Delay after the highest point', 's', 'Wait this long before firing.'],
+  'flight.apogee_lock_s': ['Recovery', 'Earliest fire after', 's', 'No firing earlier than this many seconds after the launch.'],
+  'flight.pulse_ms': ['Recovery', 'Pulse length', 'ms', 'How long a pyro channel stays on.'],
+  'flight.fl17': ['Recovery', 'Main on speed', '', 'Fire the main when falling faster than 50 m/s, 3 s after the drogue.'],
+  'flight.launch_accel_g': ['Recovery', 'Launch threshold', 'g', 'Net acceleration that counts as a launch.'],
+  'flight.auto_arm_on_boot': ['Recovery', 'Arm automatically', '', 'Arms by itself after switching on, when the rocket stands still.'],
+  'flight.auto_arm_pyros': ['Recovery', 'Arm the parachutes too', '', 'By itself, after 30 s still and upright.'],
+  'flight.imu_fast_hz': ['Logging', 'Fast logging', 'Hz', 'From the launch to 3 s after the highest point.'],
+  'flight.imu_slow_hz': ['Logging', 'Slow logging', 'Hz', 'During the descent.'],
+  'telemetry.enabled': ['Radio', 'Telemetry', '', 'Sends frames while the craft is armed. ' + ON_START],
+  'telemetry.hz': ['Radio', 'Frames per second', 'per s', '1 to 10.'],
+  'telemetry.channel': ['Radio', 'Radio channel', '', 'The dongle must listen on the same channel. ' + ON_START],
+  'telemetry.key': ['Radio', 'Key', '', 'Encrypts the frames. The dongle needs the same key. ' + ON_START],
+  'telemetry.dongle_mac': ['Radio', 'Dongle MAC', '', 'aa:bb:cc:dd:ee:ff. Needed with a key. Empty: everybody can receive. ' + ON_START],
+  'bean_webui.wifi.ap.ssid': ['WiFi', 'Own network: name', '', 'Empty: Skybean-XXXX.'],
+  'bean_webui.wifi.ap.password': ['WiFi', 'Own network: password', '', 'Also the login for arming and settings.'],
+  'bean_webui.wifi.ap.channel': ['WiFi', 'Own network: channel', '', 'Not used with telemetry on: then the radio channel.'],
+  'bean_webui.wifi.ap.max_connections': ['WiFi', 'Devices at the same time', '', 'On the own network.'],
+  'bean_webui.wifi.mode': ['WiFi', 'WiFi mode', '', 'The own network always works at the field.', { ap: 'Own network', apsta: 'Own network + join', sta: 'Join, own as back-up' }],
+  'bean_webui.wifi.sta.ssid': ['WiFi', 'Network to join', '', 'Empty: join nothing.'],
+  'bean_webui.wifi.sta.password': ['WiFi', 'Password of that network', '', 'Empty: keep the saved one.'],
+  'flight.wifi_off_in_flight': ['WiFi', 'WiFi off in flight', '', 'On again after the landing.'],
+  'bean_webui.enabled': ['WiFi', 'Web page and WiFi', '', 'When off, only conf.json on the USB stick switches it on again.'],
+  'bean_webui.mdns_hostname': ['WiFi', 'Address', '.local', 'Name of the craft on the network.'],
+  'bean_webui.sensor_update_hz': ['WiFi', 'Live values', 'per s', 'How often the values over WiFi change.'],
+  'bean_battery.low_voltage_v': ['Maintenance', 'Battery light yellow from', 'V', 'Arming is always refused below 3.5 V.'],
+  'bean_battery.critical_voltage_v': ['Maintenance', 'Battery light red from', 'V', 'Below this the craft switches itself off before a flight.'],
+  'bean_battery.shutdown_delay_s': ['Maintenance', 'Off after', 's', 'When the battery is critical and the flight has not started.']
+};
+const GROUPS = ['Recovery', 'Channels', 'Logging', 'Radio', 'WiFi', 'Maintenance', 'Other'];
+const CHANNELS = [...PYROS, ...SERVO_CH];
+const CHANNEL_ROWS = { // suffix: [label, unit, names, when it matters]
+  function: ['Function', '', { off: 'Off', drogue: 'Drogue', main: 'Main', backup: 'Back-up', free: 'Free action' }, () => true],
+  backup_of: ['Back-up of', '', { drogue: 'Drogue', main: 'Main' }, (f) => f === 'backup'],
+  trigger: ['Free action at', '', { start: 'Start', burnout: 'Burnout', apogee: 'Highest point', altitude_up: 'Height, climbing', altitude_down: 'Height, falling', landing: 'Landing' }, (f) => f === 'free'],
+  delay_s: ['Delay', 's', null, (f) => f === 'free'],
+  min_altitude_m: ['Height / not below', 'm', null, (f) => f === 'free'],
+  rest_us: ['Servo at rest', 'µs', null, (f) => f === 'free'],
+  active_us: ['Servo at the action', 'µs', null, (f) => f === 'free'],
+  motion_ms: ['Servo motion time', 'ms', null, (f) => f === 'free']
+};
+// [channel, row] of a path of the grid, or null
+function gridPlace(path) {
+  const [act, ch, row, more] = path.split('.');
+  return act === 'act' && more === undefined && CHANNELS.includes(ch) && CHANNEL_ROWS[row] ? [ch, row] : null;
+}
+function nameOf(path) {
+  const at = gridPlace(path);
+  return at ? `${at[0].toUpperCase()} ${CHANNEL_ROWS[at[1]][0].toLowerCase()}` : WORDS[path] ? WORDS[path][1] : path;
+}
+function valueText(path, v) {
+  const at = gridPlace(path), names = at ? CHANNEL_ROWS[at[1]][2] : WORDS[path]?.[4], unit = at ? CHANNEL_ROWS[at[1]][1] : WORDS[path]?.[2];
+  return typeof v === 'boolean' ? (v ? 'on' : 'off') : v === '' ? 'empty' : names?.[v] ?? v + (unit ? ' ' + unit : '');
+}
 
 async function loadSettings() {
   if (!host) return;
@@ -1212,44 +2210,73 @@ async function loadSettings() {
     if (mine !== connection) return;
     cfg = null;
     $('cfg-form').classList.add('hidden');
-    $('cfg-state').textContent = 'The settings could not be loaded. Trying again.';
+    $('maint').classList.add('hidden');
+    $('cfg-empty').classList.remove('hidden');
+    $('conn-state').textContent = 'The settings could not be loaded. Trying again.';
     clearTimeout(settingsTimer);
     settingsTimer = setTimeout(loadSettings, 3000);
     return;
   }
   if (mine !== connection) return;
   cfg = loaded;
-  fields.clear();
-  $('cfg-basic').replaceChildren();
-  $('cfg-advanced').replaceChildren();
-  const byPath = new Map(rules.map((r) => [r.path, r]));
-  for (const r of rules) addField(r);
+  buildForm(rules);
+  $('cfg-empty').classList.add('hidden');
   $('cfg-form').classList.remove('hidden');
   updateCfgLock();
+  rememberPlan(cfg);
+  showPlan();
 }
 
-function addField(rule) {
-  const path = rule.path;
-  const basic = !(path.startsWith('bean_webui.wifi') || path.startsWith('flight.wifi') ||
-                  rule.type === 'password' || rule.type === 'hostname');
-  const parent = basic ? $('cfg-basic') : $('cfg-advanced');
-  const saved = getPath(cfg, path);
-  const box = el('div', { className: 'field setting' });
-  const error = el('p', { className: 'bad', hidden: true });
-  let input, read;
+/* ---- the form ---- */
+
+let group = 'Recovery';
+const groupOf = (path) => (gridPlace(path) ? 'Channels' : WORDS[path] ? WORDS[path][0] : 'Other');
+
+function buildForm(rules) {
+  fields.clear();
+  const pages = new Map(GROUPS.map((g) => [g, el('div', { className: 'group' })]));
+  const byPath = new Map(rules.map((r) => [r.path, r]));
+  const order = [...Object.keys(WORDS), ...rules.map((r) => r.path)];
+  for (const path of new Set(order)) if (byPath.has(path) && !gridPlace(path)) addField(pages.get(groupOf(path)), byPath.get(path));
+  pages.get('Channels').append(channelGrid(byPath));
+  $('cfg-form').after($('maint')); // it moves into the group Maintenance, and must survive a new form
+  $('cfg-pages').replaceChildren();
+  $('cfg-groups').replaceChildren();
+  for (const [name, page] of pages) {
+    if (!page.childElementCount) continue; // Other, normally
+    page.id = 'group-' + name;
+    $('cfg-pages').append(page);
+    $('cfg-groups').append(el('button', { type: 'button', id: 'tabgroup-' + name, textContent: name, onclick: () => showGroup(name) }));
+  }
+  showGroup(pages.get(group).childElementCount ? group : 'Recovery');
+}
+function showGroup(name) {
+  group = name;
+  for (const g of GROUPS) {
+    $('group-' + g)?.classList.toggle('hidden', g !== name);
+    $('tabgroup-' + g)?.classList.toggle('active', g === name);
+  }
+  $('maint').classList.toggle('hidden', name !== 'Maintenance' || !cfg);
+  if (name === 'Maintenance' && $('group-Maintenance')) $('group-Maintenance').append($('maint'));
+}
+
+// -> {control: elements, read, input}
+function makeControl(rule, names) {
+  const saved = getPath(cfg, rule.path), id = 'c-' + rule.path.replace(/\W/g, '-');
+  let input, read, control;
   if (rule.type === 'bool') {
     input = el('input', { type: 'checkbox', checked: !!saved });
     read = () => input.checked;
   } else if (rule.options) {
-    input = el('select', {}, ...rule.options.map((o) => el('option', { value: o, textContent: String(o) })));
+    input = el('select', {}, ...rule.options.map((o) => el('option', { value: o, textContent: names?.[o] ?? String(o) })));
     input.value = saved;
     read = () => (rule.type === 'number' ? Number(input.value) : input.value);
   } else if (rule.type === 'password') {
     input = el('input', { type: 'password', autocomplete: 'new-password', placeholder: rule.set ? 'unchanged' : 'none' });
-    const clear = el('input', { type: 'checkbox' });
+    const clear = el('input', { type: 'checkbox', id: id + '-clear' });
     read = () => (clear.checked ? '' : input.value || PASSWORD_KEEP);
     clear.addEventListener('change', () => { input.disabled = clear.checked; changed(); });
-    if (rule.set) box.append(el('div', {}, clear, el('label', { textContent: ' No password' })));
+    if (rule.set) control = [input, clear, el('label', { htmlFor: clear.id, className: 'small', textContent: 'none', title: 'No password' })];
   } else {
     // A text field for numbers too: some keyboards write a comma, and number fields then return nothing
     input = el('input', { type: 'text', value: saved, inputMode: rule.type === 'number' ? 'decimal' : 'text', spellcheck: false, autocapitalize: 'off' });
@@ -1259,32 +2286,82 @@ function addField(rule) {
       return t === '' || isNaN(t) ? input.value : Number(t);
     };
   }
-  input.id = 'c-' + path.replace(/\W/g, '-');
+  input.id = id;
   input.addEventListener('input', changed);
-  if (rule.type === 'number' && rule.min !== undefined) {
-    input.placeholder = `${rule.min} to ${rule.max}${rule.whole ? ', whole' : ''}`;
+  if (rule.type === 'number' && rule.min !== undefined) input.title = `${rule.min} to ${rule.max}${rule.whole ? ', whole' : ''}`;
+  return { control: control || [input], read, input };
+}
+
+function addField(page, rule) {
+  const [, label, unit, help, names] = WORDS[rule.path] || ['', rule.path, '', '', null];
+  const { control, read, input } = makeControl(rule, names);
+  const range = rule.type === 'number' && !rule.options && rule.min !== undefined ? `${rule.min} to ${rule.max}${unit ? ' ' + unit : ''}. ` : '';
+  const error = el('p', { className: 'error', hidden: true });
+  const box = el('div', { className: 'field' }, el('label', { htmlFor: input.id, textContent: label }),
+    el('div', { className: 'in' }, ...control, unit ? el('span', { className: 'muted small', textContent: unit }) : ''), error,
+    el('p', { className: 'help', textContent: range + help }));
+  page.append(box);
+  fields.set(rule.path, { read, rule, box, error, group: groupOf(rule.path) });
+}
+
+// The six channels side by side: one row for each setting
+function channelGrid(byPath) {
+  const table = el('table', { className: 'chan' });
+  table.append(el('tr', {}, el('th'), ...CHANNELS.map((ch) => el('th', { textContent: ch.toUpperCase() + (ch[0] === 's' ? ' (servo)' : '') }))));
+  for (const [row, [label, unit, names]] of Object.entries(CHANNEL_ROWS)) {
+    const tr = el('tr', {}, el('th', { textContent: label + (unit ? ` (${unit})` : '') }));
+    for (const ch of CHANNELS) {
+      const rule = byPath.get(`act.${ch}.${row}`), td = el('td');
+      if (rule) {
+        const { control, read, input } = makeControl(rule, names);
+        input.setAttribute('aria-label', nameOf(rule.path));
+        td.append(...control);
+        fields.set(rule.path, { read, rule, box: td, error: el('p', { hidden: true }), group: 'Channels' });
+      }
+      tr.append(td);
+    }
+    table.append(tr);
   }
-  box.append(el('label', { htmlFor: input.id, textContent: path }), el('div', {}, input), error);
-  parent.append(box);
-  fields.set(path, { read, rule, box, error });
+  return table;
+}
+// Grey what the chosen function does not use. It can still be changed
+function dimChannels() {
+  for (const [path, f] of fields) {
+    const at = gridPlace(path), fn = at && fields.get(`act.${at[0]}.function`);
+    if (at) f.box.classList.toggle('na', !CHANNEL_ROWS[at[1]][3](fn ? fn.read() : ''));
+  }
 }
 
 function changed() {
-  for (const f of fields.values()) f.error.hidden = true;
+  for (const f of fields.values()) { f.error.hidden = true; f.box.classList.remove('wrong'); }
   updateCfgLock();
+}
+function showErrors(errors) {
+  let first = null;
+  for (const e of errors) {
+    const f = fields.get(e.path);
+    if (!f) continue;
+    f.error.textContent = e.text;
+    f.error.hidden = false;
+    f.box.classList.add('wrong');
+    first ??= f.group;
+  }
+  if (first) showGroup(first);
 }
 
 // CFG-06 / TEL-09: settings change only before arming; the craft refuses in flight.
 function updateCfgLock() {
   if (!cfg) return;
-  const free = state === 'PRELAUNCH';
+  const free = statusFresh() && state === 'PRELAUNCH';
   const dirty = formChanges() !== null;
   $('cfg-save').disabled = !free || !(dirty || needsReview);
   for (const id of ['cfg-import', 'cfg-restore', 'cfg-reset']) $(id).disabled = !free;
   $('cfg-export').disabled = false;
-  $('cfg-state').textContent = free
-    ? (dirty ? 'Changes are not saved yet.' : needsReview ? 'The craft repaired its settings. Check them and press Save settings.' : '')
-    : state === 'LANDED' ? 'Press "Ready for next flight" to change settings.' : 'Disarm to change settings.';
+  for (const g of GROUPS) $('tabgroup-' + g)?.classList.toggle('changed', [...fields.values()].some((f) => f.group === g && f.box.classList.contains('changed')));
+  dimChannels();
+  text('cfg-state', !statusFresh() ? statusAt === null ? '' : 'No answer from the craft: these settings can be old.'
+    : free ? (dirty ? 'Changes are not saved yet.' : needsReview ? 'The craft repaired its settings. Check them and press Save settings.' : '')
+      : state === 'LANDED' ? 'Press "Ready for next flight" to change settings.' : 'Disarm to change settings.');
 }
 
 // Only what differs from the craft, so nothing else can be overwritten
@@ -1300,74 +2377,86 @@ function formChanges() {
   return n ? body : null;
 }
 
+/* ---- the left side: what happens in the flight, and the warnings ---- */
+
+function showPlan() {
+  const lines = planSummary(cfg);
+  rebuild('plan-list', [!!cfg, lines], () => (!cfg ? [] : lines.length ? lines : ['Logger only: no channel does anything.']).map((t) => el('li', { textContent: t })));
+  text('plan-note', cfg ? 'As saved on the craft.' : 'Not known without a connection to the craft.');
+}
+function showNotes(notes) {
+  const cut = notes.slice(0, notes.length > 4 ? 3 : 4);
+  rebuild('cfg-notes', notes, () => [...cut.map((t) => el('li', {}, ...longText(t, 90, 'Warning'))),
+    ...(notes.length > cut.length ? [el('li', {}, el('button', { type: 'button', className: 'link', textContent: `all ${notes.length} warnings`, onclick: () => ask('Warnings of the craft', '', notes) }))] : [])]);
+  $('cfg-nonotes').classList.toggle('hidden', notes.length > 0);
+}
+
 // -> the answer of the craft, or null after showing what went wrong. SAF-11: saving,
 // restoring and resetting settings are commands, so they need a login.
 async function postConfig(path, body) {
   try {
     const res = await privilegedFetch(path, { method: 'POST', body });
     if (!res) return null;
-    const text = await res.text();
+    const t = await res.text();
     let answer = null;
-    try { answer = JSON.parse(text); } catch (e) {}
+    try { answer = JSON.parse(t); } catch (e) {}
     if (answer && answer.errors) return answer;
-    await ask('Not saved', (answer && answer.error) || text || 'The craft refused.', []);
+    await ask('Not saved', (answer && answer.error) || t || 'The craft refused.', []);
   } catch (e) {
     await ask('Not saved', 'No answer from the craft. Check the connection, and look at the settings before you try again.', []);
   }
   return null;
 }
 
-const errorLines = (a) => a.errors.map((e) => (e.path ? e.path + ': ' : '') + e.text);
-const changeLines = (a) => a.changes.map((c) => ('to' in c ? `${c.path}: ${JSON.stringify(c.from)} → ${JSON.stringify(c.to)}` : `${c.path}: changes`));
+const errorLines = (a) => a.errors.map((e) => (e.path ? nameOf(e.path) + ': ' : '') + e.text);
+const changeLines = (a) => a.changes.map((c) => ('to' in c ? `${nameOf(c.path)}: ${valueText(c.path, c.from)} → ${valueText(c.path, c.to)}` : `${nameOf(c.path)}: changes`));
+const warningLines = (a) => (a.warnings || []).map((w) => 'Warning: ' + w);
 
 $('cfg-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
+  if ($('cfg-save').disabled) return; // Enter in a field
   // Saving without a change confirms repaired settings
   const body = formChanges() ?? (needsReview ? { config_version: cfg.config_version } : null);
   if (!body) return;
   $('cfg-save').disabled = true;
-  // CFG-10: check on the craft first, show the differences, save after confirmation
-  const check = await postConfig('/api/config?check=1', JSON.stringify(body));
-  if (!check) { updateCfgLock(); return; }
-  if (!check.ok) {
-    for (const e of check.errors) {
-      const f = fields.get(e.path);
-      if (f) { f.error.textContent = e.text; f.error.hidden = false; }
+  try {
+    // CFG-10: check on the craft first, show the differences, save after confirmation
+    const check = await postConfig('/api/config?check=1', JSON.stringify(body));
+    if (!check) return;
+    if (!check.ok) {
+      showErrors(check.errors);
+      await ask('These settings have errors', 'Nothing was changed. Correct these lines and try again.', [...errorLines(check), ...warningLines(check)]);
+      return;
     }
-    await ask('This file has errors', 'Nothing was changed. Correct these lines and try again.',
-      [...errorLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w)]);
-    updateCfgLock();
-    return;
-  }
-  if (check.changes.length) {
-    const lines = [...changeLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w), ...(check.notes || []).map((n) => 'Note: ' + n)];
-    if (!await ask('These settings change.', check.restart ? 'Some need a restart.' : '', lines, 'Save')) { updateCfgLock(); return; }
-  }
-  const answer = await postConfig('/api/config', JSON.stringify(body));
-  if (answer && answer.ok) { saved(answer); return; }
-  updateCfgLock();
+    if (check.changes.length) {
+      const lines = [...changeLines(check), ...warningLines(check), ...(check.notes || []).map((n) => 'Note: ' + n)];
+      if (!await ask('These settings change.', check.restart ? 'Some need a restart.' : '', lines, 'Save')) return;
+    }
+    const answer = await postConfig('/api/config', JSON.stringify(body));
+    if (answer && answer.ok) saved(answer);
+  } finally { updateCfgLock(); }
 });
 
 function saved(answer) {
   loadSettings();
   refreshStatus();
-  if ((answer.warnings || []).length) ask('Saved', 'Saved, but check these warnings:', answer.warnings.map((w) => 'Warning: ' + w));
+  if ((answer.warnings || []).length) ask('Saved', 'Saved, but check these warnings:', warningLines(answer));
 }
 
-$('cfg-export').addEventListener('click', () => { if (host) location.href = api('/api/config?download=1'); });
+$('cfg-export').addEventListener('click', () => fetchFile('/api/config?download=1'));
 $('cfg-import').addEventListener('click', () => $('cfg-file').click());
 $('cfg-file').addEventListener('change', async () => {
   const file = $('cfg-file').files[0];
   $('cfg-file').value = '';
   if (!file) return;
   if (file.size > 16384) { await ask('Not a settings file', 'A settings file is smaller than 16 kB.', []); return; }
-  const text = (await file.text()).replace(/^﻿/, '');
+  const t = (await file.text()).replace(/^\uFEFF/, '');
   let body;
-  try { body = JSON.stringify(JSON.parse(text)); } catch (e) { await ask('This file cannot be read', 'It is not valid JSON. Nothing was changed.', [e.message]); return; }
+  try { body = JSON.stringify(JSON.parse(t)); } catch (e) { await ask('This file cannot be read', 'It is not valid JSON. Nothing was changed.', [e.message]); return; }
   const check = await postConfig('/api/config?check=1', body);
   if (!check) return;
   if (!check.ok) { await ask('This file has errors', 'Nothing was changed. Correct these lines and try again.', errorLines(check)); return; }
-  const lines = [...changeLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w)];
+  const lines = [...changeLines(check), ...warningLines(check)];
   if (!check.changes.length) { await ask('Import settings', 'These settings are the same as on the craft.', lines); return; }
   if (!await ask('Import settings', check.restart ? 'These settings change. Some need a restart.' : 'These settings change.', lines, 'Save')) return;
   const answer = await postConfig('/api/config', body);
@@ -1377,7 +2466,7 @@ $('cfg-restore').addEventListener('click', async () => {
   const check = await postConfig('/api/config/restore?check=1', undefined);
   if (!check) return;
   if (!check.ok) { await ask('Cannot restore', 'The craft refused.', errorLines(check)); return; }
-  const lines = [...changeLines(check), ...(check.warnings || []).map((w) => 'Warning: ' + w)];
+  const lines = [...changeLines(check), ...warningLines(check)];
   if (!check.changes.length) { await ask('Previous settings', 'These settings are the same as on the craft.', lines); return; }
   if (!await ask('Previous settings', check.restart ? 'Some settings need a restart.' : '', lines, 'Restore')) return;
   const answer = await postConfig('/api/config/restore', undefined);
@@ -1389,7 +2478,7 @@ $('cfg-reset').addEventListener('click', async () => {
   if (answer && answer.ok) saved(answer);
 });
 $('reboot-btn').addEventListener('click', async () => {
-  if (!await ask('Restart the SkyBean?', 'The page comes back after a few seconds. With other WiFi settings, connect to the new network first.', [], 'Restart')) return;
+  if (!await ask('Restart the SkyBean?', 'The connection comes back after a few seconds. With other WiFi settings, connect to the new network first.', [], 'Restart')) return;
   try {
     const res = await privilegedFetch('/api/reboot', { method: 'POST' });
     if (res && !res.ok) {
@@ -1407,8 +2496,9 @@ $('ota-file').addEventListener('change', async () => {
   const file = $('ota-file').files[0];
   $('ota-file').value = '';
   if (!file) return;
-  if (file.size <= 64) { alert('That file is too small to hold an image plus a signature.'); return; }
-  if (!confirm(`Install ${file.name} (${file.size} bytes) as the new firmware?\nThe craft restarts into it.`)) return;
+  const refused = (why) => ask('Not updated', why || 'The craft refused the update.', []);
+  if (file.size <= 64) { await refused('That file is too small to hold an image plus a signature.'); return; }
+  if (!await ask('Install new firmware?', `${file.name} (${file.size} bytes). The craft restarts into it.`, [], 'Install', true)) return;
   const prog = $('ota-progress');
   prog.textContent = 'uploading…';
   try {
@@ -1418,7 +2508,7 @@ $('ota-file').addEventListener('change', async () => {
     if (!check.ok) {
       const why = await check.json().catch(() => ({}));
       prog.textContent = '';
-      alert(why.error || 'The craft refused the update.');
+      await refused(why.error);
       return;
     }
     // SAF-11 (FSD 485): an update is a command, so it needs a login.
@@ -1430,26 +2520,33 @@ $('ota-file').addEventListener('change', async () => {
     if (!res) { prog.textContent = ''; return; }
     let body = {};
     try { body = await res.json(); } catch (e) {}
-    if (!res.ok) { prog.textContent = ''; alert(body.error || 'The craft refused the update.'); return; }
-    prog.textContent = 'update accepted; the craft is restarting into it…';
+    if (!res.ok) { prog.textContent = ''; await refused(body.error); return; }
+    prog.textContent = 'accepted; the craft is restarting…';
   } catch (e) {
     prog.textContent = '';
-    alert('No answer from the craft. Check the connection.');
+    await refused('No answer from the craft. Check the connection.');
   }
 });
 
-/* ================================================================ tabs */
+/* ================================================================ tabs (TEL-12) */
 
+const TABS = ['config', 'arm', 'flight', 'post'];
+let tab = 'config';
 function showTab(which) {
-  $('tab-flight').classList.toggle('active', which === 'flight');
-  $('tab-platform').classList.toggle('active', which === 'platform');
-  $('page-flight').classList.toggle('hidden', which !== 'flight');
-  $('page-platform').classList.toggle('hidden', which !== 'platform');
-  if (which === 'flight') { dirtyCharts = true; scheduleRender(); } // the canvas was hidden, so it has no size yet
+  tab = which;
+  for (const t of TABS) {
+    $('tab-' + t).classList.toggle('active', t === which);
+    $('page-' + t).classList.toggle('hidden', t !== which);
+  }
+  if (which === 'post') { $('tab-post').classList.remove('lit'); loadCraftLog(); }
+  renderNow();
 }
-$('tab-flight').addEventListener('click', () => showTab('flight'));
-$('tab-platform').addEventListener('click', () => showTab('platform'));
-drawCharts(); // "no data yet" until the first frame
+for (const t of TABS) $('tab-' + t).addEventListener('click', () => showTab(t));
+
+showBands();
+showPlan();
+showUnknown();
+showTab('config');
 </script>
 </body>
 </html>

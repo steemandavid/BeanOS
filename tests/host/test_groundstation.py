@@ -1,13 +1,15 @@
-"""The ground station page (tools/groundstation.html, FSD 13.2 / B17 / TEL-01..TEL-11).
+"""The ground station page (tools/groundstation.html, FSD 13.2 and 13.2.1 / B17 / B37 / TEL-01..TEL-18).
 
 The page is one HTML file with the frame decoder in its own script block (id="gs-core").
 These tests load exactly that JavaScript with node and check it against the C code the
 device runs: telib compiles the same tel_logic.c as the firmware, so every frame the
-ground station decodes here is a frame built by the device's own encoder. A small
-playwright smoke test checks that the page opens from file:// and switches modes.
+ground station decodes here is a frame built by the device's own encoder. The same block holds
+the judgement of the flight, the GO list and the charges that can be live (TEL-16 to TEL-18).
+The playwright tests open the page itself from file://, some with the fake device behind it.
 """
-import json, os, random, re, shutil, subprocess, tempfile, unittest
-import telib
+import gzip, json, math, os, random, re, shutil, subprocess, tempfile, time, unittest
+import gslib, telib
+from gslib import P0, P1, P2, P3, flight, settings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.abspath(os.path.join(HERE, "..", "..", "tools", "groundstation.html"))
@@ -179,7 +181,7 @@ class CoreNode(unittest.TestCase):
 
 
 class PagePlaywright(unittest.TestCase):
-    """The page itself opens from file:// and switches modes (TEL-10: no install, no internet)."""
+    """The page itself opens from file:// and switches tabs (TEL-10: no install, no internet)."""
 
     @classmethod
     def setUpClass(c):
@@ -199,7 +201,7 @@ class PagePlaywright(unittest.TestCase):
             pass
 
     def setUp(s):
-        ctx = s.browser.new_context(viewport={"width": 900, "height": 800})
+        ctx = s.browser.new_context(viewport={"width": 1366, "height": 650})
         s.addCleanup(ctx.close)
         s.p = ctx.new_page()
         s.errors = []
@@ -208,17 +210,19 @@ class PagePlaywright(unittest.TestCase):
     def tearDown(s):
         s.assertEqual(s.errors, [])
 
-    def test_opens_and_switches_modes(s):
+    def test_opens_and_switches_tabs(s):                                    # TEL-12
         s.p.goto("file://" + PAGE)
-        s.p.wait_for_selector("#page-flight:not(.hidden)")
         s.assertEqual(s.p.title(), "SkyBean ground station")
+        for tab in ("arm", "flight", "post", "config"):
+            s.p.click("#tab-" + tab)
+            s.assertEqual(s.p.evaluate("[...document.querySelectorAll('main > section:not(.hidden)')].map((e) => e.id)"), ["page-" + tab])
+        s.p.click("#b-radio")
         s.assertTrue(s.p.locator("#serial-btn").is_enabled() or s.p.locator("#serial-note").inner_text())
-        s.p.click("#tab-platform")
-        s.p.wait_for_selector("#page-platform:not(.hidden)")
-        s.assertTrue(s.p.locator("#page-flight").get_attribute("class").find("hidden") >= 0)
-        s.p.click("#tab-flight")
-        s.p.wait_for_selector("#page-flight:not(.hidden)")
-        s.assertEqual(s.errors, [])
+
+    def test_nothing_stops_the_page(s):                                     # TEL-15: alert, confirm and prompt stop the age and the reception
+        with open(PAGE, encoding="utf-8") as f:
+            code = re.sub(r"/\*[\s\S]*?\*/|//.*", "", "".join(re.findall(r"<script[^>]*>(.*?)</script>", f.read(), re.S)))
+        s.assertEqual(re.findall(r"(?<![\w.])(?:window\.)?(?:alert|confirm|prompt)\(", code), [])
 
     def test_playback_of_a_recorded_file(s):
         # a recorded file is the raw frames; the page must decode and chart them (TEL-04, B6)
@@ -235,23 +239,21 @@ class PagePlaywright(unittest.TestCase):
         tmp.close() # the browser reads the file from disk, so it must be complete and closed first
         s.addCleanup(os.unlink, tmp.name)
         s.p.set_input_files("#rec-file", tmp.name)
-        s.p.wait_for_function("document.querySelectorAll('#events-list li').length >= 1")
+        s.p.wait_for_function("view.events.length >= 1")
         s.assertEqual(s.p.locator("#stat-ok").inner_text(), "50")
+        s.assertEqual(s.p.locator("#tab-config").get_attribute("class"), "tab active")          # playing a file does not jump (13.2.1)
+        s.p.click("#tab-flight")
         s.assertEqual(s.p.locator("#v-height").inner_text(), "40.0 m")
-        s.assertEqual(s.p.locator("#x-height").inner_text(), "40.0 m")
+        s.assertEqual(s.p.locator("#hero-max").inner_text(), "40.0 m")
         s.assertEqual(s.errors, [])
 
 
     # ---- frames as if they came from the dongle
     def feed(s, frames, mac="D0CF1309B5C0"):
-        lines = ""
-        for f in frames:
-            raw = telib.build_frame(f)
-            lines += f"T {mac} {raw[:21].hex()} {raw[21] | raw[22] << 8:04x}\n"
-        s.p.evaluate("(t) => feedText(t)", lines)
+        s.p.evaluate("(t) => feedText(t)", gslib.lines(frames, mac))
 
     @staticmethod
-    def flight(n, start=0, boot=1000, **kw):
+    def level(n, start=0, boot=1000, **kw):
         base = dict(state=3, flags=1, batt_mv=4000, height_dm=100, vz_dm_s=0, accel_dm_s2=98, tilt_deg=0, channels=0, events=0)
         return [telib.Frame(seq=start + i, tboot_ms=boot + i * 200, **{**base, **kw}) for i in range(n)]
 
@@ -265,37 +267,39 @@ class PagePlaywright(unittest.TestCase):
                      close: async () => { disk.data = copy; }, abort: async () => {} };
           } });
         }""")
+        s.p.click("#b-rec")
         s.p.click("#rec-start")
         s.p.wait_for_selector("#rec-stop:enabled")
 
     def test_recording_is_in_the_file_without_a_stop(s):                    # TEL-05
         s.p.goto("file://" + PAGE)
         s.record_file()
-        s.feed(s.flight(10))
+        s.feed(s.level(10))
         s.p.wait_for_function("disk.data.length === 230", timeout=8000)
-        s.feed(s.flight(5, start=10, boot=3000))
+        s.feed(s.level(5, start=10, boot=3000))
         s.p.wait_for_function("disk.data.length === 345", timeout=8000)
-        want = b"".join(telib.build_frame(f) for f in s.flight(10) + s.flight(5, start=10, boot=3000))
+        want = b"".join(telib.build_frame(f) for f in s.level(10) + s.level(5, start=10, boot=3000))
         s.assertEqual(bytes(s.p.evaluate("disk.data")), want)
 
     def test_write_errors_show_and_lose_nothing(s):
         s.p.goto("file://" + PAGE)
         s.record_file()
         s.p.evaluate("disk.fail = true")
-        s.feed(s.flight(10))
+        s.feed(s.level(10))
         s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('NOT SAVED')", timeout=8000)
         s.p.evaluate("disk.fail = false")
         s.p.evaluate("feedText('T D0CF1309B5C0 ' + '00'.repeat(21) + ' 0000\\n')")
+        s.p.click("#b-rec")                                                  # the launch closed the panel
         s.p.click("#rec-stop")
         s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('Recorded 10')")
         s.assertEqual(s.p.evaluate("[disk.data.length, recBad]"), [230, 1])
-        s.feed(s.flight(5, start=10, boot=3000))                             # after the stop nothing is recorded
+        s.feed(s.level(5, start=10, boot=3000))                             # after the stop nothing is recorded
         s.assertEqual(s.p.evaluate("memLog.length"), 10)
 
     def test_time_continues_after_a_restart_in_flight(s):
         s.p.goto("file://" + PAGE)
-        s.feed(s.flight(10, start=500, boot=90000))
-        s.feed(s.flight(10, start=0, boot=700))
+        s.feed(s.level(10, start=500, boot=90000))
+        s.feed(s.level(10, start=0, boot=700))
         times = s.p.evaluate("live.store.map((f) => f.t)")
         s.assertEqual(times, sorted(times))
         s.assertGreaterEqual(times[0], 0)
@@ -304,22 +308,22 @@ class PagePlaywright(unittest.TestCase):
 
     def test_playback_never_mixes_with_live(s):
         s.p.goto("file://" + PAGE)
-        s.feed(s.flight(3, height_dm=100))
+        s.feed(s.level(3, height_dm=100))
         tmp = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
-        tmp.write(b"".join(telib.build_frame(f) for f in s.flight(20, height_dm=5000)))
+        tmp.write(b"".join(telib.build_frame(f) for f in s.level(20, height_dm=5000)))
         tmp.close()
         s.addCleanup(os.unlink, tmp.name)
         s.p.set_input_files("#rec-file", tmp.name)                          # the craft is sending: refused
-        s.p.wait_for_function("document.querySelector('#rec-status').textContent.includes('Disconnect the dongle')")
+        s.p.wait_for_function("document.querySelector('#play-note').textContent.includes('Disconnect the dongle')")
         s.p.evaluate("lastGoodAt -= 20000")
         s.p.set_input_files("#rec-file", tmp.name)
         s.p.wait_for_selector("#playback:not(.hidden)")
         s.p.wait_for_function("document.querySelector('#v-height').textContent === '500.0 m'")
         s.assertIn("not live", s.p.locator("#live-title").inner_text().lower())
-        s.feed(s.flight(1, start=3, boot=1600, height_dm=120))              # the craft sends again: back to live
+        s.feed(s.level(1, start=3, boot=1600, height_dm=120))              # the craft sends again: back to live
         s.p.wait_for_function("document.querySelector('#v-height').textContent === '12.0 m'")
         s.assertTrue(s.p.locator("#playback").is_hidden())
-        s.assertEqual((s.p.evaluate("live.store.length"), s.p.locator("#x-height").inner_text()), (4, "12.0 m"))
+        s.assertEqual((s.p.evaluate("live.store.length"), s.p.locator("#hero-max").inner_text()), (4, "12.0 m"))
 
 
 class PageAndCraft(unittest.TestCase):
@@ -327,6 +331,7 @@ class PageAndCraft(unittest.TestCase):
     setUpClass = classmethod(PagePlaywright.setUpClass.__func__)
     tearDownClass = classmethod(PagePlaywright.tearDownClass.__func__)
     tearDown = PagePlaywright.tearDown
+    feed = PagePlaywright.feed
 
     def setUp(s):
         import fake_device
@@ -334,53 +339,90 @@ class PageAndCraft(unittest.TestCase):
         s.addCleanup(s.srv.server_close)
         s.addCleanup(s.srv.shutdown)
         PagePlaywright.setUp(s)
-        s.alerts, s.password = [], s.dev.password()
-        s.p.on("dialog", s.dialog)
-
-    def dialog(s, d):
-        if d.type == "alert":
-            s.alerts.append(d.message)
-            d.accept()
-        elif "WiFi password" in d.message:
-            d.accept(s.password)
-        elif "arm code" in d.message:
-            d.accept(d.message.split()[-1])
-        else:
-            d.accept()
+        s.password = s.dev.password()
+        s.p.on("dialog", lambda d: s.errors.append("a window that stops the page: " + d.message))
 
     def connect(s):
         s.p.goto("file://" + PAGE)
-        s.p.click("#tab-platform")
+        s.p.click("#b-wifi")
         s.p.fill("#host-input", f"127.0.0.1:{s.srv.server_port}")
         s.p.click("#connect-btn")
-        s.p.wait_for_selector("#cfg-form:not(.hidden)")
+        s.p.wait_for_selector("#cfg-form:not(.hidden)", state="attached")
         s.p.wait_for_function("document.querySelector('#conn-state').textContent === 'connected'")
+        s.p.click("#conn-close")
+
+    def dialog(s, title, answer=None, button="yes"):
+        """Waits for the question with this title and answers it"""
+        s.p.wait_for_function("(t) => dlg.open && document.querySelector('#dlg-title').textContent === t", arg=title)
+        words = s.p.locator("#dlg-text").inner_text()
+        if answer is not None:
+            s.p.fill("#dlg-input", answer(words) if callable(answer) else answer)
+        s.p.click("#dlg-" + button)
+        return words
+
+    def arm(s):
+        s.p.click("#tab-arm")
+        s.p.click("#arm-btn")
+        s.dialog("Log in to the craft", s.password)
+        s.dialog("Arm the pyros?")
+        s.dialog("Arm code", lambda words: words.split()[-1])
+        s.state("ARMED")
+
+    def pyros(s, **functions):
+        cfg = settings(**functions)
+        cfg["bean_webui"]["wifi"]["ap"]["password"] = "pad-password"
+        cfg["telemetry"]["enabled"] = True
+        s.assertEqual(s.dev.update(cfg, False)[0], 200)
+        s.dev.running = s.password = "pad-password"
+        s.dev.restart = False
+
+    def boot(s):
+        """The clock of the craft now: with this the page knows that frames and WiFi are of the same craft"""
+        return int((time.time() - s.dev.boot) * 1000)
+
+    def now(s, frame):
+        """The craft is at the moment of this frame, also over WiFi. The tests send minutes of frames at once"""
+        s.dev.boot = time.time() - frame.tboot_ms / 1000
+        s.p.wait_for_function("(t) => statusFresh() && Math.abs(uptime + statusAge() * 1000 - t) < 2500", arg=frame.tboot_ms, timeout=8000)
 
     def state(s, text):
         s.p.wait_for_function("(t) => document.querySelector('#p-state').textContent === t", arg=text)
 
     def test_login_arm_with_code_and_disarm(s):
-        s.dev.update({"config_version": 4, "act": {"p0": {"function": "drogue"}}, "bean_webui": {"wifi": {"ap": {"password": "pad-password"}}}}, False)
-        s.dev.running = s.password = "pad-password"
+        s.pyros(p0="drogue")
         s.connect()
+        s.arm()
         s.p.click("#arm-btn")
-        s.state("ARMED")
-        s.p.click("#arm-btn")
+        s.dialog("Disarm the craft?")
         s.state("PRELAUNCH")
-        s.assertEqual(s.alerts, [])
 
     def test_a_refusal_says_why(s):
-        s.password = "wrong"
         s.connect()
+        s.p.click("#tab-arm")
         s.p.click("#arm-btn")
-        s.p.wait_for_function("document.querySelector('#dlg').open && document.querySelector('#dlg-text').textContent === 'wrong password'")
+        s.dialog("Log in to the craft", "wrong")
+        s.assertEqual(s.dialog("Login refused", button="no"), "wrong password")
         s.assertEqual(s.dev.state, "PRELAUNCH")
+
+    def test_a_wrong_code_gets_a_new_one(s):                                # SAF-12
+        s.pyros(p0="drogue")
+        s.connect()
+        s.p.click("#tab-arm")
+        s.p.click("#arm-btn")
+        s.dialog("Log in to the craft", s.password)
+        s.dialog("Arm the pyros?")
+        s.dialog("Arm code", lambda words: "1000" if words.endswith("9999") else str(int(words.split()[-1]) + 1))
+        s.assertEqual(s.dialog("Not armed", button="no"), "arm code wrong or expired")
+        s.assertEqual(s.dev.state, "PRELAUNCH")
+        s.dialog("Arm code", lambda words: words.split()[-1])
+        s.state("ARMED")
 
     def test_settings(s):
         s.connect()
         s.p.fill("#c-flight-launch_accel_g", "3")
         s.p.click("#cfg-save")
-        s.p.click("#dlg-yes")
+        s.dialog("Log in to the craft", s.password)
+        s.dialog("These settings change.")
         s.p.wait_for_function("cfg && cfg.flight.launch_accel_g === 3")
         s.assertEqual(s.dev.config["flight"]["launch_accel_g"], 3)
 
@@ -394,9 +436,10 @@ class PageAndCraft(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".bin") as f:
             f.write(bytes(2000))
             f.flush()
-            with s.p.expect_event("dialog", lambda d: d.type == "alert"):
-                s.p.set_input_files("#ota-file", f.name)
-        s.assertIn("battery too low", s.alerts[0])
+            s.p.set_input_files("#ota-file", f.name)
+            s.dialog("Install new firmware?")
+            s.dialog("Log in to the craft", s.password)
+            s.assertIn("battery too low", s.dialog("Not updated", button="no"))
         s.assertEqual([path for path, _ in s.dev.posts], ["/api/ota?check=1"])
 
     def test_no_answer_is_not_a_safe_state(s):                              # TEL-03
@@ -405,6 +448,10 @@ class PageAndCraft(unittest.TestCase):
         s.dev.silent = True
         s.state("unknown, last seen PRELAUNCH")
         s.assertEqual(s.p.locator("#p-armed").inner_text(), "may be ARMED")
+        s.p.wait_for_function("document.querySelector('#b-armed .v').textContent.startsWith('may be ARMED')", timeout=8000)
+        s.assertNotIn("ok", s.p.locator("#b-phase").get_attribute("class").split())
+        s.assertTrue(s.p.locator("#bar-disarm").is_enabled())               # SAF-05: also without a recent status
+        s.p.click("#b-wifi")
         s.p.click("#disconnect-btn")
         s.assertEqual(s.p.locator("#conn-state").inner_text(), "not connected")
 
@@ -412,9 +459,621 @@ class PageAndCraft(unittest.TestCase):
         s.p.add_init_script("window.timers = new Set(); const a = setInterval, b = clearInterval; window.setInterval = (...x) => { const i = a(...x); timers.add(i); return i; }; window.clearInterval = (i) => { timers.delete(i); b(i); };")
         s.connect()
         n = s.p.evaluate("timers.size")
+        s.p.click("#b-wifi")
         for _ in range(3):
             s.p.click("#connect-btn")
         s.assertEqual(s.p.evaluate("timers.size"), n)
+
+    def test_values_of_the_craft_have_words(s):
+        s.connect()
+        s.p.click("#tabgroup-Channels")
+        s.p.select_option("#c-act-p0-function", "drogue")
+        s.p.select_option("#c-act-p1-function", "main")
+        s.assertIn("changed", s.p.locator("#tabgroup-Channels").get_attribute("class"))
+        s.p.click("#cfg-save")
+        s.dialog("Log in to the craft", s.password)
+        s.p.wait_for_function("dlg.open && document.querySelectorAll('#dlg-list li').length === 2")
+        s.assertEqual(s.p.locator("#dlg-list").inner_text().split("\n"), ["P0 function: Off → Drogue", "P1 function: Off → Main"])
+        s.p.click("#dlg-yes")
+        s.p.wait_for_function("document.querySelector('#plan-list').textContent === 'P0 drogue at apogeeP1 main at 150 m'")
+
+    def test_errors_show_at_the_field(s):                                   # CFG-10
+        s.connect()
+        s.p.click("#tabgroup-Channels")
+        s.p.fill("#c-act-s0-delay_s", "99")
+        s.p.click("#tabgroup-WiFi")
+        s.p.click("#cfg-save")
+        s.dialog("Log in to the craft", s.password)
+        s.dialog("These settings have errors", button="no")
+        s.assertTrue(s.p.locator("#c-act-s0-delay_s").is_visible())          # back at the group with the error
+        s.assertIn("wrong", s.p.locator("td:has(#c-act-s0-delay_s)").get_attribute("class"))
+        s.assertEqual(s.dev.config["act"]["s0"]["delay_s"], 0)
+
+    def test_every_setting_has_a_place(s):                                  # 13.2.1: also one this page does not know
+        import configlib, fake_device
+        real, extra = configlib.describe, {"path": "flight.brand_new", "type": "number", "min": 0, "max": 5}
+        fake_device.cfg.describe = lambda c: real(c) + [extra]
+        s.addCleanup(setattr, fake_device.cfg, "describe", real)
+        s.connect()
+        paths = {r["path"] for r in real(s.dev.config)} | {extra["path"]}
+        s.assertEqual(set(s.p.evaluate("[...fields.keys()]")), paths)
+        seen = set()
+        for g in s.p.evaluate("[...document.querySelectorAll('#cfg-groups button')].map((b) => b.id)"):
+            s.p.click("#" + g)
+            seen |= set(s.p.evaluate("[...fields].filter(([p]) => $('c-' + p.replace(/\\W/g, '-')).checkVisibility()).map(([p]) => p)"))
+        s.assertEqual(seen, paths)
+        s.assertEqual(s.p.evaluate("[...fields].filter(([p, f]) => f.group === 'Other').map(([p]) => p)"), [extra["path"]])
+
+    def test_the_form_survives_a_reload(s):
+        s.connect()
+        s.p.click("#tabgroup-Maintenance")
+        s.p.evaluate("loadSettings()")
+        s.p.wait_for_timeout(300)
+        s.assertTrue(s.p.locator("#reboot-btn").is_visible())
+        s.p.click("#tabgroup-Radio")
+        s.assertFalse(s.p.locator("#reboot-btn").is_visible())
+
+    def go(s):
+        s.p.wait_for_timeout(350)
+        return dict(s.p.evaluate("[...document.querySelectorAll('#go-list li')].map((li) => [li.children[1].textContent, li.children[0].textContent])"))
+
+    def test_go_and_the_radio_after_arming(s):                              # TEL-17
+        s.pyros(p0="drogue", p1="main")
+        s.connect()
+        s.p.click("#tab-arm")
+        s.assertEqual({k for k, v in s.go().items() if "NO" in v}, {"Dongle", "Recording"})
+        s.assertIn("NO-GO", s.p.locator("#go-word").inner_text())
+        s.p.evaluate("port = {}")                                           # a port, but nothing says that it is the dongle
+        s.assertIn("NO", s.go()["Dongle"])
+        s.p.evaluate("feedText('# channel 6, key none, sender filter none\\n')")
+        s.assertIn("NO", s.go()["Dongle"])
+        s.assertTrue(s.p.locator("#go-list button:has-text('Set channel 1')").is_visible())
+        s.p.evaluate("feedText('# ok, listening on channel 1\\n')")
+        s.assertIn("OK", s.go()["Dongle"])
+        s.p.evaluate("window.showSaveFilePicker = async () => ({ name: 'f.bin', createWritable: async () => ({ write: async () => {}, close: async () => {}, abort: async () => {} }) })")
+        s.p.click("#go-list button:has-text('Record')")
+        s.p.wait_for_function("document.querySelector('#go-word').textContent === '✓ GO'")
+        s.arm()
+        s.p.wait_for_function("document.querySelector('#radio-proof').textContent.includes('NOT proven')")
+        other = flight(boot=5_000_000)[:6]                                    # another craft on the same channel: never a proof
+        s.feed(other, mac="AABBCCDDEEFF")
+        s.p.wait_for_timeout(300)
+        s.assertIn("NOT proven", s.p.locator("#radio-proof").inner_text())
+        s.feed(flight(boot=s.boot())[:6])
+        s.p.wait_for_function("document.querySelector('#radio-proof').textContent.includes('safe to walk away')")
+        s.assertIn("ARMED", s.p.locator("#go-word").inner_text())
+        s.p.wait_for_function("document.querySelector('#radio-proof').textContent.includes('NOT proven')", timeout=6000)      # and they stop again
+
+    def test_a_sender_locked_before_arming_can_be_released(s):              # TEL-08
+        s.pyros(p0="drogue")
+        s.connect()
+        s.feed(flight(boot=5_000_000)[:3], mac="AABBCCDDEEFF")
+        s.arm()
+        s.feed(flight(boot=5_002_000)[:3], mac="AABBCCDDEEFF")
+        s.p.wait_for_function("document.querySelector('#radio-proof').textContent.includes('ANOTHER craft')")
+        s.p.click("#b-radio")
+        s.p.click("#sender-release")
+        s.feed(flight(boot=s.boot())[:4])
+        s.p.wait_for_function("document.querySelector('#radio-proof').textContent.includes('safe to walk away')")
+        s.assertEqual(s.p.evaluate("[lockMac, live.store.length, live.tr.steps.launch]"), ["D0:CF:13:09:B5:C0", 4, None])
+        s.assertEqual(s.p.evaluate("earlier.length"), 6)                     # still in the download
+
+    def test_a_whole_flight(s):                                             # TEL-12, TEL-14, TEL-16, TEL-18
+        s.pyros(p0="drogue", p1="main")
+        s.dev.files = {"flight_009.bin": dict(max_height_m=1.0), "flight_010.bin": dict(max_height_m=850.4, max_accel_ms2=70., landed=True, duration_s=79., landing_speed_ms=6.1)}
+        s.connect()
+        s.arm()
+        fs = flight(main_fires=False, boot=s.boot())
+        up = next(i for i, f in enumerate(fs) if f.state == gslib.LAUNCH)
+        s.feed(fs[:up])
+        s.assertTrue(s.p.locator("#page-arm").is_visible())
+        s.now(fs[up + 39])
+        s.dev.state, s.dev.silent = "ASCENT", True                         # ARM-05: WiFi goes off in flight
+        s.feed(fs[up:up + 40])
+        s.p.wait_for_selector("#page-flight", state="visible")               # one jump
+        s.p.wait_for_function("document.querySelector('#verdict-word').textContent === '✓ NOMINAL'")
+        s.assertTrue(s.p.locator("#bar-disarm").is_disabled())
+        s.p.wait_for_function("document.querySelector('#b-wifi .v').textContent.includes('normal')", timeout=8000)
+        s.p.click("#tab-config")
+        s.feed(fs[up + 40:])
+        s.p.wait_for_function("document.querySelector('#tab-post').classList.contains('lit')")
+        s.assertTrue(s.p.locator("#page-config").is_visible())               # no jump any more
+        s.dev.state, s.dev.silent = "LANDED", False
+        s.now(fs[-1])
+        s.p.click("#tab-post")
+        s.assertNotIn("lit", s.p.locator("#tab-post").get_attribute("class"))
+        s.assertEqual(s.p.locator("#charge-list b").all_inner_texts(), ["✓ P0: pulse sent", "⚠ P1: charge may be LIVE", "P2: not used", "P3: not used"])
+        s.p.wait_for_function("document.querySelector('#log-head').textContent === 'flight_010.bin'", timeout=8000)
+        s.assertIn("850.4 m", s.p.locator("#results").inner_text())
+        s.p.click("#next-btn")
+        s.dialog("Ready for next flight?")
+        s.state("PRELAUNCH")
+        # The settings change after the flight: what flew stays as it was
+        s.pyros(p0="drogue")
+        s.p.evaluate("loadSettings()")
+        s.p.wait_for_timeout(500)
+        s.assertIn("P1: charge may be LIVE", s.p.locator("#charge-list").inner_text())
+
+    def test_the_plan_of_this_craft_only(s):
+        s.pyros(p0="drogue", p1="main")
+        s.connect()
+        s.feed(flight(boot=5_000_000)[:3])                                   # the clock says: not the craft on WiFi
+        s.assertIsNone(s.p.evaluate("live.tr.plan"))
+        s.p.reload()
+        s.feed(flight()[:3])                                                # after a reload without WiFi the last settings count
+        s.assertEqual(s.p.evaluate("live.tr.plan.main"), P1)
+
+    def test_every_tab_has_the_bar(s):                                      # TEL-14
+        s.connect()
+        s.feed(flight(boot=s.boot())[:5])
+        for tab in ("config", "arm", "flight", "post"):
+            s.p.click("#tab-" + tab)
+            for cell in ("phase", "armed", "wifi", "radio", "batt", "rec"):
+                s.assertTrue(s.p.locator(f"#b-{cell}").is_visible() and s.p.locator(f"#b-{cell} .v").inner_text(), (tab, cell))
+            s.assertTrue(s.p.locator("#bar-disarm").is_visible())
+
+    # ---- TEL-13: nothing scrolls and nothing is cut off
+    OUTSIDE = r"""() => {
+      const out = [], w = innerWidth, h = innerHeight, d = document.documentElement;
+      if (d.scrollWidth > w || d.scrollHeight > h || document.body.scrollHeight > h) out.push('the page scrolls: ' + [d.scrollWidth, d.scrollHeight, document.body.scrollHeight]);
+      for (const e of document.querySelectorAll('header *, #playback, #playback *, main *, #conn-panel, #conn-panel *')) {
+        if (!e.checkVisibility() || e.tagName === 'OPTION') continue;
+        const name = e.tagName + '#' + (e.id || e.closest('[id]')?.id) + ' ' + e.textContent.trim().slice(0, 30), r = e.getBoundingClientRect();
+        if (r.width && (r.left < -1 || r.top < -1 || r.right > w + 1 || r.bottom > h + 1)) out.push('outside: ' + name);
+        if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth && getComputedStyle(e).display !== 'inline' && !['INPUT', 'SELECT'].includes(e.tagName)) out.push('too wide: ' + name);
+        const card = e.parentElement.closest('.card, .cell, .step, .stat');
+        if (card && r.width) { const c = card.getBoundingClientRect(); if (r.bottom > c.bottom + 1 || r.right > c.right + 1) out.push('out of its card: ' + name); }
+      }
+      // Parts below each other must not overlap
+      for (const c of document.querySelectorAll('.card, .col, #cfg-form')) {
+        const kids = [...c.children].filter((e) => e.checkVisibility() && e.getBoundingClientRect().height);
+        for (let i = 1; i < kids.length; i++) {
+          const a = kids[i - 1], ra = a.getBoundingClientRect(), rb = kids[i].getBoundingClientRect();
+          if (rb.left < ra.right && ra.left < rb.right && a.lastElementChild) for (const x of a.querySelectorAll('*'))
+            if (x.checkVisibility() && x.tagName !== 'OPTION' && x.getBoundingClientRect().bottom > rb.top + 1 && rb.top >= ra.top + 1) { out.push('overlap: ' + (x.id || x.textContent.slice(0, 30)) + ' / ' + (kids[i].id || kids[i].textContent.slice(0, 30))); break; }
+        }
+      }
+      return out;
+    }"""
+
+    def test_every_tab_fits(s):
+        with open(os.path.join(os.path.dirname(PAGE), "..", "components", "bean_flight", "bean_flight.c"), encoding="utf-8") as f:
+            texts = re.findall(r'\{ BEAN_(?:FAULT|WARN)_\w+, "([^"]+)" \}', f.read())
+        s.assertGreater(len(texts), 8)
+        longest = "; ".join(texts)
+        s.pyros(p0="drogue", p1="main", p2="backup:drogue", p3="backup:main", s0="free", s1="free")
+        s.dev.files = {f"flight_{i:03d}.bin": dict(max_height_m=3276.7, max_accel_ms2=235.4, accel_limited=True, landed=True, duration_s=1296., landing_speed_ms=13.1) for i in range(1, 30)}
+        real = s.dev.status
+        for size in ((1366, 650), (1366, 950), (1600, 780), (1920, 650), (1920, 950)):
+            s.dev.status = real
+            s.dev.state = "PRELAUNCH"
+            s.p.set_viewport_size(dict(width=size[0], height=size[1]))
+            s.connect()
+            s.dev.status = lambda: dict(real(), ready=False, problems=longest, config_warnings="flight.launch_accel_g is not valid, back to 2; " * 12, slow_only=True, free_kb=12,
+                                        telemetry_problem="telemetry: the frames are not sent: the radio is on channel 11, not on 13", ota_confirm_pending=True, usb_powered=True, charging=True)
+            s.p.wait_for_function("document.querySelector('#p-problems').textContent.length > 50")
+            s.p.click("#b-wifi")
+            s.check(size, "connections panel")
+            s.p.click("#conn-close")
+            for g in ("Recovery", "Channels", "Logging", "Radio", "WiFi", "Maintenance"):
+                s.p.click("#tabgroup-" + g)
+                s.p.evaluate("(g) => { for (const f of fields.values()) if (f.group === g) { f.error.textContent = 'must be a number from 1.5 to 5'; f.error.hidden = false; f.box.classList.add('wrong'); } }", g)
+                s.check(size, g)
+            s.p.click("#tab-arm")
+            s.check(size, "arm")
+            s.p.evaluate("port = {}; dongleInfo = { channel: 13 }")
+            s.check(size, "wrong channel")
+            s.p.evaluate("port = null")
+            s.dev.state = "ARMED"
+            fs = flight(drogue=P0, main=P1, backup=P2, drogue_fires=False, main_fires=False, boot=s.boot(), accel=140, burn=4)
+            for f in fs:
+                f.flags |= 0x3E
+            fall = next(i for i, f in enumerate(fs) if f.state == gslib.DROGUE and f.height_dm < 1000)
+            s.p.wait_for_function("document.querySelector('#go-word').textContent.includes('ARMED')", timeout=8000)
+            s.check(size, "armed")
+            s.feed(fs[:fall])
+            s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('PROBLEM')")
+            s.p.fill("#expected", "12345")
+            s.check(size, "flight")
+            s.p.evaluate("lastGoodAt -= 754000")
+            s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('NO DATA')")
+            s.check(size, "no data")
+            s.feed(fs[fall:])
+            s.dev.state = "LANDED"
+            s.p.click("#tab-post")
+            s.p.wait_for_function("document.querySelector('#log-head').textContent === 'flight_029.bin'", timeout=8000)
+            s.check(size, "post")
+            s.p.evaluate("show(newView('a_very_long_name_of_a_recorded_flight_of_last_summer_with_the_big_rocket.bin'))")
+            for tab in ("config", "arm", "flight", "post"):
+                s.p.click("#tab-" + tab)
+                s.check(size, "playback " + tab)
+            s.p.evaluate("unsaved = 0")                                      # otherwise the page asks if it may close
+
+    def check(s, size, what):
+        s.p.wait_for_timeout(120)
+        out = s.p.evaluate(s.OUTSIDE)
+        if out and os.environ.get("GS_SHOTS"):
+            s.p.screenshot(path=os.path.join(os.environ["GS_SHOTS"], f"bad_{what}_{size[0]}x{size[1]}.png".replace(" ", "_")))
+        s.assertEqual(out, [], (size, what))
+
+
+class PageFlight(unittest.TestCase):
+    """The Flight and Post-flight tabs without WiFi."""
+    setUpClass = classmethod(PagePlaywright.setUpClass.__func__)
+    tearDownClass = classmethod(PagePlaywright.tearDownClass.__func__)
+    tearDown = PagePlaywright.tearDown
+    feed = PagePlaywright.feed
+
+    def setUp(s):
+        PagePlaywright.setUp(s)
+        s.p.goto("file://" + PAGE)
+
+    def tab(s):
+        return s.p.evaluate("tab")
+
+    def test_age_goes_on_without_frames(s):                                 # TEL-15
+        s.p.click("#tab-flight")
+        s.feed(flight()[:3])
+        s.p.wait_for_function("document.querySelector('#age-word').textContent === 'ago: OK'")
+        a = float(s.p.locator("#v-age").inner_text().split()[0])
+        s.p.wait_for_timeout(700)
+        s.assertGreater(float(s.p.locator("#v-age").inner_text().split()[0]), a)
+        color = lambda: s.p.evaluate("getComputedStyle($('v-age')).color")
+        fresh = color()
+        s.p.evaluate("lastGoodAt -= 2500")
+        s.p.wait_for_function("document.querySelector('#age-word').textContent === 'ago: LATE'")
+        orange = color()
+        s.assertIn("CHECK", s.p.locator("#verdict-word").inner_text())
+        s.p.evaluate("lastGoodAt -= 7000")
+        s.p.wait_for_function("document.querySelector('#age-word').textContent === 'ago: LOST'")
+        s.assertEqual(len({fresh, orange, color()}), 3)
+        s.assertIn("NO DATA", s.p.locator("#verdict-word").inner_text())
+        s.assertIn("Before that", s.p.locator("#verdict-last").inner_text())
+        s.assertIn("may be ARMED", s.p.locator("#b-armed").inner_text())
+
+    def test_age_goes_on_behind_a_question(s):
+        s.p.click("#tab-flight")
+        s.feed(flight()[:3])
+        s.p.evaluate("void ask('A question', '', [], 'Yes')")
+        s.p.wait_for_function("dlg.open")
+        a = s.p.locator("#v-age").inner_text()
+        s.p.wait_for_timeout(600)
+        s.assertNotEqual(s.p.locator("#v-age").inner_text(), a)
+
+    def test_jump_once_and_again_after_a_false_start(s):                    # TEL-12
+        fs = flight()
+        up = next(i for i, f in enumerate(fs) if f.state == gslib.LAUNCH)
+        s.feed(fs[:up])
+        s.assertEqual(s.tab(), "config")
+        s.feed(fs[up:up + 2])
+        s.assertEqual(s.tab(), "flight")
+        s.p.click("#tab-arm")
+        s.feed(fs[up + 2:up + 4])
+        s.assertEqual(s.tab(), "arm")
+        last = fs[up + 3]                                                    # a false start: back to ARMED, the LAUNCH event stays on
+        back = [telib.Frame(seq=last.seq + 1 + i, tboot_ms=last.tboot_ms + 200 * (i + 1), state=gslib.ARMED, flags=1, batt_mv=3950, accel_dm_s2=98,
+                            events=telib.EVENT_LAUNCH | telib.EVENT_FALSE_START) for i in range(20)]
+        s.feed(back)
+        s.assertEqual((s.tab(), s.p.evaluate("live.tr.steps.launch")), ("arm", None))
+        s.feed(flight(seq=last.seq + 21, boot=back[-1].tboot_ms + 200, pad=0)[:3])
+        s.assertEqual(s.tab(), "flight")
+
+    def test_no_data_means_live_charges(s):                                 # TEL-18
+        s.p.click("#tab-post")
+        s.assertEqual(s.p.locator("#charge-list .live").count(), 4)
+        s.assertIn("function unknown", s.p.locator("#charge-list").inner_text())
+
+    def test_download_without_a_recording(s):                               # 13.2.1: every frame stays in memory
+        fs = flight()
+        s.feed(fs)
+        s.p.click("#tab-post")
+        with s.p.expect_download() as d:
+            s.p.click("#rec-bin")
+        with open(d.value.path(), "rb") as f:
+            s.assertEqual(f.read(), b"".join(telib.build_frame(x) for x in fs))
+
+    def test_a_late_recording_has_the_whole_flight(s):
+        fs = flight()
+        s.feed(fs[:100])
+        s.p.evaluate("""() => { window.disk = { data: [] }; window.showSaveFilePicker = async () => ({ name: 'f.bin', createWritable: async (o) => { const copy = o ? [...disk.data] : [];
+          return { write: async (w) => { w.data.forEach((b, i) => { copy[w.position + i] = b; }); }, close: async () => { disk.data = copy; }, abort: async () => {} }; } }); }""")
+        s.p.evaluate("startRecording()")
+        s.p.wait_for_function("recording")
+        s.feed(fs[100:150])
+        s.p.wait_for_function("disk.data.length === 150 * 23", timeout=8000)
+
+    def test_a_reference_and_an_expected_height(s):
+        with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+            f.write(b"".join(telib.build_frame(x) for x in flight()))
+            f.flush()
+            s.p.set_input_files("#ref-file", f.name)
+            s.p.wait_for_function("reference && reference.points.length > 100")
+        s.assertEqual(s.p.evaluate("[view === live, live.store.length]"), [True, 0])     # never mixed with the live frames
+        s.feed(flight()[:100])
+        s.p.fill("#expected", "900")
+        s.assertEqual(s.p.evaluate("[expected, heightChart(live, span(live)).ref.length > 100, heightChart(live, span(live)).lines[0].name]"), [900, True, "expected 900 m"])
+
+    def test_own_descent_speeds(s):                                         # B38
+        s.p.select_option("#class-select", "high")
+        s.assertEqual(s.p.evaluate("bands()"), {"single": [4, 9], "drogue": [15, 30]})
+        s.p.fill("#band-single-1", "7,5")
+        s.p.locator("#band-single-1").blur()
+        s.p.fill("#band-drogue-0", "40")
+        s.p.locator("#band-drogue-0").blur()                                # lowest above highest: not used
+        s.p.reload()
+        s.assertEqual(s.p.evaluate("bands()"), {"single": [4, 7.5], "drogue": [15, 30]})
+
+    def test_the_dongle_says_who_it_is(s):                                  # TEL-17, seen on the real dongle on 2026-12-26
+        s.p.evaluate("""() => { window.sent = ''; let out;
+          window.fake = { open: async () => {}, close: async () => {}, readable: new ReadableStream({ start(c) { out = c; } }),
+            writable: new WritableStream({ write(b) { const t = new TextDecoder().decode(b); sent += t; if (sent.split('stats').length === 3 && t.includes('stats'))   // still starting at the first question
+              out.enqueue(new TextEncoder().encode('# rx ok 0, bad length 0, bad crc 0, filtered 0, dropped 0, open refused 0\\r\\n# channel 1, key set, sender filter fixed\\r\\n')); } }) };
+          Object.defineProperty(navigator, 'serial', { value: { requestPort: async (o) => { window.asked = o; return fake; } }, configurable: true }); }""")
+        s.p.evaluate("connectSerial()")
+        s.p.wait_for_function("dongleInfo && dongleInfo.channel === 1")
+        s.p.wait_for_timeout(1300)
+        s.assertEqual(s.p.evaluate("[asked, sent]"), [{"filters": [{"usbVendorId": 0x303a}]}, "\nstats\n" * 2])           # and then it is quiet
+
+    def test_a_small_window_is_filled(s):
+        for size in ((1280, 720), (1366, 640)):
+            s.p.set_viewport_size(dict(width=size[0], height=size[1]))
+            for tab in ("config", "arm", "flight", "post"):
+                s.p.click("#tab-" + tab)
+                s.assertGreater(s.p.evaluate("(t) => $('page-' + t).getBoundingClientRect().bottom", tab), size[1] - 20, (size, tab))
+
+    def test_a_dongle_that_gives_an_error_goes_on(s):
+        s.p.evaluate("""(text) => { let n = 0;
+          const stream = () => new ReadableStream({ start(c) { if (n++ === 0) c.error(new Error('break')); else c.enqueue(new TextEncoder().encode(text)); } });
+          window.fake = { opened: 0, open: async () => { fake.opened++; }, close: async () => {}, get readable() { return stream(); } };
+          Object.defineProperty(navigator, 'serial', { value: { requestPort: async () => fake }, configurable: true }); }""", gslib.lines(flight()[:4]))
+        s.p.evaluate("connectSerial()")
+        s.p.wait_for_function("live.store.length === 4")
+        s.assertEqual(s.p.evaluate("[!!port, fake.opened]"), [True, 1])
+
+
+RULES_JS = r"""
+const fs = require('fs'), c = require(process.argv[2]);
+const jobs = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+process.stdout.write(JSON.stringify(jobs.map((job) => {
+  if (job.go) return c.goList(job.go);
+  if (job.radio) return c.radioProof(job.radio);
+  if (job.summary) return c.planSummary(job.summary);
+  const plan = c.planOf(job.cfg), tr = c.newTracker(plan), cls = c.ROCKET_CLASSES[job.cls || 'none'], frames = [], seen = [];
+  let t0 = null, last = null;
+  for (const [i, h] of job.frames.entries()) {       // the times, as addFrame of the page
+    const f = c.decodeFrame(c.hexToBytes(h));
+    f.restart = !!last && f.tboot_ms + 1000 < last.tboot_ms;
+    if (f.restart) t0 = f.tboot_ms - (last.t + 1) * 1000;
+    t0 ??= f.tboot_ms;
+    f.t = (f.tboot_ms - t0) / 1000;
+    f.lost = last && !f.restart ? (f.seq - last.seq - 1) & 0xFFFF : 0;
+    frames.push(f); c.trackerAdd(tr, f); last = f;
+    const v = c.judge(tr, cls, 0, false);
+    seen.push([f.t, f.state, v.level, v.reasons]);
+  }
+  return { seen, end: c.judge(tr, cls, job.age || 0, !!job.mixed), steps: tr.steps, phases: c.phaseSteps(tr), charges: c.charges(tr, plan), results: c.flightResults(frames, tr) };
+})));
+"""
+
+
+class Rules(unittest.TestCase):
+    """The rules of the ground station, without a browser: TEL-16, TEL-17, TEL-18."""
+    DUAL = settings(p0="drogue", p1="main")
+    LOGGER = settings()
+
+    @classmethod
+    def setUpClass(c):
+        CoreNode.setUpClass.__func__(c)
+        with open(os.path.join(c.dir, "rules.js"), "w", encoding="utf-8") as f:
+            f.write(RULES_JS)
+
+    tearDownClass = classmethod(CoreNode.tearDownClass.__func__)
+
+    def jobs(s, jobs):
+        with open(os.path.join(s.dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump(jobs, f)
+        r = subprocess.run(["node", os.path.join(s.dir, "rules.js"), os.path.join(s.dir, "core.js"), os.path.join(s.dir, "jobs.json")], capture_output=True, text=True, timeout=120)
+        s.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def fly(s, frames, cfg=None, **kw):
+        return s.jobs([dict(frames=[telib.build_frame(f).hex() for f in frames], cfg=cfg, **kw)])[0]
+
+    def first(s, r, level, word=""):
+        return next((t for t, _, lv, why in r["seen"] if lv == level and any(word in w for w in why)), None)
+
+    def levels(s, r):
+        return {lv for _, _, lv, _ in r["seen"]}
+
+    # ---- the judgement
+    def test_good_flights_are_nominal(s):
+        cases = [(s.DUAL, {}), (settings(p0="drogue"), dict(main=0, dual=False)), (s.LOGGER, dict(drogue=0, main=0, dual=False)),
+                 (settings(p0="drogue", p1="main", p2="backup:drogue"), dict(backup=P2)),                      # B24: a back-up is normal
+                 (settings(p1="free"), dict(drogue=0, main=0, dual=False)), (settings(p2="drogue", p3="main"), dict(drogue=P2, main=P3))]
+        for cfg, kw in cases:
+            for hz in (1, 5, 10):
+                r = s.fly(flight(hz=hz, **kw), cfg)
+                s.assertEqual(s.levels(r), {"NOMINAL"}, (kw, hz, [x for x in r["seen"] if x[2] != "NOMINAL"][:3]))
+                s.assertEqual([p["status"] for p in r["phases"]], ["done"] * len(r["phases"]), kw)
+
+    def test_no_drogue(s):
+        r = s.fly(flight(drogue_fires=False, main_fires=False), s.DUAL)
+        s.assertAlmostEqual(s.first(r, "PROBLEM", "drogue has NOT fired") - r["steps"]["apogee"]["t"], 2.2, delta=.21)
+        s.assertEqual(r["end"]["level"], "PROBLEM")                          # still there after the landing
+        s.assertEqual({p["key"]: p["status"] for p in r["phases"]}["drogue"], "missing")
+
+    def test_a_drogue_that_waits_is_not_late(s):                            # apogee_delay_s and apogee_lock_s
+        cfg = settings(p0="drogue", p1="main")
+        cfg["flight"]["apogee_delay_s"] = 5
+        s.assertIsNone(s.first(s.fly(flight(delay=5), cfg), "PROBLEM"))
+        s.assertIsNotNone(s.first(s.fly(flight(delay=5), s.DUAL), "PROBLEM", "drogue has NOT fired"))
+        cfg = settings(p0="drogue", p1="main")
+        cfg["flight"]["apogee_lock_s"] = 20
+        r = s.fly(flight(drogue_fires=False), cfg)
+        s.assertAlmostEqual(s.first(r, "PROBLEM", "drogue has NOT") - r["steps"]["launch"]["t"], 22.2, delta=.21)
+
+    def test_no_main(s):
+        r = s.fly(flight(main_fires=False), s.DUAL)
+        low = next(x.tboot_ms for x in flight(main_fires=False) if x.state == gslib.DROGUE and x.height_dm < 1500) / 1000 - 10
+        s.assertAlmostEqual(s.first(r, "PROBLEM", "main has NOT fired") - low, 3.2, delta=.41)
+        s.assertEqual({p["key"]: p["status"] for p in r["phases"]}["main"], "missing")
+
+    def test_a_low_flight_gives_the_main_its_time(s):
+        r = s.fly(flight(accel=30, burn=1.2), s.DUAL)                        # the highest point is below the main altitude: 2 s after the drogue
+        s.assertLess(r["results"]["height"], 150)
+        s.assertIsNone(s.first(r, "PROBLEM"))
+
+    def test_descent_speeds(s):
+        for speeds, cls, level, word in (((18., 12.), "none", "CHECK", "Falling fast"), ((18., 16.), "none", "PROBLEM", "much too fast"), ((18., 2.), "none", "CHECK", "slowly"),
+                                         ((36., 6.), "none", "CHECK", "Falling fast"), ((12., 6.), "high", "CHECK", "slowly"), ((18., 7.5), "low", "CHECK", "Falling fast"), ((18., 7.5), "high", None, "")):
+            r = s.fly(flight(speeds=speeds), s.DUAL, cls=cls)
+            if level: s.assertIsNotNone(s.first(r, level, word), speeds)
+            else: s.assertEqual(s.levels(r), {"NOMINAL"}, r["seen"][-1])
+        r = s.fly(flight(drogue=0, main=0, dual=False, chute=False), s.LOGGER)  # the motor did not eject
+        s.assertAlmostEqual(s.first(r, "PROBLEM", "much too fast") - r["steps"]["apogee"]["t"], 5.1, delta=.21)
+
+    def test_flags_tilt_and_restart(s):
+        def change(f, **kw):
+            for x in f:
+                for k, v in kw.items(): setattr(x, k, v)
+            return f
+        good = flight()
+        for flag, level in ((telib.FLAG_SENSOR_FAULT, "PROBLEM"), (telib.FLAG_STORAGE_FAULT, "CHECK"), (telib.FLAG_CONFIG_WARNING, "CHECK"), (telib.FLAG_USB_POWER, "NOMINAL")):
+            s.assertEqual(s.fly(change(flight(), flags=1 | flag), s.DUAL)["end"]["level"], level)
+        for part, level in (((gslib.LAUNCH, gslib.ASCENT), {"NOMINAL", "CHECK"}), ((gslib.DROGUE,), {"NOMINAL"})):
+            fs = flight()
+            change([f for f in fs if f.state in part], tilt_deg=45)
+            s.assertEqual(s.levels(s.fly(fs, s.DUAL)), level)
+        top = max(f.vz_dm_s for f in good)                                    # every rocket tips over near the highest point
+        s.assertEqual(s.levels(s.fly([change([f], tilt_deg=80)[0] if f.state == gslib.ASCENT and f.vz_dm_s < .35 * top else f for f in flight()], s.DUAL)), {"NOMINAL"})
+        fs = flight()
+        cut = next(i for i, f in enumerate(fs) if f.state == gslib.DROGUE) + 20
+        for i, f in enumerate(fs[cut:]): f.seq, f.tboot_ms = i, 700 + i * 200
+        r = s.fly(fs, s.DUAL)
+        s.assertIn("The craft restarted in flight.", r["end"]["reasons"])
+        s.assertGreater(r["steps"]["landed"]["t"], r["steps"]["main"]["t"])
+
+    def test_lost_packets(s):
+        fs = flight()
+        s.assertEqual(s.levels(s.fly([f for i, f in enumerate(fs) if i % 6], s.DUAL)), {"NOMINAL"})        # 17 %
+        s.assertIsNotNone(s.first(s.fly([f for i, f in enumerate(fs) if i % 4], s.DUAL), "CHECK", "packets lost"))  # 25 %
+
+    def test_age(s):                                                        # NO DATA above 10 s, with what was known before
+        fs = flight()[:60]
+        s.assertEqual(s.fly([], s.DUAL)["end"]["level"], "NO DATA")
+        for age, level in ((2.9, "NOMINAL"), (3.1, "CHECK"), (10, "CHECK"), (10.1, "NO DATA")):
+            s.assertEqual(s.fly(fs, s.DUAL, age=age)["end"]["level"], level, age)
+        s.assertEqual(s.fly(fs, s.DUAL, age=11)["end"]["last"]["level"], "NOMINAL")
+        s.assertEqual(s.fly(fs, s.DUAL, mixed=True)["end"]["level"], "CHECK")
+
+    def test_unknown_settings(s):
+        r = s.fly(flight(), None)
+        s.assertEqual(s.levels(r), {"CHECK"})
+        s.assertIsNotNone(r["steps"]["drogue"])                              # the events in the frames say it as well
+        s.assertIsNotNone(r["steps"]["main"])
+        r = s.fly(flight(drogue=0, main=0, dual=False, chute=False), None)
+        s.assertIsNotNone(s.first(r, "PROBLEM", "much too fast"))
+
+    def test_times(s):
+        fs = flight()
+        r = s.fly(fs, s.DUAL)
+        s.assertAlmostEqual(r["steps"]["burnout"]["t"] - r["steps"]["launch"]["t"], 2, delta=.3)
+        s.assertEqual([k for k, v in r["steps"].items() if v["est"]], ["burnout"])
+        a = next(i for i, f in enumerate(fs) if f.state == gslib.DROGUE)
+        r = s.fly(fs[:a - 10] + fs[a + 10:], s.DUAL)                          # the highest point fell in a hole
+        s.assertTrue(r["steps"]["apogee"]["est"] and r["steps"]["drogue"]["est"] and not r["steps"]["main"]["est"])
+        r = s.fly(fs[a + 20:], s.DUAL)                                       # joined during the descent
+        s.assertTrue(r["steps"]["launch"]["est"])
+        r = s.fly(fs[:a - 10] + fs[-10:], s.DUAL)                             # and nothing of the descent at all
+        s.assertEqual({p["key"]: p["status"] for p in r["phases"]}["apogee"], "unseen")
+
+    def test_results(s):
+        fs = flight()
+        r = s.fly(fs, s.DUAL)["results"]
+        s.assertEqual((r["height"], r["speed"], r["lost"]), (max(f.height_dm for f in fs) / 10, max(f.vz_dm_s for f in fs) / 10, 0))
+        for k, v in (("drogueSpeed", 18), ("mainSpeed", 6), ("landingSpeed", 6), ("accel", 69.8)): s.assertAlmostEqual(r[k], v, delta=.1, msg=k)
+        fs = flight(accel=140, burn=4)
+        s.assertTrue(s.fly(fs, s.DUAL)["results"]["above"])                  # the frame ends at 3276.7 m
+        s.assertIsNone(s.fly(flight()[:-60], s.DUAL)["results"]["landingSpeed"])
+
+    # ---- the 34 real logs
+    def test_real_logs(s):
+        import flightlib, test_flights
+        frames = []
+        class Recorder(flightlib.Flight):
+            def __init__(f, *a): super().__init__(*a); f.n = 0
+            def step(f, t, p, a, g=(0, 0, 0), flags=flightlib.ALL):
+                e = super().step(t, p, a, g, flags); f.n += 1
+                if f.n % 20 == 0:
+                    x = f.get(); st = int(x["state"])
+                    frames.append(telib.Frame(seq=len(frames) & 0xFFFF, tboot_ms=round(t * 1000), state=st, flags=1 if 1 <= st <= 6 else 0, batt_mv=3900, tilt_deg=min(255, round(x["tilt"])),
+                                              height_dm=max(-32768, min(32767, round(x["h"] * 10))), vz_dm_s=0 if st <= 1 else round(x["v"] * 10), accel_dm_s2=round(10 * math.sqrt(sum(q * q for q in a)))))
+                return e
+        real = test_flights.Flight
+        s.addCleanup(setattr, test_flights, "Flight", real)
+        test_flights.Flight = Recorder
+        jobs, heights = [], []
+        for f in json.load(gzip.open(test_flights.DATA)):
+            frames.clear(); test_flights.replay(f); heights.append((f["name"], f["height"]))
+            jobs.append(dict(frames=[telib.build_frame(x).hex() for x in frames], cfg=s.LOGGER))
+        out, tilted = s.jobs(jobs), 0
+        s.assertEqual(len(out), 34)
+        for r, (name, height) in zip(out, heights):
+            before = [x for x in r["seen"] if x[1] < gslib.DESCENT]
+            s.assertNotIn("PROBLEM", {x[2] for x in before}, name)            # nothing goes wrong before the highest point
+            s.assertNotIn("NO DATA", s.levels(r), name)
+            tilted += "CHECK" in {x[2] for x in before}
+            s.assertTrue(r["results"]["above"] if height > 3277 else abs(r["results"]["height"] - height) < 25, (name, height, r["results"]))
+            s.assertLess(r["steps"]["launch"]["t"], r["steps"]["burnout"]["t"], name); s.assertLess(r["steps"]["burnout"]["t"], r["steps"]["apogee"]["t"], name)
+        s.assertLessEqual(tilted, 8)                                         # 29 when the last seconds before the highest point count too
+
+    # ---- TEL-18
+    def test_charges(s):
+        status = lambda r: [c["status"] for c in r["charges"]]
+        cfg = settings(p0="drogue", p1="main", p2="backup:main")
+        s.assertEqual(status(s.fly(flight(), s.DUAL)), ["fired", "fired", "none", "none"])
+        s.assertEqual(status(s.fly(flight(), cfg)), ["fired", "fired", "live", "none"])
+        s.assertEqual(status(s.fly(flight(drogue_fires=False, main_fires=False), s.DUAL)), ["live", "live", "none", "none"])
+        s.assertEqual(status(s.fly([], s.DUAL)), ["live", "live", "none", "none"])
+        s.assertEqual(status(s.fly([], None)), ["live"] * 4)
+        s.assertEqual(status(s.fly(flight(), None)), ["fired", "fired", "live", "live"])                    # the bits of the channels need no settings
+        fs = flight()
+        fire = next(i for i, f in enumerate(fs) if f.channels & P1)
+        s.assertEqual(status(s.fly(fs[:fire], s.DUAL)), ["fired", "live", "none", "none"])                  # the radio stopped before the main
+        landed = [f for f in fs if f.state == gslib.LANDED]                    # joined after the landing: the channels are cleared, the events stay
+        s.assertEqual({f.channels for f in landed}, {0})
+        s.assertEqual(status(s.fly(landed, s.DUAL)), ["fired", "fired", "none", "none"])
+        s.assertEqual(status(s.fly(landed, settings(p0="drogue", p1="main", p2="drogue"))), ["live", "fired", "live", "none"])   # which of the two?
+        s.assertEqual(status(s.fly(landed, None)), ["live"] * 4)
+        again = flight(seq=5000, boot=500000)[:10]                           # armed again: new charges
+        s.assertEqual(status(s.fly(fs + again, s.DUAL)), ["live", "live", "none", "none"])
+
+    # ---- TEL-17: each reason apart
+    def test_go_list(s):
+        st = dict(ready=True, problems="", battery_mv=3950, usb_powered=False, free_kb=1936, slow_only=False, config_needs_review=False, restart_needed=False, config_warnings="", telemetry_problem="")
+        good = dict(status=st, tilt=3, telemetry=dict(enabled=True, hz=5, channel=1), unsaved=False, dongle=dict(channel=1), recording="file")
+        cases = [({}, {}, []), (dict(ready=False, problems="barometer not working"), {}, ["craft"]), ({}, dict(tilt=20.5), ["tilt"]), ({}, dict(tilt=None), ["tilt"]),
+                 (dict(battery_mv=3400), {}, ["battery"]), (dict(battery_mv=-1), {}, ["battery"]), (dict(usb_powered=True, battery_mv=4550), {}, ["battery"]),
+                 (dict(free_kb=100), {}, ["memory"]), (dict(slow_only=True), {}, ["memory"]), (dict(restart_needed=True), {}, ["settings"]), (dict(config_needs_review=True), {}, ["settings"]),
+                 (dict(config_warnings="x"), {}, ["settings"]), ({}, dict(unsaved=True), ["settings"]), ({}, dict(telemetry=dict(enabled=False, hz=5)), ["telemetry"]),
+                 (dict(telemetry_problem="wrong channel"), {}, ["telemetry"]), ({}, dict(dongle=False), ["dongle"]), ({}, dict(dongle=None), ["dongle"]), ({}, dict(dongle=dict(channel=6)), ["dongle"]), ({}, dict(dongle={}), []), ({}, dict(recording=""), ["recording"]),
+                 ({}, dict(recording="memory"), ["recording"]), ({}, dict(recording="error"), ["recording"]), (dict(free_kb=1000, problems="less than 1.2 MB free"), {}, [])]
+        for (a, b, want), got in zip(cases, s.jobs([dict(go={**good, "status": {**st, **a}, **b}) for a, b, _ in cases])):
+            s.assertEqual([x["key"] for x in got if x["level"] == "no"], want, (a, b))
+            s.assertTrue(all(x["text"] for x in got))
+        got = s.jobs([dict(go={**good, "status": None})])[0]
+        s.assertEqual([x["key"] for x in got if x["level"] != "no"], ["dongle", "recording"])
+
+    def test_radio_proof(s):
+        good = dict(same=True, recent=15, frameArmed=True, dongle=True, telemetryOff=False)
+        for change, ok in (({}, True), (dict(same=False), False), (dict(same=None), False), (dict(recent=0), False), (dict(recent=2), False), (dict(frameArmed=False), False), (dict(recent=0, dongle=False), False)):
+            s.assertEqual(s.jobs([dict(radio={**good, **change})])[0]["ok"], ok, change)
+
+    def test_summary(s):
+        cfg = settings(p0="drogue", p1="main", p2="backup:drogue", s0="free")
+        cfg["act"]["s0"].update(trigger="landing", delay_s=2)
+        s.assertEqual(s.jobs([dict(summary=cfg)])[0], ["P0 drogue at apogee", "P1 main at 150 m", "P2 back-up, 1 s after the drogue", "S0 free action after landing, 2 s later"])
+        s.assertEqual(s.jobs([dict(summary=s.LOGGER)])[0], [])
 
 
 if __name__ == "__main__":
