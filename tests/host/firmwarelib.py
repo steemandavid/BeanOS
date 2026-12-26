@@ -8,7 +8,7 @@ def build():
     global _exe
     if _exe: return _exe
     local = os.path.exists(os.path.join(CJ, "cJSON.c")); exe = os.path.join(tempfile.mkdtemp(), "board"); inc = "bean_flight/include bean_flight bean_pyro/include bean_act/include bean_servo/include bean_context/include bean_battery/include".split()
-    src = "bean_flight/bean_flight bean_flight/flight_logic bean_flight/flight_log bean_pyro/bean_pyro bean_pyro/pyro_logic bean_act/act_logic bean_act/act_run bean_servo/bean_servo bean_servo/servo_logic".split()
+    src = "bean_flight/bean_flight bean_flight/attitude bean_flight/flight_logic bean_flight/flight_log bean_pyro/bean_pyro bean_pyro/pyro_logic bean_act/act_logic bean_act/act_run bean_servo/bean_servo bean_servo/servo_logic".split()
     subprocess.check_call(["gcc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-unused-variable", "-Wno-unused-const-variable", "-Wno-unused-function", "-Wno-old-style-declaration", "-Wno-missing-field-initializers", "-I" + os.path.join(HERE, "firmware", "stub"), "-I" + (CJ if local else "/usr/include/cjson"), *("-I" + os.path.join(C, i) for i in inc),
                            os.path.join(HERE, "firmware", "board.c"), *(os.path.join(C, s + ".c") for s in src), *([os.path.join(CJ, "cJSON.c")] if local else []), "-o", exe, "-lm", *([] if local else ["-lcjson"])])
     _exe = exe; return exe

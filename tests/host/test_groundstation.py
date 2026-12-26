@@ -68,8 +68,8 @@ class CoreNode(unittest.TestCase):
         return json.loads(r.stdout)
 
     def test_magic_byte(self):
-        self.assertEqual(self.js({"crc": [], "frames": [], "lines": []})["magic"], 0xA1)
-        self.assertEqual(telib.magic_version_byte(), 0xA1)
+        self.assertEqual(self.js({"crc": [], "frames": [], "lines": []})["magic"], 0xA2)
+        self.assertEqual(telib.magic_version_byte(), 0xA2)
 
     def test_crc_check_vectors(self):                                                    # CRC-16/CCITT-FALSE
         out = self.js({"crc": [(b"123456789").hex(), "", (b"\x00" * 8).hex()], "frames": [], "lines": []})
@@ -117,40 +117,44 @@ class CoreNode(unittest.TestCase):
                 b = bytearray(raw)
                 b[i] ^= bit
                 bad.append(bytes(b).hex())
-        bad += [raw[:-1].hex(), (raw + b"\x00").hex(), "00" * telib.FRAME_LEN]                   # truncated, extended, all zero
+        bad += [raw[:-1].hex(), (raw + b"\x00").hex(), "00" * telib.FRAME_LEN, telib.build_frame_v1(telib.Frame())[:-1].hex()]                   # truncated, extended, all zero
         out = self.js({"crc": [], "frames": bad, "lines": []})
         for got in out["frames"]:
             self.assertFalse(got["valid"])
             self.assertIsNone(got["decoded"])
 
     def test_dongle_line_format(self):
-        # the dongle prints: T <sender mac 12 hex> <payload 42 hex> <crc 4 hex>, and '# ...' info lines
+        self.dongle_line(telib.build_frame_v1)
+        self.dongle_line(telib.build_frame)
+
+    def dongle_line(self, build):
+        # the dongle prints: T <sender mac 12 hex> <payload 54 hex> <crc 4 hex>, and '# ...' info lines
         mac = "D0CF1309B5C0"
-        raw = telib.build_frame(telib.Frame(seq=0x0001, tboot_ms=1500, state=1, flags=0x01, batt_mv=3950,
+        raw = build(telib.Frame(seq=0x0001, tboot_ms=1500, state=1, flags=0x01, batt_mv=3950,
                                             height_dm=42, vz_dm_s=-7, accel_dm_s2=980, tilt_deg=3, channels=0x01, events=0x0001))
-        crc = raw[21] | (raw[22] << 8)                                                          # the frame's own CRC, little-endian value
-        good = f"T {mac} {raw[:21].hex()} {crc:04x}"
-        broken_crc = f"T {mac} {raw[:21].hex()} {(crc ^ 1):04x}"
+        crc = raw[-2] | (raw[-1] << 8)                                                          # the frame's own CRC, little-endian value
+        good = f"T {mac} {raw[:-2].hex()} {crc:04x}"
+        broken_crc = f"T {mac} {raw[:-2].hex()} {(crc ^ 1):04x}"
         lines = [
             good,
             good + "\r",                                                                                   # a stray carriage return
             broken_crc,
-            f"T {mac.lower()} {raw[:21].hex()} {crc:04x}",                                                    # lower-case mac
+            f"T {mac.lower()} {raw[:-2].hex()} {crc:04x}",                                                    # lower-case mac
             "# dongle says hello",
             "#",
             "",
             "T " + mac,                                                                                         # too few fields
-            f"T {mac} {raw[:21].hex()} {crc:04x} extra",                                                          # too many fields
-            f"T {mac[:-1]} {raw[:21].hex()} {crc:04x}",                                                               # short mac
-            f"T {mac} {raw[:20].hex()} {crc:04x}",                                                                        # short payload
-            f"T {mac} {raw[:21].hex()} {crc:08x}",                                                                        # long CRC field
+            f"T {mac} {raw[:-2].hex()} {crc:04x} extra",                                                          # too many fields
+            f"T {mac[:-1]} {raw[:-2].hex()} {crc:04x}",                                                               # short mac
+            f"T {mac} {raw[:-3].hex()} {crc:04x}",                                                                        # short payload
+            f"T {mac} {raw[:-2].hex()} {crc:08x}",                                                                        # long CRC field
             "X not a telemetry line",
-            "T " + mac + " " + raw[:21].hex() + " " + "zzzz",                                                          # non-hex CRC
+            "T " + mac + " " + raw[:-2].hex() + " " + "zzzz",                                                          # non-hex CRC
         ]
         out = self.js({"crc": [], "frames": [], "lines": lines})["lines"]
         self.assertEqual(out[0]["kind"], "frame")
         self.assertEqual(out[0]["mac"], "D0:CF:13:09:B5:C0")
-        self.assertEqual(bytes(out[0]["bytes"]), raw)                                                                 # the full 23-byte frame is rebuilt
+        self.assertEqual(bytes(out[0]["bytes"]), raw)                                                                 # the full frame is rebuilt
         self.assertEqual(out[1]["kind"], "frame")
         self.assertEqual(out[2]["kind"], "bad")
         self.assertEqual(out[2]["why"], "CRC mismatch")
@@ -174,7 +178,7 @@ class CoreNode(unittest.TestCase):
                             "accel_dm_s2": f.accel_dm_s2, "tilt_deg": f.tilt_deg, "channels": f.channels, "events": 0})
         csv = self.js({"crc": [], "frames": [], "lines": [], "csv": decoded})["csv"]
         rows = csv.strip().split("\n")
-        self.assertEqual(rows[0], "seq,tboot_ms,t_s,state,flags,battery_mv,height_m,vz_ms,accel_ms2,tilt_deg,channels,events")
+        self.assertEqual(rows[0], "seq,tboot_ms,t_s,state,flags,battery_mv,height_m,vz_ms,accel_ms2,tilt_deg,channels,events,turn_w,turn_x,turn_y,turn_z")
         self.assertEqual(len(rows), 6)
         self.assertEqual(rows[1].split(",")[0], "0")
         self.assertEqual(rows[5].split(",")[0], "4")
@@ -275,9 +279,9 @@ class PagePlaywright(unittest.TestCase):
         s.p.goto("file://" + PAGE)
         s.record_file()
         s.feed(s.level(10))
-        s.p.wait_for_function("disk.data.length === 230", timeout=8000)
+        s.p.wait_for_function("disk.data.length === 290", timeout=8000)
         s.feed(s.level(5, start=10, boot=3000))
-        s.p.wait_for_function("disk.data.length === 345", timeout=8000)
+        s.p.wait_for_function("disk.data.length === 435", timeout=8000)
         want = b"".join(telib.build_frame(f) for f in s.level(10) + s.level(5, start=10, boot=3000))
         s.assertEqual(bytes(s.p.evaluate("disk.data")), want)
 
@@ -288,11 +292,11 @@ class PagePlaywright(unittest.TestCase):
         s.feed(s.level(10))
         s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('NOT SAVED')", timeout=8000)
         s.p.evaluate("disk.fail = false")
-        s.p.evaluate("feedText('T D0CF1309B5C0 ' + '00'.repeat(21) + ' 0000\\n')")
+        s.p.evaluate("feedText('T D0CF1309B5C0 ' + '00'.repeat(27) + ' 0000\\n')")
         s.p.click("#b-rec")                                                  # the launch closed the panel
         s.p.click("#rec-stop")
         s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('Recorded 10')")
-        s.assertEqual(s.p.evaluate("[disk.data.length, recBad]"), [230, 1])
+        s.assertEqual(s.p.evaluate("[disk.data.length, recBad]"), [290, 1])
         s.feed(s.level(5, start=10, boot=3000))                             # after the stop nothing is recorded
         s.assertEqual(s.p.evaluate("memLog.length"), 10)
 
@@ -332,6 +336,7 @@ class PageAndCraft(unittest.TestCase):
     tearDownClass = classmethod(PagePlaywright.tearDownClass.__func__)
     tearDown = PagePlaywright.tearDown
     feed = PagePlaywright.feed
+    level = staticmethod(PagePlaywright.level)
 
     def setUp(s):
         import fake_device
@@ -741,7 +746,7 @@ class PageAndCraft(unittest.TestCase):
         s.p.wait_for_function("shown.nose[2] > 0.99")
         s.dev.silent = True                                                  # and the radio takes over: only the tilt, from the frame
         s.dev.state = "ASCENT"
-        fs = flight(boot=s.boot())[:60]
+        fs = flight(boot=s.boot())[:35]                                      # still climbing
         for x in fs:
             x.tilt_deg = 30
         s.feed(fs)
@@ -751,6 +756,46 @@ class PageAndCraft(unittest.TestCase):
         s.assertGreater(nose()[0], 0)
         s.p.evaluate("lastGoodAt -= 60000")
         s.p.wait_for_function("shown.old && document.querySelector('#attitude-note').textContent.includes('OLD')")
+
+    def test_the_rocket_turns_by_radio(s):                                  # TEL-22, frame version 2
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-flight")
+        fs = flight()
+        half = math.sqrt(.5)
+        falling = next(i for i, x in enumerate(fs) if x.state == gslib.DROGUE)
+        for x in fs:                                                         # after the highest point it hangs to the left
+            x.flags |= telib.FLAG_ATTITUDE
+            x.turn = telib.pack_turn([1, 0, 0, 0] if x.state <= gslib.ASCENT else [half, 0, -half, 0])
+            x.tilt_deg = 0 if x.state <= gslib.ASCENT else 90
+        s.feed(fs[:falling - 1])
+        s.p.wait_for_function("shown && !shown.old && shown.nose[2] > .999")
+        s.feed(fs[falling - 1:falling + 10])
+        s.p.wait_for_function("shown.nose[0] < -.999")
+        s.assertIn("by radio", s.p.locator("#attitude-note").inner_text())
+        s.assertEqual(s.p.locator("#v-tilt").inner_text(), "90°")
+        s.p.evaluate("lastGoodAt -= 60000")
+        s.p.wait_for_function("shown.old")
+
+    def test_an_older_craft_does_not_know_the_tilt_in_the_descent(s):
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-flight")
+        fs = flight()
+        falling = next(i for i, x in enumerate(fs) if x.state == gslib.DROGUE)
+        lines = lambda part: "".join(f"T D0CF1309B5C0 {r[:21].hex()} {r[21] | r[22] << 8:04x}\n" for r in map(telib.build_frame_v1, part))
+        s.p.evaluate("(t) => feedText(t)", lines(fs[:falling]))
+        s.p.wait_for_function("document.querySelector('#v-tilt').textContent === '5°'")
+        s.p.evaluate("(t) => feedText(t)", lines(fs[falling:falling + 5]))
+        s.p.wait_for_function("document.querySelector('#v-tilt').textContent === '–' && shown.old")
+        s.assertIn("Not measured", s.p.locator("#attitude-note").inner_text())
+        s.p.hover("#chart-t")
+
+    def test_a_recording_with_both_versions_and_damage(s):
+        s.p.goto("file://" + PAGE)
+        fs = s.level(30)
+        data = b"".join(map(telib.build_frame_v1, fs[:10])) + b"\x00\xa2\x07" + b"".join(map(telib.build_frame, fs[10:20])) + telib.build_frame(fs[20])[:11] + b"".join(map(telib.build_frame, fs[21:]))
+        s.p.set_input_files("#rec-file", dict(name="both.bin", mimeType="application/octet-stream", buffer=data))
+        s.p.wait_for_function("view !== live")
+        s.assertEqual(s.p.evaluate("[view.recv.ok, view.recv.badcrc, view.recv.lost]"), [29, 2, 1])
 
     def every_tab_fits(s):
         with open(os.path.join(os.path.dirname(PAGE), "..", "components", "bean_flight", "bean_flight.c"), encoding="utf-8") as f:
@@ -903,7 +948,7 @@ class PageFlight(unittest.TestCase):
         s.p.evaluate("startRecording()")
         s.p.wait_for_function("recording")
         s.feed(fs[100:150])
-        s.p.wait_for_function("disk.data.length === 150 * 23", timeout=8000)
+        s.p.wait_for_function("disk.data.length === 150 * 29", timeout=8000)
 
     def test_a_reference_and_an_expected_height(s):
         with tempfile.NamedTemporaryFile(suffix=".bin") as f:

@@ -6,6 +6,7 @@
 // here may reorder or resize a field without a frame version bump (magic byte).
 
 #include "tel_logic.h"
+#include <math.h>
 #include <string.h>
 
 uint8_t tel_magic_version_byte(void)
@@ -64,20 +65,32 @@ size_t tel_build_frame(const tel_frame_t *in, uint8_t out[TEL_FRAME_LEN])
     *p++ = in->channels;
     put_u16(p, in->events);
     p += 2;
-    // p now points at the CRC slot: 21 payload bytes before it
+    for (int i = 0; i < 3; i++, p += 2)
+        put_u16(p, (uint16_t)in->turn[i]);
+    // p now points at the CRC slot: 27 payload bytes before it
     put_u16(p, tel_crc16(out, TEL_FRAME_LEN - 2));
     return TEL_FRAME_LEN;
 }
 
 bool tel_frame_valid(const uint8_t *bytes, size_t len)
 {
-    if (len != TEL_FRAME_LEN)
+    if (len != TEL_FRAME_LEN && len != TEL_FRAME_LEN_V1)
         return false;
-    if (bytes[0] != tel_magic_version_byte())
+    if (bytes[0] != (len == TEL_FRAME_LEN ? tel_magic_version_byte() : 0xA1u))
         return false;
-    uint16_t want = (uint16_t)bytes[TEL_FRAME_LEN - 2] | ((uint16_t)bytes[TEL_FRAME_LEN - 1] << 8);
-    return tel_crc16(bytes, TEL_FRAME_LEN - 2) == want;
+    uint16_t want = (uint16_t)bytes[len - 2] | ((uint16_t)bytes[len - 1] << 8);
+    return tel_crc16(bytes, len - 2) == want;
 }
+
+void tel_pack_turn(const float q[4], int16_t turn[3])
+{
+    for (int i = 0; i < 3; i++)
+    {
+        float v = q[0] < 0.0f ? -q[i + 1] : q[i + 1];
+        turn[i] = isfinite(v) ? (int16_t)lroundf(fmaxf(-1.0f, fminf(1.0f, v)) * 32767.0f) : 0;
+    }
+}
+
 static int tel_hex_nibble(char c)
 {
     if (c >= '0' && c <= '9')

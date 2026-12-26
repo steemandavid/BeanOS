@@ -22,19 +22,21 @@ extern "C"
 {
 #endif
 
-#define TEL_FRAME_VERSION 1
+    // Version 2 (TEL-22): the same fields, and the orientation in front of the CRC
+#define TEL_FRAME_VERSION 2
 
     // magic + version byte: version in the low 5 bits, fixed 0xA0 marker on top, so
-    // version 1 gives 0xA1. A frame that does not start with this byte is not ours.
+    // version 2 gives 0xA2. A frame that does not start with this byte is not ours.
     uint8_t tel_magic_version_byte(void);
 
-    // vlaggen bits (bits 0..5 used, 6..7 reserved for later)
+    // vlaggen bits (bits 0..6 used, 7 reserved for later)
 #define TEL_FLAG_ARMED          0x01u
 #define TEL_FLAG_USB_POWER      0x02u
 #define TEL_FLAG_CHARGING       0x04u
 #define TEL_FLAG_SENSOR_FAULT   0x08u
 #define TEL_FLAG_STORAGE_FAULT  0x10u
 #define TEL_FLAG_CONFIG_WARNING 0x20u
+#define TEL_FLAG_ATTITUDE       0x40u // the orientation in this frame is known; without it, turn is zero
 
     // kanalen bits: P0..P3 fired in bits 0..3, S0/S1 moved in bits 4..5, 6..7 reserved
 #define TEL_CH_P0_FIRED 0x01u
@@ -95,11 +97,17 @@ extern "C"
         uint8_t tilt_deg; // degrees from vertical
         uint8_t channels; // TEL_CH_* bits
         uint16_t events; // TEL_EVENT_* bits
+        int16_t turn[3]; // orientation of the rocket, from tel_pack_turn()
     } tel_frame_t;
 
-    // Frame length in bytes: magic+version, eleven fields, CRC. Fixed, so the dongle
+    // x, y and z of the orientation (rocket to world, w x y z) in steps of 1/32767. q and -q are the same turn, so the
+    // sign is chosen with w >= 0 and the receiver calculates w = sqrt(1 - x2 - y2 - z2)
+    void tel_pack_turn(const float q[4], int16_t turn[3]);
+
+    // Frame length in bytes: magic+version, twelve fields, CRC. Fixed, so the dongle
     // and the ground station can check the length before the CRC.
-#define TEL_FRAME_LEN 23
+#define TEL_FRAME_LEN    29
+#define TEL_FRAME_LEN_V1 23 // up to firmware 696d8d8, without the orientation. The dongle still passes these on
 
     // CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, no final xor)
     // over len bytes. Same function on device, dongle and ground station.
@@ -110,7 +118,7 @@ extern "C"
     // every input is taken as-is, the CRC makes a broken frame recognisable.
     size_t tel_build_frame(const tel_frame_t *in, uint8_t out[TEL_FRAME_LEN]);
 
-    // True when the bytes form a complete, well-formed frame with a matching CRC.
+    // True when the bytes form a complete, well-formed frame of version 1 or 2 with a matching CRC.
     // The ground station uses this to throw away noise from the serial port.
     bool tel_frame_valid(const uint8_t *bytes, size_t len);
 

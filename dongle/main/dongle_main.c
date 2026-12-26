@@ -6,7 +6,7 @@
 // uses), applies the sender filter, and bridges every good frame to the laptop
 // as one line over USB-CDC:
 //
-//     T <sender mac 12 hex> <payload 42 hex> <crc 4 hex>
+//     T <sender mac 12 hex> <payload 54 hex, 42 for a version 1 frame> <crc 4 hex>
 //
 // payload = the first 21 frame bytes (magic .. gebeurtenissen), crc = the
 // frame's own CRC-16 field, so a bare serial monitor is enough to check a
@@ -87,6 +87,7 @@ typedef struct
 {
     uint8_t src[6];
     bool broadcast;
+    uint8_t len; // version 1 or 2, so the craft and the dongle can be updated one after the other
     uint8_t frame[TEL_FRAME_LEN];
 } received_t;
 
@@ -108,7 +109,7 @@ static void put_hex(char *p, const uint8_t *data, size_t len)
     *p = '\0';
 }
 
-// A frame line with its line end is 64 bytes, a whole USB packet. The laptop then waits for more, and the line only
+// A line of a version 1 frame is 64 bytes with its line end, a whole USB packet. The laptop then waits for more, and the line only
 // arrived together with the next one. fsync() also sends the empty packet that ends the transfer
 static void flush_line(void)
 {
@@ -118,7 +119,7 @@ static void flush_line(void)
 
 // One line per good frame, built in one buffer and written with one fwrite so
 // two tasks never interleave mid-line (print_task prints, 'stats' too).
-static void emit_line(const uint8_t *src, const uint8_t *frame)
+static void emit_line(const uint8_t *src, const uint8_t *frame, size_t len)
 {
     char buf[96];
     char *p = buf;
@@ -127,10 +128,10 @@ static void emit_line(const uint8_t *src, const uint8_t *frame)
     put_hex(p, src, 6);
     p += 12;
     *p++ = ' ';
-    put_hex(p, frame, 21); // payload: magic .. gebeurtenissen
-    p += 42;
+    put_hex(p, frame, len - 2); // everything before the CRC
+    p += 2 * (len - 2);
     *p++         = ' ';
-    uint16_t crc = (uint16_t)(frame[21] | (frame[22] << 8)); // the frame's own CRC, little-endian
+    uint16_t crc = (uint16_t)(frame[len - 2] | (frame[len - 1] << 8)); // the frame's own CRC, little-endian
     p += sprintf(p, "%04x\n", crc);
 
     if (out_mutex != NULL)
@@ -165,7 +166,7 @@ static void emit_mac(const char *what, const uint8_t *mac)
 
 static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
-    if (len != TEL_FRAME_LEN)
+    if (len != TEL_FRAME_LEN && len != TEL_FRAME_LEN_V1)
     {
         d.rx_badlen++;
         return;
@@ -177,7 +178,8 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
     }
     received_t r;
     memcpy(r.src, info->src_addr, sizeof(r.src));
-    memcpy(r.frame, data, sizeof(r.frame));
+    r.len = (uint8_t)len;
+    memcpy(r.frame, data, (size_t)len);
     r.broadcast = (info->des_addr[0] & 1) != 0;
     if (xQueueSend(frames, &r, 0) != pdTRUE)
         d.rx_dropped++;
@@ -229,7 +231,7 @@ static void handle_frame(const received_t *r)
     }
 
     d.rx_ok++;
-    emit_line(src, r->frame);
+    emit_line(src, r->frame, r->len);
 }
 
 static void print_task(void *arg)
@@ -338,7 +340,7 @@ static void print_help(void)
     emit_info("#   mac auto                      lock onto the first sender seen\n");
     emit_info("#   mac none                       accept any sender (default)\n");
     emit_info("#   stats                          rx counters and settings\n");
-    emit_info("# frames: T <mac12> <payload42> <crc4>, one line per good frame\n");
+    emit_info("# frames: T <mac12> <payload54> <crc4>, one line per good frame\n");
 }
 
 static void cmd_channel(const char *arg)

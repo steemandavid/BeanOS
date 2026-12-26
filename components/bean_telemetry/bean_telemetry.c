@@ -28,6 +28,7 @@
 
 #include "bean_telemetry.h"
 
+#include "attitude.h"
 #include "bean_bits.h"
 #include "bean_battery.h"
 #include "bean_context.h"
@@ -347,7 +348,15 @@ static void tick(void)
     float mag     = sqrtf(st.accel[0] * st.accel[0] + st.accel[1] * st.accel[1] + st.accel[2] * st.accel[2]);
     f.accel_dm_s2 = clamp_u16(mag * 10.0f);
     f.tilt_deg    = (uint8_t)clamp_u16(st.tilt_deg > 255.0f ? 255.0f : st.tilt_deg);
-    f.channels    = ch;
+    if (st.attitude_known)
+    {
+        f.flags |= TEL_FLAG_ATTITUDE;
+        tel_pack_turn(st.attitude, f.turn);
+        // The flight logic stops following the tilt at the highest point
+        if (state >= FLIGHT_STATE_DESCENT)
+            f.tilt_deg = (uint8_t)clamp_u16(attitude_tilt_deg(st.attitude));
+    }
+    f.channels = ch;
     f.events      = tel.latch;
 
     // Send window: frames flow while the window is open. A disarm closes it after a few more frames: nothing repeats

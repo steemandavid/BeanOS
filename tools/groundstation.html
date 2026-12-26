@@ -533,26 +533,47 @@ function bytesToHex(bytes) {
   return s;
 }
 
-// magic + version byte: 0xA0 marker, version in the low 5 bits (tel_logic.h).
-function magicVersionByte() { return 0xA0 | 1; }
+// magic + version byte: 0xA0 marker, version in the low 5 bits (tel_logic.h). Version 2 has the orientation (TEL-22);
+// version 1 is still read, for recordings and a craft with older firmware
+function magicVersionByte() { return 0xA0 | 2; }
+const FRAME_BYTES = { 0xA1: 23, 0xA2: 29 };
 
 // True when the bytes are a complete, well-formed V6 frame with a matching CRC.
 function frameValid(bytes) {
-  if (!bytes || bytes.length !== 23) return false;
-  if (bytes[0] !== magicVersionByte()) return false;
-  const want = bytes[21] | (bytes[22] << 8);
-  return crc16(bytes, 21) === want;
+  const n = bytes ? bytes.length : 0;
+  if (!n || FRAME_BYTES[bytes[0]] !== n) return false;
+  return crc16(bytes, n - 2) === (bytes[n - 2] | (bytes[n - 1] << 8));
+}
+
+// The frames of a recording, one after the other: [frame or null]. null: a damaged part, up to the next good frame
+function splitFrames(buf) {
+  const out = [];
+  for (let i = 0; i < buf.length;) {
+    const n = FRAME_BYTES[buf[i]], part = n && buf.slice(i, i + n);
+    if (part && frameValid(part)) { out.push(part); i += n; } else { if (out[out.length - 1] !== null) out.push(null); i++; }
+  }
+  return out;
+}
+
+// The orientation (rocket to world, w x y z) of a version 2 frame, null when the craft does not know it
+function frameTurn(b) {
+  if (b.length !== 29 || !(b[8] & 64)) return null;
+  const [x, y, z] = [21, 23, 25].map((i) => i16(le16(b, i)) / 32767);
+  return [Math.sqrt(Math.max(0, 1 - x * x - y * y - z * z)), x, y, z];
 }
 
 const le16 = (b, i) => b[i] | (b[i + 1] << 8);
 const le32 = (b, i) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
 const i16 = (v) => (v << 16) >> 16;
 
-// Decode one 23-byte frame. Null when it is not a valid frame (TEL-08: throw broken
+// Decode one frame. Null when it is not a valid frame (TEL-08: throw broken
 // frames away without looking further).
 function decodeFrame(bytes) {
   if (!frameValid(bytes)) return null;
+  const turn = frameTurn(bytes);
   return {
+    turn,
+    tilt_known: !!turn || bytes[7] <= 3, // without the orientation the craft stops following the tilt at the highest point
     seq: le16(bytes, 1),
     tboot_ms: le32(bytes, 3),
     state: bytes[7],
@@ -579,9 +600,9 @@ const CH_NAMES = [[1, 'P0 fired'], [2, 'P1 fired'], [4, 'P2 fired'], [8, 'P3 fir
 const namesOf = (bits, table) => table.filter(([bit]) => bits & bit).map(([, name]) => name);
 
 // One line of the dongle's USB output (dongle/README.md):
-//   T <sender mac 12 hex> <payload 42 hex> <crc 4 hex>     a telemetry frame
+//   T <sender mac 12 hex> <payload 54 hex> <crc 4 hex>     a telemetry frame (42 hex for version 1)
 //   # ...                                                    an info line from the dongle
-// The payload is the first 21 bytes of the frame; the crc field is the frame's own
+// The payload is the frame without its CRC; the crc field is the frame's own
 // CRC-16 over those bytes, so it is checked here too. Returns
 //   {kind:'frame', mac, bytes} | {kind:'info', text} | {kind:'bad', why}.
 function parseDongleLine(line) {
@@ -593,16 +614,16 @@ function parseDongleLine(line) {
   if (parts.length !== 3) return { kind: 'bad', why: 'wrong number of fields' };
   const [mac, payload, crc] = parts;
   if (mac.length !== 12 || !/^[0-9a-fA-F]{12}$/.test(mac)) return { kind: 'bad', why: 'bad sender address' };
-  if (payload.length !== 42) return { kind: 'bad', why: 'bad payload length' };
+  if (payload.length !== 42 && payload.length !== 54) return { kind: 'bad', why: 'bad payload length' };
   if (crc.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(crc)) return { kind: 'bad', why: 'bad CRC field' };
   const bytes = hexToBytes(payload);
   if (!bytes) return { kind: 'bad', why: 'bad payload hex' };
   const crcBytes = new Uint8Array(2);
   crcBytes[0] = parseInt(crc.substr(2, 2), 16); // the CRC field is the frame's own little-endian value
   crcBytes[1] = parseInt(crc.substr(0, 2), 16);
-  const frame = new Uint8Array(23);
+  const frame = new Uint8Array(bytes.length + 2);
   frame.set(bytes, 0);
-  frame.set(crcBytes, 21);
+  frame.set(crcBytes, bytes.length);
   if (!frameValid(frame)) return { kind: 'bad', why: 'CRC mismatch' };
   return { kind: 'frame', mac: mac.toUpperCase().match(/../g).join(':'), bytes: frame };
 }
@@ -614,11 +635,11 @@ function dongleSays(text) {
 }
 
 // The CSV rows of the decoded frames, B6: CSV at download.
-const CSV_HEADER = 'seq,tboot_ms,t_s,state,flags,battery_mv,height_m,vz_ms,accel_ms2,tilt_deg,channels,events';
+const CSV_HEADER = 'seq,tboot_ms,t_s,state,flags,battery_mv,height_m,vz_ms,accel_ms2,tilt_deg,channels,events,turn_w,turn_x,turn_y,turn_z';
 function csvRow(f) {
   return [f.seq, f.tboot_ms, f.t === undefined ? '' : f.t.toFixed(3), f.state, f.flags,
           f.batt_mv, (f.height_dm / 10).toFixed(1), (f.vz_dm_s / 10).toFixed(1),
-          (f.accel_dm_s2 / 10).toFixed(1), f.tilt_deg, f.channels, f.events].join(',');
+          (f.accel_dm_s2 / 10).toFixed(1), f.tilt_known === false ? '' : f.tilt_deg, f.channels, f.events, ...(f.turn || ['', '', '', '']).map((v) => (v === '' ? '' : v.toFixed(4)))].join(',');
 }
 function framesToCsv(frames) {
   return CSV_HEADER + '\n' + frames.map(csvRow).join('\n') + '\n';
@@ -1164,7 +1185,9 @@ function attitudeAdd(at, s) {
 }
 // Two directions in the world: where the nose points, and where the marked fin points
 const attitudePose = (at) => (at.q ? { nose: qrot(at.q, [at.sign, 0, 0]), side: qrot(at.q, [0, 1, 0]) } : null);
-// With only the tilt (the radio frame): drawn leaning to the right
+// The same from the orientation in a frame: the nose is the z axis of the rocket
+const turnPose = (q) => ({ nose: qrot(q, [0, 0, 1]), side: qrot(q, [1, 0, 0]) });
+// With only the tilt (a version 1 frame): drawn leaning to the right
 const tiltPose = (deg) => { const a = deg * Math.PI / 180, r = 0.6; return { nose: [Math.sin(a), 0, Math.cos(a)], side: [Math.cos(a) * Math.cos(r), -Math.sin(r), -Math.sin(a) * Math.cos(r)] }; };
 
 // What a file on the craft is
@@ -1176,7 +1199,7 @@ function sortLogs(files) {
 }
 
 if (typeof module !== 'undefined' && module.exports)
-  module.exports = { newAttitude, attitudeAdd, attitudePose, tiltPose, logKind, sortLogs, readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
+  module.exports = { newAttitude, attitudeAdd, attitudePose, turnPose, tiltPose, splitFrames, logKind, sortLogs, readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
                      parseDongleLine, framesToCsv, csvRow, CSV_HEADER, STATES, stateName,
                      EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf, planOf, planSummary, newTracker, trackerAdd, judge,
                      phaseSteps, charges, flightResults, goList, radioProof, sameClock, ROCKET_CLASSES, descentKind };
@@ -1277,7 +1300,6 @@ let view = live;            // what the Flight and Post-flight tabs show
 let reference = null;       // {name, points: [[seconds since the launch, height, speed]]}
 const macs = new Map();     // sender mac -> frame count
 let lockMac = null;         // TEL-08: locked sender address, null = accept all
-let versionWarned = false;
 let lastGoodAt = null;      // of the live frames, performance.now()
 let earlier = [];           // raw frames of a sender that was released: still in the binary download
 
@@ -1322,10 +1344,6 @@ function handleDongleLine(line) {
   // r.kind === 'frame'
   dongleInfo ??= {}; // only the dongle sends these
   const b = r.bytes;
-  if ((b[0] & 0x1F) !== 1 && !versionWarned) {
-    versionWarned = true;
-    $('serial-note').textContent = 'Warning: telemetry version ' + (b[0] & 0x1F) + ' is not version 1; the fields may not match this page.';
-  }
   const f = decodeFrame(b);
   if (lockMac && r.mac !== lockMac) {
     live.recv.filtered++;
@@ -1490,7 +1508,7 @@ function renderFlight() {
   const a = f ? f.accel_dm_s2 / 10 : 0;
   text('v-accel', f ? a.toFixed(0) + ' m/s²' : '–');
   $('v-accel').title = f ? (a / 9.80665).toFixed(1) + ' g' : '';
-  text('v-tilt', f ? f.tilt_deg + '°' : '–');
+  text('v-tilt', f && f.tilt_known ? f.tilt_deg + '°' : '–');
   text('v-batt', f ? battery(f.batt_mv, f.flags & 2) : '–');
   chips('chan-chips', f ? f.channels | (tr.steps.launch || tr.steps.landed ? tr.fired : 0) : 0, CH_NAMES, []);
   chips('flag-chips', f ? f.flags : 0, FLAG_NAMES, [8, 16, 32]);
@@ -1956,8 +1974,9 @@ function drawChart(canvas, o) {
     if (near) {
       g.strokeStyle = INK.strong; g.lineWidth = 1;
       g.beginPath(); g.moveTo(X(near.t), pad.t); g.lineTo(X(near.t), h - pad.b); g.stroke();
-      g.fillStyle = INK.line; g.beginPath(); g.arc(X(near.t), Y(o.pick(near)), 4, 0, 7); g.fill();
-      read = `:  ${o.pick(near).toFixed(1)} ${o.unit} at ${(near.t - o.zero).toFixed(1)} s`;
+      const v = o.pick(near); // NaN: not measured
+      if (!isNaN(v)) { g.fillStyle = INK.line; g.beginPath(); g.arc(X(near.t), Y(v), 4, 0, 7); g.fill(); }
+      read = `:  ${isNaN(v) ? '–' : v.toFixed(1)} ${o.unit} at ${(near.t - o.zero).toFixed(1)} s`;
     }
   }
   title(read);
@@ -1996,7 +2015,7 @@ function drawCharts() {
   drawChart($('chart-h'), heightChart(view, s));
   drawChart($('chart-v'), { ...s, marks, pick: (f) => f.vz_dm_s / 10, label: 'vertical speed (m/s)' + (areas.length ? ', grey: normal descent' : ''), unit: 'm/s', least: [-5, 5], areas, ref: refPoints(s.zero, 2, flown), axis: short, band: simFor(tr, s, 'v') });
   drawChart($('chart-a'), { ...s, marks, pick: (f) => f.accel_dm_s2 / 10, label: 'acceleration (m/s²), 9.8 at rest', unit: 'm/s²', least: [0, 20], band: simFor(tr, s, 'a') });
-  drawChart($('chart-t'), { ...s, marks, pick: (f) => f.tilt_deg, label: 'tilt (°)', unit: '°', least: [0, 30], axis: true, band: simFor(tr, s, 'tilt') });
+  drawChart($('chart-t'), { ...s, marks, pick: (f) => (f.tilt_known ? f.tilt_deg : NaN), label: 'tilt (°)' + (view.store.length && !lastFrame(view).tilt_known ? ', not measured after the highest point' : ''), unit: '°', least: [0, 30], axis: true, band: simFor(tr, s, 'tilt') });
 }
 function drawPost() {
   text('post-title', view === live ? 'The whole flight' : 'The whole flight (recorded, not live)');
@@ -2089,14 +2108,16 @@ function turnRocket() {
   drawRocket();
   if (shown !== wanted) { turning = true; requestAnimationFrame(turnRocket); }
 }
-// Which orientation is known now. On the ground over WiFi: all of it. In flight the acceleration does not show what is up,
-// and the radio frame holds only the tilt
+// Which orientation is known now. By radio the craft sends all of it (frame version 2). On the ground also over WiFi: there
+// this page calculates it. An older craft sends only the tilt, and only up to the highest point
 function renderAttitude() {
   const f = view.tr.prev, wifi = view === live && wsFresh() && sameCraft() !== false && !(f && liveAge() < wsAge() && f.state !== S.PRELAUNCH && f.state !== S.ARMED && f.state !== S.LANDED);
-  const pose = wifi && !IN_FLIGHT.includes(state) && state !== 'LAUNCH' ? attitudePose(attitude) : null, deg = pose || wifi ? tilt : f ? f.tilt_deg : null;
-  const old = !wifi && view === live && liveAge() > STALE_WARN_S;
-  wanted = { ...(pose || tiltPose(deg === null ? 0 : deg)), old: old || deg === null };
-  text('attitude-note', deg === null ? 'No data yet.' : `${Math.round(deg)}° from vertical${old ? ', OLD' : ''}. ` + (pose ? 'Turns with the craft, over WiFi. No compass: the direction can drift.' : 'Only the tilt is known, not to which side.'));
+  const radio = !!f && !!f.turn && (view !== live || liveAge() <= STALE_WARN_S || !wifi), lost = !radio && !wifi && !!f && !f.tilt_known;
+  const pose = radio ? turnPose(f.turn) : wifi && !IN_FLIGHT.includes(state) && state !== 'LAUNCH' ? attitudePose(attitude) : null;
+  const deg = radio ? f.tilt_deg : pose || wifi ? tilt : f && !lost ? f.tilt_deg : null;
+  const old = (radio || !wifi) && view === live && liveAge() > STALE_WARN_S;
+  wanted = { ...(pose || (lost && shown ? shown : tiltPose(deg === null ? 0 : deg))), old: old || deg === null };
+  text('attitude-note', lost ? 'Not measured now: the craft does not know its orientation.' : deg === null ? 'No data yet.' : `${Math.round(deg)}° from vertical${old ? ', OLD' : ''}. ` + (pose ? `Turns with the craft, ${radio ? 'by radio' : 'over WiFi'}. No compass: the direction can drift.` : 'Only the tilt is known, not to which side.'));
   $('rocket').setAttribute('aria-label', 'orientation of the rocket: ' + $('attitude-note').textContent);
   if (!turning) { turning = true; requestAnimationFrame(turnRocket); }
 }
@@ -2113,9 +2134,9 @@ $('expected').addEventListener('input', () => {
 });
 
 async function readRecording(file) {
-  const buf = new Uint8Array(await file.arrayBuffer()), n = Math.floor(buf.length / 23), v = newView(file.name);
-  for (let i = 0; i < n * 23; i += 23) addFrame(v, decodeFrame(buf.slice(i, i + 23)), 1);
-  return { v, n };
+  const parts = splitFrames(new Uint8Array(await file.arrayBuffer())), v = newView(file.name);
+  for (const b of parts) addFrame(v, b && decodeFrame(b), 1);
+  return { v, n: parts.length };
 }
 $('ref-pick').addEventListener('click', () => {
   if (!reference) { $('ref-file').click(); return; }
@@ -2339,7 +2360,7 @@ function saveFrames() {
     try {
       const writer = await recHandle.createWritable({ keepExistingData: true });
       try {
-        await writer.write({ type: 'write', position: from * 23, data: joined(memLog.slice(from, to)) });
+        await writer.write({ type: 'write', position: joined(memLog.slice(0, from)).length, data: joined(memLog.slice(from, to)) });
         await writer.close();
       } catch (e) {
         writer.abort().catch(() => {});
@@ -2357,8 +2378,9 @@ function saveFrames() {
 }
 
 function joined(raws) {
-  const all = new Uint8Array(raws.length * 23);
-  raws.forEach((raw, i) => all.set(raw, i * 23));
+  const all = new Uint8Array(raws.reduce((n, raw) => n + raw.length, 0));
+  let at = 0;
+  for (const raw of raws) { all.set(raw, at); at += raw.length; }
   return all;
 }
 

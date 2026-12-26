@@ -14,7 +14,7 @@ runs independently; the dongle only receives, checks and prints.
 One line per good frame:
 
 ```
-T <sender mac 12 hex> <payload 42 hex> <crc 4 hex>
+T <sender mac 12 hex> <payload 54 hex> <crc 4 hex>     (42 hex for a version 1 frame of older firmware)
 ```
 
 - sender mac: the craft's ESP-NOW source address (its Wi-Fi MAC), lowercase hex

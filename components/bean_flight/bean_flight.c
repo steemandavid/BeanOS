@@ -1,4 +1,5 @@
 #include "bean_flight.h"
+#include "attitude.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -1074,6 +1075,9 @@ static void flight_task(void *arg)
     uint64_t last = 0;
     uint8_t record[FLOG_MAX_RECORD];
 
+    static attitude_t attitude; // for the ground station; nothing in this task looks at it
+    attitude_init(&attitude, 32000 * gyro_lsb);
+
     flight_logic_init(&fl, &active.logic);
     if (interrupted)
     {
@@ -1297,9 +1301,20 @@ static void flight_task(void *arg)
                                 (fl.ground_pressure <= 0.0f || !fl.attitude_ok ? BEAN_FAULT_GROUND : 0);
             bool on_pad = fl.state <= FLIGHT_STATE_ARMED;
             float tilt  = on_pad ? pad_tilt_deg(s.accel) : flight_logic_tilt_deg(&fl);
+            // After every decision of this step, so it can change none of them (TEL-22)
+            attitude_step(&attitude,
+                          now,
+                          s.accel_valid ? s.accel : NULL,
+                          s.gyro_valid ? s.gyro : NULL,
+                          fl.gyro_bias,
+                          on_pad || fl.state == FLIGHT_STATE_LANDED);
+            float turned[4]     = { 1.0f, 0.0f, 0.0f, 0.0f };
+            bool attitude_known = attitude_rocket(&attitude, fl.config.long_axis, fl.axis_sign, turned);
             problems |= on_pad && tilt > TILT_WARN_DEG ? BEAN_WARN_TILT : 0;
             taskENTER_CRITICAL(&lock);
-            status.state = fl.state;
+            status.state          = fl.state;
+            status.attitude_known = attitude_known;
+            memcpy(status.attitude, turned, sizeof(status.attitude));
             if (s.accel_valid)
             {
                 memcpy(status.accel, s.accel, sizeof(status.accel));

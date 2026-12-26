@@ -2,11 +2,11 @@
 
 Compiles the pure parts of bean_telemetry — tel_logic.c (frame build/CRC) and
 tel_sha256.c (the key derivation) — with gcc, so the tests exercise exactly the
-code the ESP32 runs. The frame is little-endian, fixed at TEL_FRAME_LEN bytes:
+code the ESP32 runs. The frame is little-endian, TEL_FRAME_LEN bytes (version 2):
 
     magic+version | seq u16 | tBoot u32 | staat u8 | vlaggen u8 | batterij u16
     | hoogte i16 | vz i16 | versnelling u16 | helling u8 | kanalen u8
-    | gebeurtenissen u16 | CRC u16
+    | gebeurtenissen u16 | stand 3 x i16 | CRC u16
 """
 
 import ctypes
@@ -18,8 +18,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEL = os.path.join(HERE, "..", "..", "components", "bean_telemetry")
 
 # FSD 13.2: frame layout constants.
-FRAME_LEN = 23
-FRAME_VERSION = 1
+FRAME_LEN = 29
+FRAME_LEN_V1 = 23
+FRAME_VERSION = 2
 
 # magic + version byte: 0xA0 marker on top, version in the low 5 bits.
 MAGIC_MASK = 0xA0
@@ -31,6 +32,7 @@ FLAG_CHARGING = 0x04
 FLAG_SENSOR_FAULT = 0x08
 FLAG_STORAGE_FAULT = 0x10
 FLAG_CONFIG_WARNING = 0x20
+FLAG_ATTITUDE = 0x40
 
 # kanalen bits.
 CH_P0_FIRED = 0x01
@@ -68,6 +70,7 @@ class Frame(ctypes.Structure):
         ("tilt_deg", ctypes.c_uint8),
         ("channels", ctypes.c_uint8),
         ("events", ctypes.c_uint16),
+        ("turn", ctypes.c_int16 * 3),
     ]
 
 
@@ -104,6 +107,7 @@ def build():
             "-I" + os.path.join(TEL, "include"),
             os.path.join(TEL, "tel_logic.c"),
             os.path.join(TEL, "tel_sha256.c"),
+            "-lm",
             "-o",
             so,
         ]
@@ -117,6 +121,8 @@ def build():
     L.tel_build_frame.restype = ctypes.c_size_t
     L.tel_frame_valid.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     L.tel_frame_valid.restype = ctypes.c_bool
+    L.tel_pack_turn.argtypes = [ctypes.c_float * 4, ctypes.c_int16 * 3]
+    L.tel_pack_turn.restype = None
     L.tel_sha256.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
     L.tel_sha256.restype = None
     L.tel_mac_parse.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
@@ -141,16 +147,29 @@ def sha256(data):
 
 
 def magic_version_byte():
-    """The fixed magic + version byte the frame starts with (0xA1 for version 1)."""
+    """The fixed magic + version byte the frame starts with (0xA2 for version 2)."""
     return build().tel_magic_version_byte()
 
 
 def build_frame(frame):
-    """Encode one tel_frame_t to the 23-byte wire frame, little-endian, CRC last."""
+    """Encode one tel_frame_t to the wire frame, little-endian, CRC last."""
     buf = ctypes.create_string_buffer(FRAME_LEN)
     n = build().tel_build_frame(ctypes.byref(frame), buf)
     assert n == FRAME_LEN, "tel_build_frame must return TEL_FRAME_LEN"
     return buf.raw
+
+
+def build_frame_v1(frame):
+    """The same frame as firmware up to 696d8d8 sent it: 23 bytes, without the orientation."""
+    raw = b"\xa1" + build_frame(frame)[1:21]
+    return raw + crc16(raw).to_bytes(2, "little")
+
+
+def pack_turn(q):
+    """The three numbers in the frame of an orientation w x y z."""
+    out = (ctypes.c_int16 * 3)()
+    build().tel_pack_turn((ctypes.c_float * 4)(*q), out)
+    return out
 
 
 def frame_valid(bytes_):

@@ -32,10 +32,10 @@ class Frame(unittest.TestCase):
     def setUp(s):
         s.frame = telib.Frame(seq=0x1234, tboot_ms=0xDEADBEEF, state=3, flags=telib.FLAG_ARMED,
                                batt_mv=3900, height_dm=-12, vz_dm_s=-1234, accel_dm_s2=5678,
-                               tilt_deg=200, channels=0b101011, events=telib.EVENT_LAUNCH | telib.EVENT_APOGEE)
+                               tilt_deg=200, channels=0b101011, events=telib.EVENT_LAUNCH | telib.EVENT_APOGEE, turn=(1, -2, 32767))
     def test_magic_byte(s):
         s.assertEqual(telib.magic_version_byte(), telib.MAGIC_MASK | telib.FRAME_VERSION)
-        s.assertEqual(telib.magic_version_byte(), 0xA1)
+        s.assertEqual(telib.magic_version_byte(), 0xA2)
     def test_build_round_trip(s):
         raw = telib.build_frame(s.frame)
         s.assertEqual(len(raw), telib.FRAME_LEN)
@@ -53,7 +53,7 @@ class Frame(unittest.TestCase):
         s.assertFalse(telib.frame_valid(b""))
     def test_layout_follows_the_fsd_table(s):                                            # FSD 13.2, lines 761-775
         raw = telib.build_frame(s.frame)
-        s.assertEqual(raw[0], 0xA1)
+        s.assertEqual(raw[0], 0xA2)
         s.assertEqual(struct.unpack_from("<H", raw, 1)[0], 0x1234)                              # seq
         s.assertEqual(struct.unpack_from("<I", raw, 3)[0], 0xDEADBEEF)                            # tBoot
         s.assertEqual(raw[7], 3); s.assertEqual(raw[8], telib.FLAG_ARMED)
@@ -63,7 +63,19 @@ class Frame(unittest.TestCase):
         s.assertEqual(struct.unpack_from("<H", raw, 15)[0], 5678)                                   # versnelling dm/s²
         s.assertEqual(raw[17], 200); s.assertEqual(raw[18], 0b101011)
         s.assertEqual(struct.unpack_from("<H", raw, 19)[0], telib.EVENT_LAUNCH | telib.EVENT_APOGEE)
-        s.assertEqual(struct.unpack_from("<H", raw, 21)[0], telib.crc16(raw[:21]))                 # CRC little-endian
+        s.assertEqual(struct.unpack_from("<3h", raw, 21), (1, -2, 32767))                            # stand (TEL-22)
+        s.assertEqual(struct.unpack_from("<H", raw, 27)[0], telib.crc16(raw[:27]))                 # CRC little-endian
+    def test_version_1_still_passes(s):                                                       # the dongle can be updated before the craft
+        old = telib.build_frame_v1(s.frame); s.assertEqual(len(old), 23); s.assertTrue(telib.frame_valid(old))
+        s.assertEqual(old[1:21], telib.build_frame(s.frame)[1:21])                                # the first 21 bytes keep their place
+        for i in range(23):
+            bad = bytearray(old); bad[i] ^= 0x04; s.assertFalse(telib.frame_valid(bytes(bad)), i)
+        mixed = b"\xa2" + old[1:21]; s.assertFalse(telib.frame_valid(mixed + telib.crc16(mixed).to_bytes(2, "little")))
+    def test_turn(s):
+        for q in ((1, 0, 0, 0), (0, 1, 0, 0), (.5, -.5, .5, -.5), (.1, .7, -.7, .1), (-.6, 0, .8, 0)):
+            n = sum(x*x for x in q)**.5; x, y, z = (v/32767 for v in telib.pack_turn([a/n for a in q])); w = max(0, 1-x*x-y*y-z*z)**.5
+            s.assertGreater(abs(sum(a*b/n for a, b in zip(q, (w, x, y, z)))), .99995, q)             # the same turn within 1 degree
+        s.assertEqual(list(telib.pack_turn([float("nan")]*4)), [0, 0, 0])
 
 class Events(unittest.TestCase):
     """What a frame reports, from the state and from the channels that really fired."""

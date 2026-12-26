@@ -68,7 +68,7 @@ def lines(frames, mac="D0CF1309B5C0"):
     out = []
     for f in frames:
         raw = telib.build_frame(f)
-        out.append(f"T {mac} {raw[:21].hex()} {raw[21] | raw[22] << 8:04x}\n")
+        out.append(f"T {mac} {raw[:-2].hex()} {raw[-2] | raw[-1] << 8:04x}\n")
     return "".join(out)
 
 
