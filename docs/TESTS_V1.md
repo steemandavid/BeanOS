@@ -31,7 +31,7 @@ First run on the LiPo, normal build `a59e81f`, measured by David with a multimet
 | USB unplugged while running | stays on, no restart, uptime ran on to 4 h 15 min |
 | Discharge with WiFi on | 3.91 to 3.77 V in 15 minutes, no restart (`testdata/lipo_discharge_2026-12-13.log` in the project root) |
 
-**Known fault:** nothing stops the device at a critical battery. A LiPo left on the bench went down to 3.03 V. The battery management of FSD 1.1 (BAT-01 to BAT-08) is specified and not built. Until then, never leave the device on a battery unattended.
+**Known fault, solved since then** (the battery management is built, see [User guide](USER_GUIDE.md#lights-and-sounds)): nothing stops the device at a critical battery. A LiPo left on the bench went down to 3.03 V. The battery management of FSD 1.1 (BAT-01 to BAT-08) is specified and not built. Until then, never leave the device on a battery unattended.
 
 `charging` in the status is always false: the firmware does not read the charge pin.
 

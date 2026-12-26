@@ -1,6 +1,6 @@
 # Tests on the PC
 
-`components/bean_flight/flight_logic.c`, `components/bean_battery/battery_logic.c`, `components/bean_pyro/pyro_logic.c`, `components/bean_servo/servo_logic.c` and `components/bean_act/act_logic.c` have no hardware dependency, so the same code runs here (FL-14). The settings code runs here too. Needs `gcc` and Python 3, and cJSON for the settings: from `managed_components` after a build, or the package `libcjson-dev`.
+`components/bean_flight/flight_logic.c`, `components/bean_battery/battery_logic.c`, `components/bean_pyro/pyro_logic.c`, `components/bean_servo/servo_logic.c` and `components/bean_act/act_logic.c` have no hardware dependency, so the same code runs here (FL-14). The settings code runs here too. Needs `gcc` and Python 3, cJSON for the settings (from `managed_components` after a build, or the package `libcjson-dev`), and `pip install cryptography`.
 
     cd tests/host && python3 -m unittest -v test_flights test_simulated test_log test_storage test_summary test_config test_battery test_pyro test_servo test_act test_act_run test_firmware test_ota test_telemetry test_web_auth test_groundstation test_page
 

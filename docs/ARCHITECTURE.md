@@ -1,4 +1,48 @@
-# Architectural Design
+# Architecture
+
+How the firmware is built and why. What it decides in flight is in [Flight logic](FLIGHT_LOGIC.md). Numbers such as FL-12 are explained in [Requirement numbers](REQUIREMENTS.md).
+
+## Overview
+
+```mermaid
+flowchart LR
+    IMU[BMI088] --> FT
+    BARO[BMP390] --> FT
+    subgraph core1 [Core 1]
+        FT[flight_task<br/>400 Hz] --> FL[flight_logic]
+        FL --> ACT[act_logic, act_run]
+    end
+    ACT --> PY[bean_pyro<br/>fire task] --> P[P0 to P3]
+    ACT --> SV[bean_servo<br/>pins not driven]
+    FT --> RB[(ring buffer<br/>64 kB)] --> REC[recorder] --> EXT[(external flash<br/>2 MB)]
+    FT --> ST[status] --> WEB[bean_webui] <--> UI[web page,<br/>ground station]
+    ST --> TEL[bean_telemetry] -. ESP-NOW .-> D[dongle] -- USB --> UI
+```
+
+Three rules shape the code:
+
+1. **The flight never waits.** Storage, WiFi, lights and buzzer run in other tasks, on the other core.
+2. **Decisions are pure C.** Files that decide have no hardware or RTOS in them, so the PC tests run the same code.
+3. **One place drives the pyro pins**, and it asks all conditions again just before the pulse.
+
+## Components
+
+| Component | Task |
+|---|---|
+| `main` | Start-up, USB stick mode, radio on and off, switching off on a low battery |
+| `bean_flight` | Sensors, phases, arming, logging, lights and sounds |
+| `bean_act` | Which channel does what, and when |
+| `bean_pyro` | Decides about and drives P0 to P3 |
+| `bean_servo` | Decides about S0 and S1 |
+| `bean_battery` | Voltage, battery state, countdown |
+| `bean_storage` | File system, safe writing, USB stick |
+| `bean_context` | Settings with their rules, shared state, pins |
+| `bean_webui` | WiFi, web server, live data, the page itself |
+| `bean_telemetry` | Radio frames |
+| `bean_ota` | Signed updates |
+| `bean_IMU`, `bean_altimeter`, `bean_LED`, `bean_beep`, `bean_system` | Drivers |
+
+Beside the firmware: `dongle/` (radio receiver), `tools/groundstation.html`, `tools/flightlog.py`, `tools/sign_ota.py`, `tools/bench/` and `tests/host/`.
 
 ## Tasks
 
@@ -11,11 +55,13 @@
 | main loop | 0 | 1 | Starts the web UI, switches the radio between web UI, telemetry only and off, tries again when that fails |
 | `telemetry` | 0 | 3 | Sends 1 to 10 frames per second while the state is not `PRELAUNCH` (V6) |
 
-`bean_battery` and `bean_webui` have their own low-priority tasks.
+`bean_battery` and `bean_webui` have their own low-priority tasks. `bean_pyro` has a fire task that only wakes up for a request.
+
+Both cores share the instruction cache. It is set to 32 KB: with 16 KB the WiFi code pushed the flight code out of it, and the 100 Hz step took up to 5 ms instead of the available 2.5 ms.
 
 ## Flight code
 
-Files in `components/bean_flight`. The first two have no hardware dependency and also run in the PC tests (`tests/host`).
+Files in `components/bean_flight`. `flight_logic.c`, `flight_log.c` and `attitude.c` have no hardware dependency and also run in the PC tests (`tests/host`).
 
 | File | Content |
 |---|---|
@@ -23,6 +69,8 @@ Files in `components/bean_flight`. The first two have no hardware dependency and
 | `flight_log.c` | Record format, ring buffer, CSV |
 | `bean_flight.c` | Sensors, arming, restart in flight |
 | `flight_recorder.c` | Flight files |
+| `attitude.c` | Full orientation, only for the ground station. No decision uses it |
+| `bean_signals.c` | Lights and buzzer |
 | `flight_sim.c` | Calculated flight for bench tests, only with `-DBEAN_FLIGHT_SIM=1`. Never fly such a build |
 
 After an unexpected reset in flight, the state comes back from RTC memory and the log continues in the same file.
@@ -74,7 +122,7 @@ The web server is one task, so one slow request would hold up a disarm. All hand
 
 `components/bean_ota` writes an update to the other firmware slot. `app_main` calls `bean_ota_boot_check()` at the first start of a new firmware: sensors, storage and settings must work, otherwise the old firmware comes back. Automatic arming stays off until the settings are saved once (B32).
 
-The dongle (`dongle/`) is a separate project that shares `tel_logic.c` and `tel_sha256.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi. It has four tabs (Configuration, Arming, Flight, Post-flight) under a fixed bar. Everything in it that decides something (the decoder, the judgement of the flight, the GO list, the charges that can be live, the simulation of OpenRocket and its band) is pure code in the script block `gs-core`, so the PC tests run it with `node`. The judgement only informs: nothing of it goes to the device.
+The dongle (`dongle/`) is a separate project that shares `tel_logic.c` and `tel_sha256.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi. It has five tabs (Configuration, Arming, Flight, Post-flight, Logs) under a fixed bar. Everything in it that decides something (the decoder, the judgement of the flight, the GO list, the charges that can be live, the simulation of OpenRocket and its band) is pure code in the script block `gs-core`, so the PC tests run it with `node`. The judgement only informs: nothing of it goes to the device.
 
 ## Settings
 
@@ -84,8 +132,9 @@ Only the web server task replaces the settings tree. Other tasks read `config_st
 
 A new setting needs a line in `config_rules.c`, `default.json`, `conf_help.txt` and `web/index.html`. `test_config.py` fails when one is missing.
 
-# Memory layout
-## Internal flash
+## Memory layout
+
+### Internal flash
 
 See `partitions.csv`:
 
@@ -97,7 +146,7 @@ See `partitions.csv`:
 | app1    | app  | ota_1   | 0x1f0000 | 1920 KB  | Second slot, for updates over WiFi |
 | journal | data | 0x40    | 0x3f0000 | 64 KB    | Copy of file list changes, see below |
 
-## External flash
+### External flash
 
 2 MB with a FAT file system and wear levelling. It holds flights, `events.txt`, `conf.json` and `conf_help.txt`, and is visible as a USB stick.
 

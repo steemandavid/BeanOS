@@ -1,0 +1,50 @@
+# Status and test results
+
+As of 2026-12-26, firmware `a4415ac`. Everything on hardware was done with **one** SkyBean Nano, board E2.10.
+
+| Word | Meaning |
+|---|---|
+| PC | The real code ran in the PC tests |
+| Bench | Tried on the device. Flights on the bench are calculated by the device itself, with the real sensors, logging and logic |
+| Flight | Done in a real rocket. **Nothing yet** |
+
+## What works
+
+| Function | PC | Bench | Remarks |
+|---|---|---|---|
+| Flight phases, highest point, landing | yes | yes | 34 recorded flights of other rockets, and simulations |
+| Logging at 400 Hz | yes | yes | Since the larger instruction cache no samples are missed from launch to the main. About 20 are missed at the moment of arming and about 15 at disarming |
+| Flight goes on after a reset | yes | yes | With resets, not with a real voltage drop |
+| Files survive a power loss | yes | partly | With resets, not with a real power cut |
+| Settings, import, export, conversion of old files | yes | yes | |
+| Login, arm code, other locks | yes | yes | |
+| Drogue, main, back-ups, free actions | yes | yes | Simulated flights on the device, where no pin is driven |
+| Battery signals and switching off | yes | | |
+| Telemetry, dongle, encryption | yes | yes | |
+| Orientation of the rocket by radio | yes | yes | Turned by hand, 0 lost packets |
+| Ground station | yes | yes | In Chrome on Linux |
+| Updates over WiFi | yes | yes | Both slots, tampered files, interrupted uploads, going back to the old version |
+
+## What is not proven
+
+| Item | Why it matters |
+|---|---|
+| **A real flight** | Vibration, real motors, real ejection charges |
+| **The pyro outputs**, measured with an instrument, a load or an igniter | Nobody has seen a pulse of the right length on the right connector |
+| The pyro pins during switching on, resetting and flashing | A short pulse there would be dangerous |
+| A pyro pulse on the supplied battery | The voltage can drop so far that the device restarts |
+| The servo outputs | The firmware does not drive them. On our board parts near them became hot after a reversed battery, so this waits for measurements |
+| Range of the radio | It decides if telemetry works for high flights |
+| Running time, current in use and asleep | |
+| A real power cut during a flight, a save or an update | Only resets were done |
+| An update on battery power, and a whole update from the ground station page | Updates were sent by a script, with USB connected |
+| The ESP32-C3 dongle | It only builds |
+| The normal descent speeds in the ground station | Estimates |
+
+## Not planned
+
+Two-stage flights and motor ignition, GPS, active steering.
+
+## The records
+
+[V1](TESTS_V1.md), [V2](TESTS_V2.md), [V4](TESTS_V4.md), [V5](TESTS_V5.md), [V6](TESTS_V6.md), [V7](TESTS_V7.md). They show the state on their own date. Where they differ from this page, this page is newer.
