@@ -20,7 +20,7 @@ class Device:
     def __init__(s):
         s.dir = tempfile.mkdtemp(); s.config = cfg.DEFAULTS; cfg.save(s.dir, s.config); s.state = "PRELAUNCH"; s.restart = False; s.warnings = ""; s.posts = []; s.boot = time.time(); s.files = {}; s.reboots = 0
         s.session = None; s.expiry = 0; s.wrong = 0; s.closed = 0; s.running = s.password(); s.code = None; s.code_until = 0; s.attempts = 0; s.review = False
-        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0; s.battery = 3950; s.telemetry_problem = ""; s.silent = False                 # V7 OTA (B31/B32)
+        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0; s.battery = 3950; s.telemetry_problem = ""; s.silent = False; s.sensors = {}; s.sizes = {}; s.active = set()                 # V7 OTA (B31/B32)
     def password(s): return s.config["bean_webui"]["wifi"]["ap"]["password"]
     def recovery(s): return any(v.get("function") != "off" for k, v in s.config.get("act", {}).items() if k[0] == "p")      # B25: any pyro function
     def ground(s): return s.state in ("PRELAUNCH", "LANDED")
@@ -107,8 +107,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif u.path == "/api/armcode":
             if s.allowed(): s.send(200, d.new_code(), private=True)
         elif u.path in ("/api/logs/summary", "/api/logs/download") and not d.ground(): s.send(409, {"error": "logs can be read before arming or after landing"})
-        elif u.path == "/api/logs/download": s.send(200, "log", "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'}) if name in d.files else s.error(404, "no such log")
-        elif u.path == "/api/logs": s.send(200, {"files": [dict(name=n, size=200000, active=False) for n in d.files]})
+        elif u.path == "/api/logs/download": s.send(200, "log" if "format" in q else "x" * d.sizes.get(name, 200000), "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'}) if name in d.files else s.error(404, "no such log")
+        elif u.path == "/api/logs": s.send(200, {"files": [dict(name=n, size=d.sizes.get(n, 200000), active=n in d.active) for n in d.files]})
         elif u.path == "/api/logs/summary": r = d.files.get(name); s.send(200, r) if r else s.error(500, "no flight in this file")
         elif u.path == "/api/config": s.send(200, json.dumps(cfg.public(d.config), indent=1), extra={"Content-Disposition": 'attachment; filename="skybean-settings.json"'} if "download" in q else {})
         elif u.path == "/api/config/rules": s.send(200, cfg.describe(d.config))
@@ -129,13 +129,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif u.path == "/api/config/restore": p = cfg.previous(d.dir); s.error(404, "there are no previous settings") if p is None else s.send(*d.update(p, check))
     def do_DELETE(s):
         if not s.allowed(): return
-        s.dev.files.pop(parse_qs(urlparse(s.path).query)["name"][0], None); s.send(200, {"deleted": True})
+        name = parse_qs(urlparse(s.path).query)["name"][0]
+        if name in s.dev.active: s.send(409, {"error": "log file is active"})
+        elif name not in s.dev.files: s.error(404, "no such log")
+        else: del s.dev.files[name]; s.send(200, {"deleted": True})
     def live(s):
         key = base64.b64encode(hashlib.sha1((s.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         s.send_response(101); s.send_header("Upgrade", "websocket"); s.send_header("Connection", "Upgrade"); s.send_header("Sec-WebSocket-Accept", key); s.end_headers(); s.close_connection = True
         try:
-            while True:
-                t = time.time(); m = json.dumps(dict(t=0, p=101325, tc=21.5, ax=9.8, ay=.05, az=.1*math.sin(t), gx=0, gy=0, gz=0, h=.2*math.sin(t), tilt=2, vbat=3950, armed=s.dev.state == "ARMED", state=s.dev.state)).encode()
+            while not s.dev.silent:
+                t = time.time(); m = json.dumps(dict(dict(t=int((t-s.dev.boot)*1000), p=101325, tc=21.5, ax=9.8, ay=.05, az=.1*math.sin(t), gx=0, gy=0, gz=0, h=.2*math.sin(t), tilt=2, vbat=3950, armed=s.dev.state == "ARMED", state=s.dev.state), **s.dev.sensors)).encode()
                 s.wfile.write(b"\x81\x7e" + struct.pack(">H", len(m)) + m); s.wfile.flush(); time.sleep(.2)
         except OSError: pass
 

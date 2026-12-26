@@ -213,7 +213,7 @@ class PagePlaywright(unittest.TestCase):
     def test_opens_and_switches_tabs(s):                                    # TEL-12
         s.p.goto("file://" + PAGE)
         s.assertEqual(s.p.title(), "SkyBean ground station")
-        for tab in ("arm", "flight", "post", "config"):
+        for tab in ("arm", "flight", "post", "logs", "config"):
             s.p.click("#tab-" + tab)
             s.assertEqual(s.p.evaluate("[...document.querySelectorAll('main > section:not(.hidden)')].map((e) => e.id)"), ["page-" + tab])
         s.p.click("#b-radio")
@@ -606,7 +606,7 @@ class PageAndCraft(unittest.TestCase):
     def test_every_tab_has_the_bar(s):                                      # TEL-14
         s.connect()
         s.feed(flight(boot=s.boot())[:5])
-        for tab in ("config", "arm", "flight", "post"):
+        for tab in ("config", "arm", "flight", "post", "logs"):
             s.p.click("#tab-" + tab)
             for cell in ("phase", "armed", "wifi", "radio", "batt", "rec"):
                 s.assertTrue(s.p.locator(f"#b-{cell}").is_visible() and s.p.locator(f"#b-{cell} .v").inner_text(), (tab, cell))
@@ -618,6 +618,7 @@ class PageAndCraft(unittest.TestCase):
       if (d.scrollWidth > w || d.scrollHeight > h || document.body.scrollHeight > h) out.push('the page scrolls: ' + [d.scrollWidth, d.scrollHeight, document.body.scrollHeight]);
       for (const e of document.querySelectorAll('header *, #playback, #playback *, main *, #conn-panel, #conn-panel *')) {
         if (!e.checkVisibility() || e.tagName === 'OPTION') continue;
+        if (e.closest('.scroll') && !e.matches('.scroll')) continue;           // the list of files may be longer than the window
         const name = e.tagName + '#' + (e.id || e.closest('[id]')?.id) + ' ' + e.textContent.trim().slice(0, 30), r = e.getBoundingClientRect();
         if (r.width && (r.left < -1 || r.top < -1 || r.right > w + 1 || r.bottom > h + 1)) out.push('outside: ' + name);
         if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth && getComputedStyle(e).display !== 'inline' && !['INPUT', 'SELECT'].includes(e.tagName)) out.push('too wide: ' + name);
@@ -637,6 +638,121 @@ class PageAndCraft(unittest.TestCase):
     }"""
 
     def test_every_tab_fits(s):
+        s.every_tab_fits()
+
+    def test_every_tab_fits_on_the_sunlight_screen(s):
+        s.p.add_init_script("localStorage.setItem('skybean_gs_screen_v1', '\"sun\"')")
+        s.every_tab_fits()
+        s.assertEqual(s.p.evaluate("document.documentElement.dataset.screen"), "sun")
+
+    def test_the_screen_is_a_setting(s):
+        s.p.goto("file://" + PAGE)
+        color = lambda: s.p.evaluate("getComputedStyle(document.body).backgroundColor")
+        dark = color()
+        s.p.select_option("#screen-select", "sun")
+        s.assertEqual(color(), "rgb(255, 255, 255)")
+        s.p.reload()
+        s.assertEqual((color(), s.p.input_value("#screen-select")), ("rgb(255, 255, 255)", "sun"))
+        s.p.select_option("#screen-select", "dark")
+        s.assertEqual(color(), dark)
+        s.p.reload()
+        s.assertEqual(color(), dark)
+
+    # ---- the files on the craft
+    def logs(s):
+        s.p.click("#tab-logs")
+        s.p.wait_for_selector("#logs-body tr")
+        return s.p.evaluate("[...document.querySelectorAll('#logs-body tr')].map((r) => [...r.cells].slice(1, 6).map((c) => c.textContent))")
+
+    def test_the_list_of_files(s):
+        flown = dict(max_height_m=439.0, max_accel_ms2=75., accel_limited=False, landed=True, duration_s=80.5, landing_speed_ms=3.6)
+        s.dev.files = {"events.txt": None, "flight_002.bin": flown, "log_d001.csv": None, "flight_010.bin": dict(flown, landed=False), "flight_003.bin": None}
+        s.dev.sizes = {"log_d001.csv": 214}
+        s.dev.active = {"events.txt"}
+        s.connect()
+        s.logs()
+        s.p.wait_for_function("!document.querySelector('#logs-body').textContent.includes('…,') && [...document.querySelectorAll('#logs-body tr')].every((r) => r.cells[4].textContent !== '…')", timeout=8000)
+        rows = s.logs()
+        s.assertEqual([r[0] for r in rows], ["flight_010.bin", "flight_003.bin", "flight_002.bin", "events.txt", "log_d001.csv"])
+        s.assertEqual([r[3] for r in rows], ["439 m, no landing recorded", "no result in this file", "439 m, 81 s, landed at 3.6 m/s", "", ""])
+        s.assertEqual((rows[3][1], rows[4][2]), ("list of events, in use", "214 B"))
+        s.assertIn("kB free", s.p.locator("#logs-free").inner_text())
+        s.assertTrue(s.p.locator("[aria-label='Delete… events.txt']").is_disabled())
+        s.p.click("#logs-all")                                               # not the one in use
+        s.assertIn("4 selected", s.p.locator("#logs-busy").inner_text())
+
+    def test_download_and_delete_files(s):
+        s.dev.files = {f"flight_{i:03d}.bin": dict(max_height_m=100., max_accel_ms2=75., accel_limited=False, landed=False) for i in range(1, 5)}
+        s.connect()
+        s.logs()
+        with s.p.expect_download() as d:
+            s.p.click("[aria-label='CSV flight_004.bin']")
+        s.assertEqual(d.value.suggested_filename, "flight_004.csv")
+        got = []
+        s.p.on("download", lambda x: got.append((x.suggested_filename, os.path.getsize(x.path()))))
+        s.p.check("[aria-label='select flight_001.bin']")
+        s.p.check("[aria-label='select flight_002.bin']")
+        s.p.click("#logs-get")
+        s.p.wait_for_function("(document.querySelector('#logs-body').textContent.match(/✓ downloaded/g) || []).length === 2")  # a CSV is not the original
+        s.p.wait_for_timeout(300)
+        s.assertEqual(sorted(got), [("flight_001.bin", 200000), ("flight_002.bin", 200000)])
+        s.p.check("[aria-label='select flight_003.bin']")
+        s.p.click("#logs-delete")
+        s.assertIn("1 of 3", s.dialog("Delete 3 files?", button="no"))
+        s.assertEqual(len(s.dev.files), 4)
+        s.p.click("#logs-delete")
+        s.assertEqual(s.p.locator("#dlg-list li").all_inner_texts()[0], "flight_003.bin, 200 kB: NOT downloaded")
+        s.dialog("Delete 3 files?")
+        s.dialog("Log in to the craft", s.password)
+        s.p.wait_for_function("document.querySelectorAll('#logs-body tr').length === 1")
+        s.assertEqual(list(s.dev.files), ["flight_004.bin"])
+        s.p.click("#tab-post")
+        s.p.wait_for_function("document.querySelector('#log-pick').options.length === 1 && document.querySelector('#log-pick').value === 'flight_004.bin'")
+
+    def test_a_download_or_delete_that_fails(s):
+        s.dev.files = {"flight_001.bin": None, "flight_002.bin": None}
+        s.connect()
+        s.logs()
+        size, s.dev.sizes = s.dev.sizes, {"flight_002.bin": 5000}             # shorter than the list says
+        s.p.click("[aria-label='Download flight_002.bin']")
+        s.dialog("Not downloaded", button="no")
+        s.assertNotIn("✓", s.p.locator("#logs-body").inner_text())
+        s.dev.sizes = size
+        s.dev.active = {"flight_002.bin"}
+        s.p.click("[aria-label='Delete… flight_002.bin']")
+        s.dialog("Delete flight_002.bin?")
+        s.dialog("Log in to the craft", s.password)
+        s.p.wait_for_function("dlg.open && document.querySelector('#dlg-title').textContent === 'Not deleted'")
+        s.assertEqual(s.p.locator("#dlg-list").inner_text(), "flight_002.bin: log file is active")
+        s.p.click("#dlg-no")
+        s.assertEqual(len(s.dev.files), 2)
+
+    # ---- the rocket in 3D
+    def test_the_rocket_turns_with_the_craft(s):
+        s.connect()
+        s.p.click("#tab-flight")
+        nose = lambda: s.p.evaluate("shown.nose")
+        s.p.wait_for_function("shown && !shown.old && shown.nose[2] > 0.99")
+        s.dev.sensors = dict(ax=.2, ay=9.8, az=0, gx=0, gy=0, gz=0, tilt=88)   # laid down
+        s.p.wait_for_function("Math.abs(shown.nose[2]) < 0.05")
+        s.assertIn("88°", s.p.locator("#attitude-note").inner_text())
+        s.assertTrue(s.p.evaluate("(() => { const c = document.querySelector('#rocket'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 200; return n; })()") > 800)
+        s.dev.sensors = {}
+        s.p.wait_for_function("shown.nose[2] > 0.99")
+        s.dev.silent = True                                                  # and the radio takes over: only the tilt, from the frame
+        s.dev.state = "ASCENT"
+        fs = flight(boot=s.boot())[:60]
+        for x in fs:
+            x.tilt_deg = 30
+        s.feed(fs)
+        s.p.evaluate("wsAt = null; renderAttitude()")
+        s.p.wait_for_function("Math.abs(shown.nose[2] - Math.cos(Math.PI / 6)) < 0.01")
+        s.assertIn("Only the tilt", s.p.locator("#attitude-note").inner_text())
+        s.assertGreater(nose()[0], 0)
+        s.p.evaluate("lastGoodAt -= 60000")
+        s.p.wait_for_function("shown.old && document.querySelector('#attitude-note').textContent.includes('OLD')")
+
+    def every_tab_fits(s):
         with open(os.path.join(os.path.dirname(PAGE), "..", "components", "bean_flight", "bean_flight.c"), encoding="utf-8") as f:
             texts = re.findall(r'\{ BEAN_(?:FAULT|WARN)_\w+, "([^"]+)" \}', f.read())
         s.assertGreater(len(texts), 8)
@@ -686,8 +802,12 @@ class PageAndCraft(unittest.TestCase):
             s.p.click("#tab-post")
             s.p.wait_for_function("document.querySelector('#log-head').textContent === 'flight_029.bin'", timeout=8000)
             s.check(size, "post")
+            s.p.click("#tab-logs")
+            s.p.wait_for_selector("#logs-body tr")
+            s.p.click("#logs-all")
+            s.check(size, "logs")
             s.p.evaluate("show(newView('a_very_long_name_of_a_recorded_flight_of_last_summer_with_the_big_rocket.bin'))")
-            for tab in ("config", "arm", "flight", "post"):
+            for tab in ("config", "arm", "flight", "post", "logs"):
                 s.p.click("#tab-" + tab)
                 s.check(size, "playback " + tab)
             s.p.evaluate("unsaved = 0")                                      # otherwise the page asks if it may close
@@ -1054,6 +1174,84 @@ process.stdout.write(JSON.stringify(jobs.map((job) => {
   return { seen, end: c.judge(tr, cls, job.age || 0, !!job.mixed), steps: tr.steps, phases: c.phaseSteps(tr), charges: c.charges(tr, plan), results: c.flightResults(frames, tr) };
 })));
 """
+
+
+ATTITUDE_JS = r"""
+const c = require(process.argv[2]), jobs = JSON.parse(require('fs').readFileSync(process.argv[3], 'utf8'));
+process.stdout.write(JSON.stringify(jobs.map((job) => { const at = c.newAttitude(); return job.map((s) => { c.attitudeAdd(at, s); return c.attitudePose(at); }); })));
+"""
+
+
+class Attitude(unittest.TestCase):
+    """The orientation from acceleration and gyro, against a craft that is turned in a calculation."""
+
+    @classmethod
+    def setUpClass(c):
+        CoreNode.setUpClass.__func__(c)
+        with open(os.path.join(c.dir, "rules.js"), "w", encoding="utf-8") as f:
+            f.write(ATTITUDE_JS)
+
+    tearDownClass = classmethod(CoreNode.tearDownClass.__func__)
+
+    def jobs(s, jobs):
+        with open(os.path.join(s.dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump(jobs, f)
+        r = subprocess.run(["node", os.path.join(s.dir, "rules.js"), os.path.join(s.dir, "core.js"), os.path.join(s.dir, "jobs.json")], capture_output=True, text=True, timeout=60)
+        s.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    @staticmethod
+    def rotation(axis, angle):
+        n = math.sqrt(sum(a * a for a in axis)); x, y, z = (a / n for a in axis); c, v, k = math.cos(angle), math.sin(angle), 1 - math.cos(angle)
+        return [[c + x*x*k, x*y*k - z*v, x*z*k + y*v], [y*x*k + z*v, c + y*y*k, y*z*k - x*v], [z*x*k - y*v, z*y*k + x*v, c + z*z*k]]
+
+    def turn(s, start, w, seconds, g=9.80665, bias=0.):
+        """A craft in orientation start (sensor to world) that turns with w rad/s in its own axes: samples, 5 per second, and the true nose"""
+        mul = lambda a, b: [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+        out, noses, R, speed = [], [], start, math.sqrt(sum(a * a for a in w))
+        for i in range(int(seconds * 5) + 1):
+            if i and speed:
+                R = mul(R, s.rotation(w, speed * .2))
+            out.append(dict(ms=1000 + 200 * i, accel=[R[2][k] * g for k in range(3)], gyro=[a + bias for a in w]))
+            noses.append([R[k][0] for k in range(3)])
+        return out, noses
+
+    UP = [[0, 0, -1], [0, 1, 0], [1, 0, 0]]                                  # the x axis of the sensor straight up
+
+    def test_the_nose_follows(s):
+        for w in ((0, .5, 0), (0, 0, -.5), (0, .3, .4), (1, .2, 0)):
+            samples, noses = s.turn(s.UP, w, 3)
+            got = s.jobs([samples])[0]
+            for pose, true in zip(got, noses):
+                s.assertAlmostEqual(pose["nose"][2], true[2], delta=.02)     # the tilt
+                s.assertAlmostEqual(sum(a * b for a, b in zip(pose["nose"], pose["side"])), 0, delta=1e-6)
+            side = [p["side"] for p in got]
+            if w[0] == 0:                                                    # it falls over to one side: the direction stays the same
+                heads = [math.atan2(p["nose"][1], p["nose"][0]) for p in got if math.hypot(*p["nose"][:2]) > .3]
+                s.assertLess(max(heads) - min(heads), .1)
+
+    def test_a_turn_around_its_own_axis(s):
+        samples, _ = s.turn(s.UP, (1.0, 0, 0), 1.6)                          # upright: gravity cannot see it, the gyro can
+        got = s.jobs([samples])[0]
+        a, b = got[0]["side"], got[-1]["side"]
+        s.assertAlmostEqual(math.atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]), 1.6, delta=.02)
+
+    def test_a_craft_that_stands_still_stands_still(s):
+        samples, _ = s.turn(s.UP, (0, 0, 0), 120, bias=.015)                 # the error of the sensor, seen on the real craft
+        got = s.jobs([samples])[0]
+        s.assertGreater(sum(a * b for a, b in zip(got[0]["side"], got[-1]["side"])), .9999)
+
+    def test_mounted_upside_down_lying_and_restart(s):
+        down = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
+        samples, _ = s.turn(down, (0, 0, 0), 1)
+        s.assertGreater(s.jobs([samples])[0][-1]["nose"][2], .999)            # FL-15: the end that is up is the nose
+        flat, _ = s.turn([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], (0, 0, 0), 1)
+        s.assertGreater(s.jobs([flat])[0][0]["nose"][0], .999)                # lying down: to the right
+        later, _ = s.turn(s.UP, (0, 0, 0), 1)
+        for x in later:
+            x["ms"] -= 900
+        s.assertGreater(s.jobs([flat + later])[0][-1]["nose"][2], .999)       # the clock starts again
+        s.assertEqual(s.jobs([s.turn(s.UP, (0, 0, 0), 1, g=60)[0]])[0][-1], None)  # accelerating: what is up is not known
 
 
 class Rules(unittest.TestCase):

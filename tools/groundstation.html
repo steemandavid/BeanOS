@@ -10,7 +10,8 @@
     Dongle: live V6 telemetry frames from the craft (ESP-NOW, then USB serial), read with Web Serial (Chrome/Edge only).
     WiFi:   the craft's own HTTP API, with the same controls as the web UI: login (SAF-11), two-step arm
             (TEL-07/SAF-12), settings (TEL-06), restart, firmware update.
-  Four tabs, in the order of a flight (TEL-12): Configuration, Arming, Flight, Post-flight.
+  Five tabs: four in the order of a flight (TEL-12), Configuration, Arming, Flight and Post-flight, and the files on the craft.
+  Two screens: dark, and one for a sunlit field (choice on the Configuration tab).
   Everything that can be tested without a browser lives in the script block with id="gs-core": the frame decoder and CRC
   (the same as tel_logic.c), the judgement of the flight (TEL-16), the GO list (TEL-17) and the charges that can still be
   live (TEL-18). tests/host/test_groundstation.py checks them. Open this file straight from disk (file://); nothing is
@@ -18,7 +19,8 @@
 -->
 <style>
   :root { --bg: #14181f; --card: #1d232d; --text: #e6e9ee; --muted: #9aa3b2;
-          --accent: #4da3ff; --armed: #e5484d; --badtext: #ff7b7f; --safe: #46a758; --oktext: #63c174; --warn: #d9a514; --line: #2c3442; }
+          --accent: #4da3ff; --armed: #e5484d; --badtext: #ff7b7f; --safe: #46a758; --oktext: #63c174; --warn: #d9a514; --line: #2c3442;
+          --onaccent: #0b1220; --pill: #2a3140; --safebg: #2f7d41; --alarm: #3b1618; --alarmtext: #ff9a9d; --litbg: #d9a514; --littext: #201800; --playbg: #3a2f0c; --playtext: #ffe08a; }
   /* Everything is in rem, and the rem follows the window: what fits at 1366 x 650 also fits at every larger size (TEL-13) */
   html { font-size: clamp(13px, min(1vw, 2.1vh), 24px); }
   * { box-sizing: border-box; }
@@ -33,7 +35,7 @@
   .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: .6rem; padding: .6rem .8rem; min-width: 0; min-height: 0; }
   .card h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 .4rem; }
-  button { background: var(--accent); color: #0b1220; border: 0; border-radius: .5rem; padding: .4rem .9rem; font: inherit; font-weight: 600; cursor: pointer; }
+  button { background: var(--accent); color: var(--onaccent); border: 0; border-radius: .5rem; padding: .4rem .9rem; font: inherit; font-weight: 600; cursor: pointer; }
   button:disabled { opacity: .45; cursor: default; }
   button.ghost { background: none; color: var(--text); border: 1px solid var(--line); }
   button.danger { background: var(--armed); color: #fff; }
@@ -41,9 +43,9 @@
   button.link { background: none; color: var(--accent); padding: 0; font-weight: 400; text-transform: none; letter-spacing: 0; text-decoration: underline; }
   button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   input, select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: .4rem; padding: .25rem .4rem; font: inherit; min-width: 0; }
-  .badge { display: inline-block; padding: .05rem .6rem; border-radius: 99rem; font-weight: 700; background: #2a3140; }
+  .badge { display: inline-block; padding: .05rem .6rem; border-radius: 99rem; font-weight: 700; background: var(--pill); }
   .badge.armed { background: var(--armed); color: #fff; }
-  .badge.safe { background: #2f7d41; color: #fff; }
+  .badge.safe { background: var(--safebg); color: #fff; }
   .badge.unknown { border: 1px solid var(--armed); color: var(--badtext); background: none; }
 
   /* ---- the fixed bar (TEL-14) and the tabs ---- */
@@ -61,9 +63,9 @@
   .tabs { display: flex; gap: .4rem; align-items: end; padding-top: .4rem; }
   .tab { background: none; color: var(--muted); border: 1px solid transparent; border-bottom: 0; border-radius: .5rem .5rem 0 0; padding: .25rem 1.1rem; }
   .tab.active { background: var(--card); border-color: var(--line); color: var(--text); }
-  .tab.lit { background: var(--warn); color: #201800; }
+  .tab.lit { background: var(--litbg); color: var(--littext); }
   .tabs h1 { font-size: 1rem; margin: 0 0 .3rem auto; color: var(--muted); font-weight: 600; }
-  #playback { background: #3a2f0c; color: #ffe08a; padding: .25rem .8rem; }
+  #playback { background: var(--playbg); color: var(--playtext); padding: .25rem .8rem; }
 
   main { flex: 1; min-height: 0; padding: .6rem .7rem; }
   main > section { display: grid; gap: .6rem; height: 100%; }
@@ -126,15 +128,17 @@
   #verdict .word { font-size: 2rem; font-weight: 800; line-height: 1.15; }
   #verdict.nominal { border-left-color: var(--safe); } #verdict.nominal .word { color: var(--oktext); }
   #verdict.check { border-left-color: var(--warn); } #verdict.check .word { color: var(--warn); }
-  #verdict.problem { background: #3b1618; border-color: var(--armed); } #verdict.problem .word { color: #ff9a9d; }
+  #verdict.problem { background: var(--alarm); border-color: var(--armed); } #verdict.problem .word { color: var(--alarmtext); }
   .old .big { color: var(--muted); }
   #st-age.stale .v { color: var(--warn); } #st-age.staled .v { color: var(--badtext); }
   #phases { display: flex; gap: .4rem; }
   #phases .step { flex: 1; min-width: 0; border: 1px solid var(--line); border-top: .25rem solid var(--line); border-radius: .4rem; background: var(--card); padding: .15rem .6rem; }
   #phases .step b { display: block; }
-  #phases .done { border-top-color: var(--accent); } #phases .late, #phases .missing { border-color: var(--armed); background: #3b1618; }
+  #phases .done { border-top-color: var(--accent); } #phases .late, #phases .missing { border-color: var(--armed); background: var(--alarm); }
   #phases .wait { color: var(--muted); }
-  #flight-body { display: grid; grid-template-columns: minmax(0, 1fr) 23rem; gap: .6rem; min-height: 0; }
+  #flight-body { display: grid; grid-template-columns: minmax(0, 1fr) 15rem 23rem; gap: .6rem; min-height: 0; }
+  #attitude { display: flex; flex-direction: column; }
+  #attitude .plot { min-height: 12rem; }
   #charts { display: flex; flex-direction: column; padding: .4rem .5rem; }
   .plot { position: relative; flex: 1.15; min-height: 3.5rem; }
   .plot.tall { flex: 2.3; min-height: 8rem; }
@@ -149,17 +153,60 @@
   #page-post { grid-template-columns: 44rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   #charge-list { display: grid; grid-template-columns: 1fr 1fr; gap: .4rem; margin: 0 0 .4rem; padding: 0; list-style: none; }
   #charge-list li { border: 1px solid var(--line); border-radius: .4rem; padding: .3rem .6rem; }
-  #charge-list .live { border: 2px solid var(--armed); background: #3b1618; }
+  #charge-list .live { border: 2px solid var(--armed); background: var(--alarm); }
   #charge-list b { display: block; }
   #results { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   #results th, #results td { text-align: left; border-top: 1px solid var(--line); padding: .16rem .4rem .16rem 0; font-weight: 400; }
   #results td { font-weight: 700; } #results thead th { border: 0; color: var(--muted); }
+
+  /* ---- logs ---- */
+  #page-logs { grid-template-rows: minmax(0, 1fr); }
+  #page-logs > .card { display: flex; flex-direction: column; gap: .5rem; }
+  .scroll { overflow: auto; flex: 1; min-height: 0; } /* the only list that can be longer than the window */
+  #logs-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  #logs-table th, #logs-table td { text-align: left; border-top: 1px solid var(--line); padding: .3rem .8rem .3rem 0; }
+  #logs-table thead th { position: sticky; top: 0; background: var(--card); color: var(--muted); border: 0; font-weight: 400; z-index: 1; }
+  #logs-table input { width: 1.2rem; height: 1.2rem; }
+  #logs-table td:last-child { white-space: nowrap; text-align: right; } #logs-table td:last-child button { padding: .1rem .7rem; margin-left: .3rem; }
 
   dialog { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: .7rem; max-width: 42rem; width: 92%; max-height: 90vh; overflow: auto; }
   dialog::backdrop { background: rgba(0,0,0,.6); }
   dialog h3 { margin: 0 0 .5rem; } dialog p { white-space: pre-line; }
   dialog ul { margin: .5rem 0; padding-left: 1.3rem; }
   dialog input, dialog select { width: 100%; margin: .6rem 0; font-size: 1.2rem; }
+
+  /* ---- the screen for a sunlit field: black on white, states as filled blocks, larger numbers, and in flight only the two
+     charts that matter most. Same page, same functions ---- */
+  :root[data-screen=sun] { --bg: #fff; --card: #fff; --text: #000; --muted: #333; --accent: #0038a8; --armed: #b00010; --badtext: #a0000e; --safe: #00641e;
+    --oktext: #00591a; --warn: #703a00; --line: #6b6b6b; --onaccent: #fff; --pill: #ddd; --safebg: #00641e; --alarm: #ffd9d9; --alarmtext: #fff;
+    --litbg: #ffd21a; --littext: #000; --playbg: #ffd21a; --playtext: #000; }
+  [data-screen=sun] body { font-weight: 500; }
+  [data-screen=sun] .small, [data-screen=sun] .chip, [data-screen=sun] .field .help { font-size: .9rem; }
+  [data-screen=sun] .card, [data-screen=sun] .cell, [data-screen=sun] .stat, [data-screen=sun] .step { border-width: 2px; }
+  [data-screen=sun] .card h2, [data-screen=sun] .cell .k, [data-screen=sun] .stat .k { font-weight: 700; color: #000; }
+  [data-screen=sun] .cell .v { font-size: 1.1rem; font-weight: 800; }
+  [data-screen=sun] .cell.ok { background: var(--safe); border-color: var(--safe); } [data-screen=sun] .cell.bad { background: var(--armed); border-color: var(--armed); }
+  [data-screen=sun] .cell.ok *, [data-screen=sun] .cell.bad * { color: #fff; }
+  [data-screen=sun] .cell.warn { background: #ffd21a; border-color: #000; } [data-screen=sun] .cell.warn * { color: #000; }
+  [data-screen=sun] .tab { font-weight: 700; } [data-screen=sun] .tab.active { background: #000; color: #fff; border-color: #000; }
+  [data-screen=sun] header { border-bottom: 2px solid #000; }
+  [data-screen=sun] #verdict { border-left-width: 2px; }
+  [data-screen=sun] #verdict.nominal { background: var(--safe); } [data-screen=sun] #verdict.problem { background: var(--armed); }
+  [data-screen=sun] #verdict.nominal *, [data-screen=sun] #verdict.problem * { color: #fff; }
+  [data-screen=sun] #verdict.check { background: #ffd21a; border-color: #000; } [data-screen=sun] #verdict.check * { color: #000; }
+  [data-screen=sun] #hero { grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)); }
+  [data-screen=sun] #hero .card { height: 8.6rem; }
+  [data-screen=sun] #flag-chips .chip:not(.on):not(.bad), [data-screen=sun] #chan-chips .chip:not(.on) { display: none; }
+  [data-screen=sun] #flag-chips:not(:has(.on, .bad))::after, [data-screen=sun] #chan-chips:not(:has(.on))::after { content: 'none'; }
+  [data-screen=sun] #hero .big { font-size: 3.1rem; } [data-screen=sun] #hero .big.long { font-size: 1.7rem; } [data-screen=sun] #verdict .word { font-size: 2.3rem; }
+  [data-screen=sun] #phases .done { background: var(--accent); border-color: var(--accent); } [data-screen=sun] #phases .done * { color: #fff; }
+  [data-screen=sun] #phases .late *, [data-screen=sun] #phases .missing * { color: var(--badtext); font-weight: 800; }
+  [data-screen=sun] .chip.on { background: var(--accent); color: #fff; } [data-screen=sun] .chip.bad { background: var(--armed); color: #fff; }
+  [data-screen=sun] #plot-a, [data-screen=sun] #plot-t { display: none; }
+  [data-screen=sun] #go.ok { background: var(--safe); } [data-screen=sun] #go.bad { background: var(--armed); } [data-screen=sun] #go.wait { background: #ffd21a; }
+  [data-screen=sun] #go { border-radius: .4rem; padding: 0 .8rem; } [data-screen=sun] #go.ok span, [data-screen=sun] #go.bad span { color: #fff; } [data-screen=sun] #go.wait span { color: #000; }
+  [data-screen=sun] #go #go-word#go-word { color: inherit; } [data-screen=sun] #go.ok, [data-screen=sun] #go.bad { color: #fff; }
+  [data-screen=sun] #compare, [data-screen=sun] #compare .small { font-size: .82rem; } [data-screen=sun] #compare button { padding: .3rem .6rem; }
 
   /* From 1366 x 650 nothing scrolls. A smaller window may scroll (TEL-13) */
   @media (min-width: 1366px) and (min-height: 650px) { body { height: 100vh; overflow: hidden; } }
@@ -171,6 +218,7 @@
   @media (max-width: 1100px) {
     #bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     #page-config, #page-arm, #page-post, #flight-body, .maint { grid-template-columns: minmax(0, 1fr); }
+    #attitude .plot { min-height: 20rem; }
     #page-config, #page-arm, #page-post { grid-template-rows: none; }
     #hero { grid-template-columns: 1fr 1fr; } #verdict { grid-column: 1 / -1; }
     #hero .card { height: auto; }
@@ -179,6 +227,7 @@
     .group { grid-template-columns: 1fr 1fr; }
   }
 </style>
+<script>try { if (JSON.parse(localStorage.getItem('skybean_gs_screen_v1')) === 'sun') document.documentElement.dataset.screen = 'sun'; } catch (e) {}</script>
 </head>
 <body>
 
@@ -197,6 +246,7 @@
     <button id="tab-arm" class="tab">2 Arming</button>
     <button id="tab-flight" class="tab">3 Flight</button>
     <button id="tab-post" class="tab">4 Post-flight</button>
+    <button id="tab-logs" class="tab">5 Logs</button>
     <h1>SkyBean ground station</h1>
   </nav>
 </header>
@@ -255,8 +305,9 @@
       <p id="cfg-nonotes" class="muted">None.</p>
     </div>
     <div class="card">
-      <h2>Rocket class (on this laptop only)</h2>
-      <select id="class-select" aria-label="rocket class"></select>
+      <h2>Rocket class and screen (on this laptop only)</h2>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem"><select id="class-select" aria-label="rocket class"></select>
+        <select id="screen-select" aria-label="screen"><option value="dark">Screen: dark</option><option value="sun">Screen: sunlight</option></select></div>
       <div class="bands" style="margin-top:.5rem">
         <span>One parachute or main</span><input id="band-single-0" inputmode="decimal" aria-label="slowest, single"><span>to</span><input id="band-single-1" inputmode="decimal" aria-label="fastest, single"><span>m/s</span>
         <span>Drogue</span><input id="band-drogue-0" inputmode="decimal" aria-label="slowest, drogue"><span>to</span><input id="band-drogue-1" inputmode="decimal" aria-label="fastest, drogue"><span>m/s</span>
@@ -357,8 +408,13 @@
     <div class="card" id="charts">
       <div class="plot tall"><canvas id="chart-h" role="img" aria-label="height over time"></canvas></div>
       <div class="plot" style="flex:1.3"><canvas id="chart-v" role="img" aria-label="vertical speed over time"></canvas></div>
-      <div class="plot"><canvas id="chart-a" role="img" aria-label="acceleration over time"></canvas></div>
-      <div class="plot" style="flex:1.25"><canvas id="chart-t" role="img" aria-label="tilt over time"></canvas></div>
+      <div class="plot" id="plot-a"><canvas id="chart-a" role="img" aria-label="acceleration over time"></canvas></div>
+      <div class="plot" id="plot-t" style="flex:1.25"><canvas id="chart-t" role="img" aria-label="tilt over time"></canvas></div>
+    </div>
+    <div class="card" id="attitude">
+      <h2>Orientation</h2>
+      <div class="plot"><canvas id="rocket" role="img" aria-label="orientation of the rocket"></canvas></div>
+      <p id="attitude-note" class="muted small"></p>
     </div>
     <div class="card col">
       <div class="stats">
@@ -371,7 +427,7 @@
       <div class="grow"><h2 class="row">Events <button id="events-all" class="link hidden"></button></h2>
         <ol id="events-list" class="events"></ol>
         <p id="events-empty" class="muted">No events yet.</p></div>
-      <div class="small">
+      <div class="small" id="compare">
         <div class="row"><h2 style="margin:0">Compare with</h2><label for="expected">height</label><input id="expected" size="5" inputmode="decimal"><span>m</span></div>
         <div class="row" style="margin-top:.3rem"><label class="muted" for="ref-file" id="ref-name">an earlier recording</label>
           <button id="ref-pick" class="ghost small">Choose…</button><input type="file" id="ref-file" accept=".bin" hidden></div>
@@ -412,6 +468,23 @@
         <div class="row"><button id="next-btn" disabled>Ready for next flight</button><span class="muted small">Also stops the radio.</span></div>
       </div>
     </div>
+  </div>
+</section>
+
+<!-- ============================== 5. LOGS ============================== -->
+<section id="page-logs" class="hidden">
+  <div class="card">
+    <div class="row"><h2 style="margin:0">Files on the craft</h2><b id="logs-free"></b><span id="logs-note" class="muted"></span></div>
+    <div class="row">
+      <button id="logs-get" disabled>Download selected</button>
+      <button id="logs-delete" class="ghost danger" disabled>Delete selected…</button>
+      <button id="logs-refresh" class="ghost" disabled>Refresh</button>
+      <button id="logs-cancel" class="ghost hidden">Stop the download</button>
+      <span id="logs-busy" class="muted"></span>
+    </div>
+    <div class="scroll"><table id="logs-table">
+      <thead><tr><th><input type="checkbox" id="logs-all" aria-label="select all files" disabled></th><th>file</th><th>what</th><th>size</th><th>result</th><th>on this laptop</th><th></th></tr></thead>
+      <tbody id="logs-body"></tbody></table></div>
   </div>
 </section>
 </main>
@@ -1049,8 +1122,61 @@ function radioProof(x) {
 const sameClock = (uptimeMs, statusAge, tbootMs, frameAge) => Math.abs((uptimeMs + statusAge * 1000) - (tbootMs + frameAge * 1000)) < 3000;
 
 // Exported for the node test only; the page itself uses the functions above directly.
+/* ---- the orientation of the craft, from the values over WiFi. The world: x to the right, y away from the viewer, z up.
+   The rocket is along the x axis of the sensor (long_axis in flight_logic.c), and which end is the nose follows from how it
+   stands (FL-15). Gravity gives what is up; the gyro gives the turn around it, so that drifts: there is no compass. */
+
+const qmul = (a, b) => [a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+                        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]];
+const qrot = (q, v) => qmul(qmul(q, [0, ...v]), [q[0], -q[1], -q[2], -q[3]]).slice(1);
+// The turn around an axis (any length) over an angle in rad
+function qturn(axis, angle) {
+  const n = Math.hypot(...axis);
+  return n < 1e-9 ? [1, 0, 0, 0] : [Math.cos(angle / 2), ...axis.map((c) => c / n * Math.sin(angle / 2))];
+}
+// The part (0 to 1) of the shortest turn that brings direction v to straight up
+function qlevel(v, part) {
+  const c = Math.max(-1, Math.min(1, v[2])), axis = c < -0.9999 ? [1, 0, 0] : [v[1], -v[0], 0];
+  return qturn(axis, Math.acos(c) * part);
+}
+
+const newAttitude = () => ({ q: null, sign: 1, ms: null }); // q: from the sensor to the world
+// s: {ms, accel (m/s², up is positive at rest), gyro (rad/s)}
+function attitudeAdd(at, s) {
+  if (![s.ms, ...s.accel, ...s.gyro].every(Number.isFinite)) return;
+  const g = Math.hypot(...s.accel), still = Math.abs(g - 9.80665) < 1.5, up = s.accel.map((c) => c / (g || 1));
+  const dt = at.ms === null ? 0 : (s.ms - at.ms) / 1000;
+  if (dt < 0 || dt > 2) at.q = null; // the craft restarted, or a hole
+  at.ms = s.ms;
+  if (still && up[0] * at.sign < -0.5) at.sign = -at.sign;
+  if (!at.q) {
+    if (!still) return;
+    at.q = qlevel(up, 1);
+    const nose = qrot(at.q, [at.sign, 0, 0]); // a rocket that lies down starts with the nose to the right
+    if (Math.hypot(nose[0], nose[1]) > 0.2) at.q = qmul(qturn([0, 0, 1], -Math.atan2(nose[1], nose[0])), at.q);
+    return;
+  }
+  const rate = Math.hypot(...s.gyro);
+  if (rate > 0.03) at.q = qmul(at.q, qturn(s.gyro, rate * dt)); // below this it is the error of the sensor
+  if (still) at.q = qmul(qlevel(qrot(at.q, up), 0.5), at.q);
+  const n = Math.hypot(...at.q);
+  at.q = at.q.map((c) => c / n);
+}
+// Two directions in the world: where the nose points, and where the marked fin points
+const attitudePose = (at) => (at.q ? { nose: qrot(at.q, [at.sign, 0, 0]), side: qrot(at.q, [0, 1, 0]) } : null);
+// With only the tilt (the radio frame): drawn leaning to the right
+const tiltPose = (deg) => { const a = deg * Math.PI / 180, r = 0.6; return { nose: [Math.sin(a), 0, Math.cos(a)], side: [Math.cos(a) * Math.cos(r), -Math.sin(r), -Math.sin(a) * Math.cos(r)] }; };
+
+// What a file on the craft is
+const logKind = (name) => (/^flight_\d+\.bin$/.test(name) ? 'flight' : /^flight_\d+\.tmp$/.test(name) ? 'flight, not closed yet' : name === 'events.txt' ? 'list of events' : /^log_.*\.csv$/.test(name) ? 'log of older firmware' : 'other');
+// Flights first and the newest on top, then the rest by name
+function sortLogs(files) {
+  const nr = (f) => (/^flight_(\d+)\./.exec(f.name) || [])[1];
+  return [...files].sort((a, b) => (nr(a) && nr(b) ? nr(b) - nr(a) : nr(a) ? -1 : nr(b) ? 1 : a.name < b.name ? -1 : 1));
+}
+
 if (typeof module !== 'undefined' && module.exports)
-  module.exports = { readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
+  module.exports = { newAttitude, attitudeAdd, attitudePose, tiltPose, logKind, sortLogs, readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
                      parseDongleLine, framesToCsv, csvRow, CSV_HEADER, STATES, stateName,
                      EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf, planOf, planSummary, newTracker, trackerAdd, judge,
                      phaseSteps, charges, flightResults, goList, radioProof, sameClock, ROCKET_CLASSES, descentKind };
@@ -1369,10 +1495,11 @@ function renderFlight() {
   chips('chan-chips', f ? f.channels | (tr.steps.launch || tr.steps.landed ? tr.fired : 0) : 0, CH_NAMES, []);
   chips('flag-chips', f ? f.flags : 0, FLAG_NAMES, [8, 16, 32]);
   $('events-empty').classList.toggle('hidden', view.events.length > 0);
-  renderEvents('events-list', 'events-all', 3);
+  renderEvents('events-list', 'events-all', INK === INKS.sun ? 2 : 3);
   const top = view.store.length ? maxHeight(view) : null;
   text('hero-max', top === null ? '–' : fmtHeight(top));
   renderAge();
+  renderAttitude();
 }
 
 // The highest point of this session. Remembers how far it looked, so a long wait at the pad costs nothing
@@ -1476,6 +1603,147 @@ function fetchFile(path) {
 $('log-bin').addEventListener('click', () => fetchFile('/api/logs/download?name=' + encodeURIComponent($('log-pick').value)));
 $('log-csv').addEventListener('click', () => fetchFile('/api/logs/download?format=csv&name=' + encodeURIComponent($('log-pick').value)));
 
+/* ---- all files on the craft: list, download, delete ---- */
+
+const HAVE_KEY = 'skybean_gs_downloaded_v1';
+let logFiles = null, logKey = '', logListBusy = false, logBusy = null, logSummaryBusy = false; // logBusy: {text, stop} of a running download or delete
+let logPicked = new Set();
+const logResults = new Map();  // name/size -> the summary, null: no flight in it
+const logId = (f) => f.name + '/' + f.size;
+const haveLog = (f) => store.get(HAVE_KEY, []).includes(host + '/' + logId(f)); // with the size: a number can be used again after a delete
+const logSize = (n) => (n < 1000 ? n + ' B' : n < 1e6 ? (n / 1000).toFixed(0) + ' kB' : (n / 1e6).toFixed(1) + ' MB');
+
+async function loadLogList(again) {
+  const key = connection + '/' + state + '/' + (live.tr.steps.landed ? live.tr.start : '');
+  if (!host || logListBusy || logBusy || (!again && (logKey === key || !statusFresh()))) return;
+  logListBusy = true;
+  const mine = connection;
+  try {
+    const res = await fetch(api('/api/logs'), { signal: AbortSignal.timeout(8000) }), files = (await res.json()).files;
+    if (mine !== connection) return;
+    logFiles = sortLogs(files);
+    logPicked = new Set([...logPicked].filter((n) => files.some((f) => f.name === n && !f.active)));
+    logKey = files.some((f) => f.active) ? '' : key; // a file that is still being written: ask again
+    text('logs-note', files.length ? '' : 'There are no files on the craft.');
+  } catch (e) {
+    if (mine === connection) text('logs-note', 'The list could not be read. Trying again.');
+  } finally { logListBusy = false; if (mine === connection) scheduleRender(); }
+}
+// The result of each flight, one at a time: the craft answers one request at a time and needs about a second for each
+async function loadLogResults() {
+  const f = logFiles && !logBusy && !logSummaryBusy && statusFresh() && onGround() && logFiles.find((x) => logKind(x.name) === 'flight' && !x.active && !logResults.has(logId(x)));
+  if (!f) return;
+  logSummaryBusy = true;
+  const mine = connection;
+  let r = null;
+  try {
+    const res = await fetch(api('/api/logs/summary?name=' + encodeURIComponent(f.name)), { signal: AbortSignal.timeout(20000) });
+    if (res.ok) r = await res.json();
+  } catch (e) {}
+  logSummaryBusy = false;
+  if (mine === connection) { logResults.set(logId(f), r); scheduleRender(); }
+}
+function logResult(f) {
+  if (logKind(f.name) !== 'flight') return '';
+  if (!logResults.has(logId(f))) return '…';
+  const r = logResults.get(logId(f));
+  return !r ? 'no result in this file' : `${r.max_height_m.toFixed(0)} m, ` + (r.landed ? `${r.duration_s.toFixed(0)} s, landed at ${r.landing_speed_ms.toFixed(1)} m/s` : 'no landing recorded');
+}
+function renderLogs() {
+  if (!logBusy) { loadLogList(); loadLogResults(); }
+  const files = host && logFiles ? logFiles : [], picked = files.filter((f) => logPicked.has(f.name)), free = files.filter((f) => !f.active);
+  if (!host) text('logs-note', 'Connect to the craft over WiFi to see its files.');
+  text('logs-free', host && lastStatus ? `${lastStatus.free_kb} kB free${lastStatus.free_kb < 1200 ? ', a very long flight may not fit' : ''}` : '');
+  look('logs-free', lastStatus && lastStatus.free_kb < 1200 ? 'warn' : '');
+  text('logs-busy', logBusy ? logBusy.text : picked.length ? `${picked.length} selected, ${logSize(picked.reduce((a, f) => a + f.size, 0))}` : '');
+  $('logs-cancel').classList.toggle('hidden', !(logBusy && logBusy.stop));
+  $('logs-get').disabled = $('logs-delete').disabled = !picked.length || !!logBusy;
+  $('logs-refresh').disabled = !host || !!logBusy;
+  $('logs-all').disabled = !free.length || !!logBusy;
+  $('logs-all').checked = !!free.length && picked.length === free.length;
+  $('logs-all').indeterminate = picked.length > 0 && picked.length < free.length;
+  const rows = files.map((f) => [f.name, f.size, f.active, logPicked.has(f.name), logResult(f), haveLog(f)]);
+  rebuild('logs-body', [rows, !!logBusy], () => files.map((f, i) => {
+    const button = (name, cls, does) => el('button', { type: 'button', className: cls, textContent: name, disabled: f.active || !!logBusy, onclick: does, ariaLabel: `${name} ${f.name}` });
+    const box = el('input', { type: 'checkbox', checked: rows[i][3], disabled: f.active || !!logBusy, ariaLabel: 'select ' + f.name });
+    box.addEventListener('change', () => { if (box.checked) logPicked.add(f.name); else logPicked.delete(f.name); renderLogs(); });
+    const kind = logKind(f.name);
+    return el('tr', {}, el('td', {}, box), el('td', {}, el('b', { textContent: f.name })), el('td', { textContent: kind + (f.active ? ', in use' : '') }), el('td', { textContent: logSize(f.size) }),
+      el('td', { textContent: rows[i][4] }), el('td', { textContent: rows[i][5] ? '✓ downloaded' : '–' }),
+      el('td', {}, kind === 'flight' ? button('CSV', 'ghost', () => getLogs([f], true)) : '', button('Download', 'ghost', () => getLogs([f])), button('Delete…', 'ghost danger', () => deleteLogs([f]))));
+  }));
+}
+
+// Through this page and not with a link: only then it is known that the whole file arrived
+async function getLogs(files, csv) {
+  if (logBusy || !host) return;
+  const stop = new AbortController(), mine = connection, failed = [];
+  logBusy = { text: '', stop };
+  try {
+    for (const [i, f] of files.entries()) {
+      const name = csv ? f.name.replace(/\.bin$/, '.csv') : f.name, say = (n) => { logBusy.text = `${name}: ${logSize(n)}${csv ? '. The craft needs about half a minute for a CSV and answers late meanwhile.' : ' of ' + logSize(f.size)}${files.length > 1 ? ` (${i + 1} of ${files.length})` : ''}`; };
+      say(0);
+      scheduleRender();
+      try {
+        const res = await fetch(api(`/api/logs/download?${csv ? 'format=csv&' : ''}name=${encodeURIComponent(f.name)}`), { signal: stop.signal });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'the craft refused');
+        const parts = [], from = res.body.getReader();
+        let size = 0, last = seconds();
+        // Without anything for 15 s the connection is gone
+        const watch = setInterval(() => { if (seconds() - last > 15) from.cancel().catch(() => {}); }, 1000);
+        let cut = false;
+        try {
+          for (;;) {
+            const { done, value } = await from.read();
+            if (done) { cut = seconds() - last > 14; break; }
+            parts.push(value); size += value.length; last = seconds();
+            say(size);
+            scheduleRender();
+          }
+        } finally { clearInterval(watch); }
+        if (cut || !size || (!csv && size < f.size)) throw new Error('not complete');
+        downloadBlob(new Blob(parts), name, 'application/octet-stream');
+        if (!csv) store.set(HAVE_KEY, [...store.get(HAVE_KEY, []).filter((x) => x !== host + '/' + logId(f)), host + '/' + logId(f)].slice(-300));
+      } catch (e) {
+        if (stop.signal.aborted || mine !== connection) break;
+        failed.push(`${name}: ${e.name === 'TypeError' ? 'no answer from the craft' : e.message}`);
+      }
+    }
+  } finally { logBusy = null; scheduleRender(); }
+  if (failed.length && mine === connection) await ask('Not downloaded', 'These files were not saved. Try again.', failed);
+}
+async function deleteLogs(files) {
+  if (logBusy || !host || !files.length) return;
+  const mine = connection, missing = files.filter((f) => !haveLog(f)), failed = [];
+  if (!await ask(files.length === 1 ? `Delete ${files[0].name}?` : `Delete ${files.length} files?`,
+    'They are removed from the craft for good. ' + (missing.length ? 'Not downloaded with this page: ' + (missing.length === files.length && files.length > 1 ? 'none of them was.' : missing.length + ' of ' + files.length + '.') : 'All of them were downloaded with this page.'),
+    files.slice(0, 12).map((f) => `${f.name}, ${logSize(f.size)}: ${haveLog(f) ? 'downloaded' : 'NOT downloaded'}`).concat(files.length > 12 ? [`and ${files.length - 12} more`] : []), 'Delete', true)) return;
+  if (mine !== connection || logBusy) return;
+  logBusy = { text: 'deleting…' };
+  try {
+    for (const f of files) {
+      renderLogs();
+      try {
+        const res = await privilegedFetch('/api/logs?name=' + encodeURIComponent(f.name), { method: 'DELETE' });
+        if (mine !== connection) return;
+        if (!res) break; // no login
+        if (res.ok) logPicked.delete(f.name);
+        else failed.push(`${f.name}: ${(await res.json().catch(() => ({}))).error || 'the craft refused'}`);
+      } catch (e) { failed.push(`${f.name}: no answer from the craft, look in the list if it is gone`); break; }
+    }
+  } finally { logBusy = null; }
+  craftLogKey = ''; // the list on Post-flight
+  await loadLogList(true);
+  refreshStatus();
+  if (failed.length) await ask('Not deleted', '', failed);
+}
+const pickedLogs = () => (logFiles || []).filter((f) => logPicked.has(f.name));
+$('logs-get').addEventListener('click', () => getLogs(pickedLogs()));
+$('logs-delete').addEventListener('click', () => deleteLogs(pickedLogs()));
+$('logs-refresh').addEventListener('click', () => loadLogList(true));
+$('logs-cancel').addEventListener('click', () => { if (logBusy && logBusy.stop) logBusy.stop.abort(); });
+$('logs-all').addEventListener('change', () => { logPicked = new Set($('logs-all').checked ? logFiles.filter((f) => !f.active).map((f) => f.name) : []); renderLogs(); });
+
 /* ---- the fixed bar (TEL-14) and the arming tab ---- */
 
 // The newest answer about the phase, from the radio or WiFi
@@ -1524,7 +1792,7 @@ function renderBar() {
 const recState = () => (!recording ? '' : !recHandle ? 'memory' : recError ? 'error' : 'file');
 const FIX = {
   craft: ['Connect…', () => openPanel()], dongle: ['Connect…', () => connectSerial()], recording: ['Record to a file…', () => startRecording()],
-  settings: ['Open', () => showTab('config')], telemetry: ['Open', () => { showTab('config'); showGroup('Radio'); }]
+  settings: ['Open', () => showTab('config')], memory: ['Open the logs', () => showTab('logs')], telemetry: ['Open', () => { showTab('config'); showGroup('Radio'); }]
 };
 function renderArm() {
   const st = statusFresh() ? lastStatus : null, telemetry = cfg ? cfg.telemetry : null;
@@ -1548,7 +1816,7 @@ function renderArm() {
   rebuild('go-list', [list, telemetry && telemetry.channel, !!port], () => list.map((x) => el('li', {},
     el('span', { className: 'm ' + x.level + (x.level === 'warn' ? ' warn' : ''), textContent: { ok: '✓ OK', warn: '! OK', no: '✖ NO' }[x.level] }),
     el('b', { textContent: x.name }), el('span', {}, ...longText(x.text, 110, x.name)),
-    x.level === 'no' && fix[x.key] && !(x.key === 'craft' && st) ? el('button', { type: 'button', className: 'ghost small', textContent: fix[x.key][0], onclick: fix[x.key][1] }) : '')));
+    (x.level === 'no' || x.key === 'memory' && x.level === 'warn') && fix[x.key] && !(x.key === 'craft' && st) ? el('button', { type: 'button', className: 'ghost small', textContent: fix[x.key][0], onclick: fix[x.key][1] }) : '')));
   text('radio-proof', isArmed || flying ? (proof.ok ? '✓ ' : '✖ ') + proof.text : 'The craft sends only while it is armed, so the radio cannot be tested before.');
   look('radio-proof', isArmed || flying ? (proof.ok ? 'ok' : 'bad') : 'muted');
   $('radio-proof').style.color = isArmed && proof.ok ? 'var(--oktext)' : '';
@@ -1564,6 +1832,7 @@ function renderNow() {
   if (tab === 'arm') renderArm();
   if (tab === 'flight') { renderFlight(); drawCharts(); }
   if (tab === 'post') renderPost();
+  if (tab === 'logs') renderLogs();
 }
 function scheduleRender() {
   if (renderPending) return;
@@ -1571,11 +1840,25 @@ function scheduleRender() {
   requestAnimationFrame(() => { renderPending = false; renderNow(); });
 }
 // Without frames the ages go on (TEL-15). A hidden page gets no animation frames, so not through scheduleRender
-setInterval(() => { renderBar(); if (tab === 'arm') renderArm(); if (tab === 'flight') renderFlight(); if (tab === 'post') loadCraftLog(); }, 250);
+setInterval(() => { renderBar(); if (tab === 'arm') renderArm(); if (tab === 'flight') renderFlight(); if (tab === 'post') loadCraftLog(); if (tab === 'logs') renderLogs(); }, 250);
 
 /* ---------------------------------------------------------------- the charts (TEL-04): one time axis */
 
-const INK = { line: '#4da3ff', grid: '#2c3442', text: '#9aa3b2', strong: '#e6e9ee', area: 'rgba(154,163,178,.20)', ref: '#8b7fb0', sim: 'rgba(45,190,170,.24)', simEdge: 'rgba(45,190,170,.75)' };
+const INKS = {
+  dark: { line: '#4da3ff', grid: '#2c3442', text: '#9aa3b2', strong: '#e6e9ee', area: 'rgba(154,163,178,.20)', ref: '#8b7fb0', sim: 'rgba(45,190,170,.24)', simEdge: 'rgba(45,190,170,.75)', wide: 2, font: '',
+          body: [226, 230, 238], nose: [240, 130, 40], fin: [77, 163, 255], mark: [240, 130, 40], old: [120, 128, 142], edge: 'rgba(0,0,0,.35)' },
+  sun: { line: '#0038a8', grid: '#c4c4c4', text: '#222', strong: '#000', area: 'rgba(0,0,0,.13)', ref: '#a3007a', sim: 'rgba(0,130,80,.22)', simEdge: '#00703f', wide: 3.5, font: '600 ',
+         body: [250, 250, 250], nose: [225, 80, 0], fin: [0, 70, 200], mark: [225, 80, 0], old: [170, 170, 170], edge: '#000' }
+};
+const SCREEN_KEY = 'skybean_gs_screen_v1';
+let INK = INKS.dark;
+function setScreen(which) {
+  INK = INKS[which] || INKS.dark;
+  if (INK === INKS.sun) document.documentElement.dataset.screen = 'sun'; else delete document.documentElement.dataset.screen;
+  $('screen-select').value = INK === INKS.sun ? 'sun' : 'dark';
+}
+$('screen-select').addEventListener('change', () => { store.set(SCREEN_KEY, $('screen-select').value); setScreen($('screen-select').value); scheduleRender(); });
+setScreen(store.get(SCREEN_KEY, 'dark'));
 let hover = null; // the time under the mouse, on all charts
 
 function niceStep(range, target) {
@@ -1593,7 +1876,7 @@ function drawChart(canvas, o) {
   const g = canvas.getContext('2d'), size = em * 0.8;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
-  g.font = size + 'px system-ui, sans-serif';
+  g.font = INK.font + size + 'px system-ui, sans-serif';
   const pad = { l: 3.6 * em, r: 0.6 * em, t: 1.2 * em, b: o.axis ? 1.4 * em : 0.2 * em }; // the title has its own strip, so it never hides a peak
   const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
   const title = (extra) => { g.textAlign = 'left'; g.fillStyle = INK.strong; g.fillText(o.label + extra, pad.l, 0.95 * em); };
@@ -1641,15 +1924,15 @@ function drawChart(canvas, o) {
     for (const b of band) g.lineTo(X(b[0]), Y(b[2]));
     for (const b of [...band].reverse()) g.lineTo(X(b[0]), Y(b[1]));
     g.fill();
-    for (const c of [1, 2]) line(band.map((b) => [b[0], b[c]]), INK.simEdge, 1);
+    for (const c of [1, 2]) line(band.map((b) => [b[0], b[c]]), INK.simEdge, INK.wide / 2);
   }
-  if (o.ref) line(o.ref, INK.ref, 1.5);
+  if (o.ref) line(o.ref, INK.ref, INK.wide * 0.75);
   g.setLineDash([6, 4]);
   for (const l of o.lines || []) line([[o.x0, l.v], [o.x1, l.v]], INK.text, 1);
   g.setLineDash([2, 3]);
   for (const m of o.marks) { g.strokeStyle = INK.text; g.lineWidth = 1; g.beginPath(); g.moveTo(X(m.t), pad.t); g.lineTo(X(m.t), h - pad.b); g.stroke(); }
   g.setLineDash([]);
-  line((function* () { for (let i = o.from; i < o.frames.length; i++) yield [o.frames[i].t, o.pick(o.frames[i])]; })(), INK.line, 2);
+  line((function* () { for (let i = o.from; i < o.frames.length; i++) yield [o.frames[i].t, o.pick(o.frames[i])]; })(), INK.line, INK.wide);
   g.restore();
 
   g.fillStyle = INK.text; g.textAlign = 'right';
@@ -1709,8 +1992,9 @@ function heightChart(v, s) {
 function drawCharts() {
   const s = span(view), tr = view.tr, flown = tr.steps.launch, marks = marksOf(tr), b = bands();
   const areas = flown ? descentAreas(tr, view.store, s.from).map((a) => ({ t0: a.t0, t1: a.t1, lo: -b[a.kind][1], hi: -b[a.kind][0] })) : [];
+  const short = !$('chart-t').clientHeight; // the sunlight screen has two charts: the time is under the second one
   drawChart($('chart-h'), heightChart(view, s));
-  drawChart($('chart-v'), { ...s, marks, pick: (f) => f.vz_dm_s / 10, label: 'vertical speed (m/s)' + (areas.length ? ', grey: normal descent' : ''), unit: 'm/s', least: [-5, 5], areas, ref: refPoints(s.zero, 2, flown), band: simFor(tr, s, 'v') });
+  drawChart($('chart-v'), { ...s, marks, pick: (f) => f.vz_dm_s / 10, label: 'vertical speed (m/s)' + (areas.length ? ', grey: normal descent' : ''), unit: 'm/s', least: [-5, 5], areas, ref: refPoints(s.zero, 2, flown), axis: short, band: simFor(tr, s, 'v') });
   drawChart($('chart-a'), { ...s, marks, pick: (f) => f.accel_dm_s2 / 10, label: 'acceleration (m/s²), 9.8 at rest', unit: 'm/s²', least: [0, 20], band: simFor(tr, s, 'a') });
   drawChart($('chart-t'), { ...s, marks, pick: (f) => f.tilt_deg, label: 'tilt (°)', unit: '°', least: [0, 30], axis: true, band: simFor(tr, s, 'tilt') });
 }
@@ -1726,6 +2010,96 @@ for (const id of ['chart-h', 'chart-v', 'chart-a', 'chart-t', 'chart-post']) {
   $(id).addEventListener('mouseleave', () => { hover = null; scheduleRender(); });
 }
 window.addEventListener('resize', scheduleRender);
+
+/* ---- the rocket in 3D ---- */
+
+let attitude = newAttitude();
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const unit = (v) => { const n = Math.hypot(...v) || 1; return v.map((c) => c / n); };
+
+// The faces of the model: {p: corners, n: outward direction (null: seen from both sides), c: which colour}. The nose is +z,
+// the marked fin and the stripe are at +x
+const ROCKET = (() => {
+  const faces = [], N = 20, R = 0.13;
+  const rings = [[-1.02, 0.07], [-0.96, 0.08], [-0.96, R], [-0.7, R], [-0.45, R], [-0.2, R], [0.05, R], [0.3, R], [0.5, R], [0.65, R * 0.93], [0.8, R * 0.74], [0.92, R * 0.43], [1, 0.004]];
+  const at = (z, r, i) => { const a = (i - 0.5) / N * 2 * Math.PI; return [r * Math.cos(a), r * Math.sin(a), z]; };
+  for (let k = 0; k + 1 < rings.length; k++) for (let i = 0; i < N; i++) {
+    const [z0, r0] = rings[k], [z1, r1] = rings[k + 1], a = i / N * 2 * Math.PI, slope = Math.atan2(r0 - r1, z1 - z0);
+    faces.push({ p: [at(z0, r0, i), at(z0, r0, i + 1), at(z1, r1, i + 1), at(z1, r1, i)], n: [Math.cos(slope) * Math.cos(a), Math.cos(slope) * Math.sin(a), Math.sin(slope)],
+      c: k < 2 ? 'old' : k >= 8 ? 'nose' : i === 0 ? 'mark' : 'body' });
+  }
+  faces.push({ p: Array.from({ length: N }, (_, i) => at(-1.02, 0.07, i)), n: [0, 0, -1], c: 'old' });
+  // Fins in three strips, so that they sort well against the body
+  for (let f = 0; f < 4; f++) {
+    const c = [1, 0, -1, 0][f], s = [0, 1, 0, -1][f], out = (r, z) => [r * c, r * s, z], S = [0, 1 / 3, 2 / 3, 1];
+    for (let j = 0; j < 3; j++) {
+      const r = [S[j], S[j + 1]].map((x) => R + x * 0.27), low = [S[j], S[j + 1]].map((x) => -0.93 - x * 0.12), high = [S[j], S[j + 1]].map((x) => -0.5 - x * 0.32);
+      faces.push({ p: [out(r[0], low[0]), out(r[1], low[1]), out(r[1], high[1]), out(r[0], high[0])], n: null, flat: [-s, c, 0], c: f ? 'fin' : 'mark' });
+    }
+  }
+  return faces;
+})();
+
+let shown = null, wanted = null, turning = false; // {nose, side, old}; shown follows wanted, so 5 values per second look smooth
+function drawRocket() {
+  const canvas = $('rocket'), w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h || !shown) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const g = canvas.getContext('2d'), tip = 0.28, se = Math.sin(tip), ce = Math.cos(tip), size = Math.min(w / 2.25, h / 2.6);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const X = (p) => w / 2 + p[0] * size, Y = (p) => h * 0.47 - (p[2] * ce + p[1] * se) * size, far = (p) => p[1] * ce - p[2] * se; // seen a little from above
+  // The ground, and straight up
+  g.strokeStyle = INK.text; g.lineWidth = INK.wide / 2;
+  for (const r of [0.45, 0.9]) { g.beginPath(); g.ellipse(w / 2, Y([0, 0, -1.1]), r * size, r * size * se, 0, 0, 7); g.stroke(); }
+  g.setLineDash([5, 4]);
+  g.beginPath(); g.moveTo(w / 2, Y([0, 0, -1.1])); g.lineTo(w / 2, Y([0, 0, 1.15])); g.stroke();
+  g.setLineDash([]);
+  const z = shown.nose, x = shown.side, y = cross(z, x), turn = (v) => [0, 1, 2].map((i) => v[0] * x[i] + v[1] * y[i] + v[2] * z[i]);
+  const light = unit([-0.5, -0.7, 0.6]), faces = [];
+  for (const f of ROCKET) {
+    const n = turn(f.n || f.flat);
+    if (f.n && far(n) >= 0) continue; // the back
+    const p = f.p.map(turn), l = f.n ? Math.max(0, dot(n, light)) : Math.abs(dot(n, light));
+    faces.push({ p, d: p.reduce((a, q) => a + far(q), 0) / p.length, shade: 0.5 + 0.5 * l, rgb: INK[shown.old ? 'old' : f.c], fin: !f.n });
+  }
+  g.lineJoin = 'round';
+  for (const f of faces.sort((a, b) => b.d - a.d)) {
+    const color = `rgb(${f.rgb.map((c) => Math.round(c * f.shade)).join()})`;
+    g.beginPath();
+    for (const q of f.p) g.lineTo(X(q), Y(q));
+    g.closePath();
+    g.fillStyle = g.strokeStyle = color; g.lineWidth = 0.8; // the line closes the seams
+    g.fill(); g.stroke();
+  }
+}
+function turnRocket() {
+  turning = false;
+  if (tab !== 'flight' || !wanted) return;
+  if (!shown || document.hidden) shown = wanted;
+  const step = (a, b) => a.map((c, i) => c + (b[i] - c) * 0.2), off = Math.hypot(...[0, 1, 2].map((i) => wanted.nose[i] - shown.nose[i]), ...[0, 1, 2].map((i) => wanted.side[i] - shown.side[i]));
+  if (off < 0.004) shown = wanted;
+  else {
+    const nose = unit(step(shown.nose, wanted.nose)), s = step(shown.side, wanted.side), k = dot(s, nose), side = s.map((c, i) => c - k * nose[i]);
+    // Half a turn at once has no halfway: then the new position directly
+    shown = off > 1.9 || Math.hypot(...side) < 0.2 ? wanted : { nose, side: unit(side), old: wanted.old };
+  }
+  drawRocket();
+  if (shown !== wanted) { turning = true; requestAnimationFrame(turnRocket); }
+}
+// Which orientation is known now. On the ground over WiFi: all of it. In flight the acceleration does not show what is up,
+// and the radio frame holds only the tilt
+function renderAttitude() {
+  const f = view.tr.prev, wifi = view === live && wsFresh() && sameCraft() !== false && !(f && liveAge() < wsAge() && f.state !== S.PRELAUNCH && f.state !== S.ARMED && f.state !== S.LANDED);
+  const pose = wifi && !IN_FLIGHT.includes(state) && state !== 'LAUNCH' ? attitudePose(attitude) : null, deg = pose || wifi ? tilt : f ? f.tilt_deg : null;
+  const old = !wifi && view === live && liveAge() > STALE_WARN_S;
+  wanted = { ...(pose || tiltPose(deg === null ? 0 : deg)), old: old || deg === null };
+  text('attitude-note', deg === null ? 'No data yet.' : `${Math.round(deg)}° from vertical${old ? ', OLD' : ''}. ` + (pose ? 'Turns with the craft, over WiFi. No compass: the direction can drift.' : 'Only the tilt is known, not to which side.'));
+  $('rocket').setAttribute('aria-label', 'orientation of the rocket: ' + $('attitude-note').textContent);
+  if (!turning) { turning = true; requestAnimationFrame(turnRocket); }
+}
 
 /* ---- what to compare with ---- */
 
@@ -2088,7 +2462,7 @@ const fields = new Map(); // path -> {read, rule, box, error, group}
 const api = (path) => `http://${host}${path}`;
 const statusAge = () => (statusAt === null ? Infinity : seconds() - statusAt);
 const statusFresh = () => !!host && !!state && statusAge() < 4; // asked every second, with 3 s to answer
-const wsFresh = () => wsAt !== null && seconds() - wsAt < 4;
+const wsAge = () => (wsAt === null ? Infinity : seconds() - wsAt), wsFresh = () => wsAge() < 4;
 
 try { $('host-input').value = localStorage.getItem('skybean_gs_host_v1') || ''; } catch (e) {}
 
@@ -2126,7 +2500,13 @@ function disconnect() {
   state = '';
   armed = ready = false;
   cfg = lastStatus = statusAt = battMv = tilt = wsAt = craftLog = null;
-  craftLogKey = '';
+  craftLogKey = logKey = '';
+  logFiles = null;
+  logPicked.clear();
+  logResults.clear();
+  if (logBusy && logBusy.stop) logBusy.stop.abort();
+  attitude = newAttitude();
+  text('logs-note', '');
   $('log-pick').replaceChildren(el('option', { textContent: 'none' }));
   for (const id of ['log-pick', 'log-csv', 'log-bin']) $(id).disabled = true;
   text('log-note', '');
@@ -2385,6 +2765,8 @@ function connectWs() {
     try { d = JSON.parse(ev.data); } catch (e) { return; }
     wsAt = seconds();
     tilt = d.tilt;
+    attitudeAdd(attitude, { ms: d.t, accel: [d.ax, d.ay, d.az], gyro: [d.gx, d.gy, d.gz] });
+    if (tab === 'flight') renderAttitude();
     $('p-height').textContent = d.h.toFixed(1) + ' m';
     $('p-tilt').textContent = d.tilt.toFixed(0) + '°';
     $('p-press').textContent = (d.p / 100).toFixed(2) + ' hPa';
@@ -2801,7 +3183,7 @@ $('ota-file').addEventListener('change', async () => {
 
 /* ================================================================ tabs (TEL-12) */
 
-const TABS = ['config', 'arm', 'flight', 'post'];
+const TABS = ['config', 'arm', 'flight', 'post', 'logs'];
 let tab = 'config';
 function showTab(which) {
   tab = which;
