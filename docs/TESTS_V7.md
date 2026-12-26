@@ -56,6 +56,19 @@ The session found three more faults, all fixed: the web server closed new connec
 requests right after saving the settings), live data leaked memory until the device had no network any more, and the
 answer to an upload was sometimes lost because the restart came too soon.
 
+Third bench session (2026-12-26, commit `a4415ac` with the 32 KB instruction cache, SkyBean on USB, updates over the
+home network):
+
+| What | Result |
+|---|---|
+| Good signed update | 200 after 22 s, booted from `app1`, self-test passed, settings and flight logs unchanged, `ota_confirm_pending` true until the settings were saved |
+| Second good update, with a websocket and status polls running | 200 after 23 s, booted from `app0`, the rest the same. Status polls time out during the upload |
+| Tampered file (one bit changed), 3 times | 400 "the signature does not match the firmware key", the old firmware keeps running |
+| Upload cut off after 7 s, 3 times | The old firmware keeps running |
+
+Writing the firmware pauses the measurements: about 950 samples are missed per upload. That can only happen in
+`PRELAUNCH`, and the count starts again when the device is armed.
+
 Not tested yet, and why:
 
 - **On the device:** the OTA round-trip is verified (2026-12-25 bench, above). Still open: real power cuts
