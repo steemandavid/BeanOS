@@ -70,3 +70,32 @@ def lines(frames, mac="D0CF1309B5C0"):
         raw = telib.build_frame(f)
         out.append(f"T {mac} {raw[:21].hex()} {raw[21] | raw[22] << 8:04x}\n")
     return "".join(out)
+
+
+def from_simulation(rows, hz=5, seq=0, boot=10000, pad=4.0, seen=0.15, main_alt=150, dual=True, logger=False, noise=0.0, seed=1):
+    """A flight that follows a simulation: rows of (seconds since the liftoff, height, speed, measured acceleration, tilt).
+
+    seen: how long after the liftoff the craft sees the launch."""
+    import bisect, random
+    rng, times, out = random.Random(seed), [r[0] for r in rows], []
+    apogee, end = max(rows, key=lambda r: r[1])[0], rows[-1][0]
+    fired, events, k = 0, 0, 0
+    while (t := k / hz - pad) < end + 6:
+        k += 1
+        if t <= rows[0][0]: r = (t, 0.0, 0.0, 9.8, 2.0)
+        elif t >= end: r = (t, 0.0, 0.0, 9.8, 90.0)
+        else:
+            i = bisect.bisect_right(times, t); a, b = rows[i - 1], rows[i]
+            f = (t - a[0]) / (b[0] - a[0]); r = [x + (y - x) * f for x, y in zip(a, b)]
+        state = ARMED if t < seen else LAUNCH if t < 1 else ASCENT if t < apogee else (DROGUE if dual else DESCENT) if t < end + 2 else LANDED
+        if state >= LAUNCH: events |= telib.EVENT_LAUNCH
+        if state in (DROGUE, DESCENT, MAIN):
+            events |= telib.EVENT_APOGEE
+            if not logger: fired, events = fired | P0, events | telib.EVENT_DROGUE
+            if dual and t > apogee + 2 and r[1] < main_alt: fired, events, state = fired | P1, events | telib.EVENT_MAIN, MAIN
+        if state == LANDED: events |= telib.EVENT_LANDED
+        g = lambda s: rng.gauss(0, noise * s)
+        out.append(telib.Frame(seq=(seq + len(out)) & 0xFFFF, tboot_ms=boot + round((t + pad) * 1000), state=state, flags=0 if state == LANDED else 1, batt_mv=3950,
+                               height_dm=max(-32768, min(32767, round((r[1] + g(1)) * 10))), vz_dm_s=round((r[2] + g(1)) * 10), accel_dm_s2=round(abs(r[3] + g(1)) * 10),
+                               tilt_deg=max(0, min(180, round(r[4]))), channels=0 if state == LANDED else fired, events=events))
+    return out

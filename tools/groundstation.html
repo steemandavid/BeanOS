@@ -159,7 +159,7 @@
   dialog::backdrop { background: rgba(0,0,0,.6); }
   dialog h3 { margin: 0 0 .5rem; } dialog p { white-space: pre-line; }
   dialog ul { margin: .5rem 0; padding-left: 1.3rem; }
-  dialog input { width: 100%; margin: .6rem 0; font-size: 1.2rem; }
+  dialog input, dialog select { width: 100%; margin: .6rem 0; font-size: 1.2rem; }
 
   /* From 1366 x 650 nothing scrolls. A smaller window may scroll (TEL-13) */
   @media (min-width: 1366px) and (min-height: 650px) { body { height: 100vh; overflow: hidden; } }
@@ -372,10 +372,12 @@
         <ol id="events-list" class="events"></ol>
         <p id="events-empty" class="muted">No events yet.</p></div>
       <div class="small">
-        <h2>Compare with</h2>
-        <div class="row"><label for="expected">expected height</label><input id="expected" size="5" inputmode="decimal"><span>m</span></div>
+        <div class="row"><h2 style="margin:0">Compare with</h2><label for="expected">height</label><input id="expected" size="5" inputmode="decimal"><span>m</span></div>
         <div class="row" style="margin-top:.3rem"><label class="muted" for="ref-file" id="ref-name">an earlier recording</label>
           <button id="ref-pick" class="ghost small">Choose…</button><input type="file" id="ref-file" accept=".bin" hidden></div>
+        <div class="row" style="margin-top:.3rem;flex-wrap:nowrap"><label class="muted" for="sim-file" id="sim-name" style="white-space:nowrap">an OpenRocket simulation</label>
+          <span id="sim-width-row" class="hidden" style="white-space:nowrap">± <input id="sim-width" size="2" inputmode="numeric" aria-label="width of the expected band in percent"> %</span>
+          <button id="sim-pick" class="ghost small">Choose…</button><input type="file" id="sim-file" accept=".ork,.csv" hidden></div>
       </div>
     </div>
   </div>
@@ -391,7 +393,7 @@
     </div>
     <div class="card grow">
       <h2>Results</h2>
-      <table id="results"><thead><tr><th></th><th>radio</th><th id="log-head">log of the craft</th></tr></thead><tbody id="results-body"></tbody></table>
+      <table id="results"><thead><tr><th></th><th>radio</th><th id="log-head">log of the craft</th><th id="sim-head"></th></tr></thead><tbody id="results-body"></tbody></table>
       <p id="log-note" class="muted small" style="margin-top:.3rem"></p>
     </div>
   </div>
@@ -418,6 +420,7 @@
   <h3 id="dlg-title"></h3>
   <p id="dlg-text"></p>
   <ul id="dlg-list"></ul>
+  <select id="dlg-select" hidden aria-labelledby="dlg-text"></select>
   <input id="dlg-input" hidden aria-labelledby="dlg-text">
   <div class="row" style="justify-content:flex-end">
     <button id="dlg-yes"></button>
@@ -632,7 +635,7 @@ function trackerAdd(tr, f) {
 
   if (f.state < S.LAUNCH) return;
   const s = tr.steps, plan = tr.plan, at = { t: f.t, est };
-  if (inFlight && !s.launch) s.launch = at;
+  if (inFlight && !s.launch) s.launch = { ...at, gap: p ? f.t - p.t : 0 };
   tr.fired |= f.channels & 0x0F;
   tr.events |= f.events;
 
@@ -704,8 +707,8 @@ const PHASE_TEXT = ['The craft is disarmed.', 'Armed, waiting for the launch.', 
 const NO_DATA_S = 10, LATE_S = 3, CLIMB_PART = 0.4;
 
 // age: seconds since the last good packet (0 for a recording). bands: {single, drogue}. mixed: frames of more than one craft
-// -> {level, reasons, last}. The worst rule wins. This only informs: the craft decides everything itself
-function judge(tr, bands, age, mixed) {
+// sim: from simReasons. -> {level, reasons, last}. The worst rule wins. This only informs: the craft decides everything itself
+function judge(tr, bands, age, mixed, sim = []) {
   const f = tr.prev;
   if (!f) return { level: 'NO DATA', reasons: ['No frame received yet. The craft sends from the moment it is armed.'], last: null };
   const problem = [], check = [], s = tr.steps, plan = tr.plan;
@@ -724,6 +727,7 @@ function judge(tr, bands, age, mixed) {
   }
   // Every rocket tips over near the highest point, so the tilt only counts while it still climbs fast (seen in the 34 real logs)
   if ((f.state === S.LAUNCH || f.state === S.ASCENT) && f.tilt_deg > 30 && f.vz_dm_s > tr.vzPeak * CLIMB_PART) check.push(`Tilted ${f.tilt_deg}° in the climb.`);
+  check.push(...sim);
   if (f.flags & 16) check.push('Storage fault: the log on the craft may be incomplete.');
   if (f.flags & 32) check.push('Configuration warning on the craft.');
   if (tr.restarts) check.push('The craft restarted in flight.');
@@ -753,6 +757,194 @@ function phaseSteps(tr) {
   add('landed', 'Landed', s.landed);
   const last = out.map((x) => x.status).lastIndexOf('done');
   out.forEach((x, i) => { if (i < last && x.status === 'wait' && !['drogue', 'main'].includes(x.key)) x.status = 'unseen'; });
+  return out;
+}
+
+/* ---------------------------------------------------------------- a simulation of OpenRocket (TEL-19) */
+
+// The columns that are used: the key of version 26.11, then the names that 24.12 writes in the languages it has
+const SIM_COLUMNS = {
+  t: ['time', 'tijd', 'zeit', 'temps', 'tiempo', 'tempo', 'cas', 'czas', 'время', 'час', '時間', '时间', 'الوقت'],
+  h: ['altitude', 'hoogte', 'höhe', 'altitud', 'altezza', 'nadmorská výška', 'wysokość', 'высота', 'висота', '高度', 'الإرتفاع'],
+  v: ['velocity_z', 'vertical velocity', 'verticale snelheid', 'vertikalgeschwindigkeit', 'vitesse verticale', 'velocidad vertical', 'velocita\' verticale', 'velocidade vertical', 'svislá rychlost', 'prędkość pionowa', 'вертикальная скорость', 'вертикальна швидкість', '垂直方向速度', '垂直速度', 'السرعة العمودية'],
+  az: ['acceleration_z', 'vertical acceleration', 'verticale acceleratie', 'vertikalbeschleunigung', 'accélération verticale', 'aceleración vertical', 'accelerazione verticale', 'aceleração vertical', 'svislé zrychlení', 'przyspieszenie pionowe', 'вертикальное ускорение', 'вертикальне прискорення', '垂直方向加速度', '垂直加速度', 'التسارع العمودي'],
+  at: ['acceleration_total', 'total acceleration', 'totale acceleratie', 'gesamtbeschleunigung', 'accélération totale', 'aceleración total', 'accelerazione totale', 'aceleração total', 'celkové zrychlení', 'przyspieszenie całkowite', 'общее ускорение', 'загальне прискорення', 'total 加速度', '总加速度', 'التسارع الكلي'],
+  th: ['orientation_theta', 'vertical orientation (zenith)', 'verticale oriã«ntatie (zenith)', 'orientation verticale (zénith)', 'orientación vertical (zenit)', 'orientazione verticale (zenith)', 'orientação vertical (zênite)', 'svislá orientace (zenit)', 'orientacja pionowa (zenit)', 'вертикальная ориентация (зенит)', 'вертикальна орієнтація (зеніт)', '垂直方向（天頂角）', '垂直方向 (天顶角)', '(الذروة) الإتجاه العمودي', 'verticale oriëntatie (zenith)']
+};
+const SIM_UNITS = { // to seconds, m, m/s, m/s² and degrees
+  t: { s: 1, min: 60 }, h: { m: 1, km: 1000, ft: 0.3048, yd: 0.9144, mi: 1609.344, nmi: 1852 },
+  v: { 'm/s': 1, 'km/h': 1 / 3.6, 'ft/s': 0.3048, mph: 0.44704, kt: 0.51444445 },
+  a: { 'm/s²': 1, 'ft/s²': 0.3048, G: 9.80665 }, th: { '°': 1, rad: 180 / Math.PI, arcmin: 1 / 60 }
+};
+const SIM_WIDTH = 15; // % on each side, the start of B39
+const simColumn = (name) => Object.keys(SIM_COLUMNS).find((k) => SIM_COLUMNS[k].includes(name.trim().toLowerCase()));
+
+// rows: numbers in the units of the craft, columns: 't', 'h', ... of each. -> the simulation as the craft would measure it
+function newSimulation(name, status, columns, rows, events) {
+  const at = (k) => columns.indexOf(k);
+  if (at('t') < 0 || at('h') < 0) throw new Error('The time or the altitude is missing in it.');
+  const get = (r, k) => (at(k) >= 0 && Number.isFinite(r[at(k)]) ? r[at(k)] : null);
+  const first = rows.find((r) => get(r, 'h') > 0.05), end = events.ground_hit ?? Infinity;
+  if (!first) throw new Error('The rocket does not leave the ground in it.');
+  const start = events.liftoff ?? get(first, 't'), points = [];
+  for (const r of rows) {
+    const t = get(r, 't'), h = get(r, 'h'), az = get(r, 'az'), total = get(r, 'at'), th = get(r, 'th');
+    if (t === null || h === null || t > end || (points.length && t - start <= points[points.length - 1][0])) continue;
+    // OpenRocket gives the change of the speed: 0 at rest. The craft measures 9.8 at rest and 0 in free fall
+    const a = az === null ? null : Math.hypot(az + 9.80665, Math.sqrt(Math.max(0, (total ?? Math.abs(az)) ** 2 - az * az)));
+    const row = [t - start, h, get(r, 'v'), a, th === null ? null : 90 - th]; // its "zenith" is 90° when the nose points up
+    points.push(row.map((x) => (x === null ? null : Math.round(x * 1000) / 1000)));
+  }
+  if (points.length < 10) throw new Error('There are too few points in it.');
+  let top = points[0], fast = points[0];
+  for (const p of points) { if (p[1] > top[1]) top = p; if ((p[2] ?? 0) > (fast[2] ?? 0)) fast = p; }
+  return { name, status, points, height: top[1], apogee: top[0], speed: fast[2], burnout: fast[0], end: points[points.length - 1][0], landed: events.ground_hit !== undefined };
+}
+
+const unXml = (t) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(\w+));/gi, (all, dec, hex, word) =>
+  dec ? String.fromCodePoint(dec) : hex ? String.fromCodePoint(parseInt(hex, 16)) : { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" }[word] ?? all);
+
+// The document in an .ork file -> { sims, empty: names of simulations without saved results }
+function simulationsOfXml(xml) {
+  if (!/<openrocket[\s>]/.test(xml.slice(0, 2000))) throw new Error('This is not a file of OpenRocket.');
+  const sims = [], empty = [];
+  for (const [, attrs, body] of xml.matchAll(/<simulation(\s[^>]*)?>([\s\S]*?)<\/simulation>/g)) {
+    const name = unXml((/<name>([\s\S]*?)<\/name>/.exec(body) || [, 'Simulation'])[1]).trim(), status = (/status="(\w+)"/.exec(attrs || '') || [, ''])[1];
+    const branches = [...body.matchAll(/<databranch([^>]*)>([\s\S]*?)<\/databranch>/g)], before = sims.length;
+    for (const [, head, data] of branches) {
+      const columns = unXml((/\btypes="([^"]*)"/.exec(head) || [, ''])[1]).split(',').map(simColumn), events = {};
+      for (const [, e] of data.matchAll(/<event ([^>]*)>/g)) {
+        const type = (/\btype="(\w+)"/.exec(e) || [])[1], t = Number((/\btime="([^"]*)"/.exec(e) || [])[1]);
+        if (type === 'liftoff') events.liftoff ??= t;
+        if (type === 'groundhit') events.ground_hit ??= t;
+      }
+      const rows = [...data.matchAll(/<datapoint>([^<]*)<\/datapoint>/g)].map((m) => m[1].split(',').map((x, i) => Number(x) * (columns[i] === 'th' ? 180 / Math.PI : 1)));
+      const stage = branches.length > 1 ? ', ' + unXml((/\bname="([^"]*)"/.exec(head) || [, 'stage'])[1]) : '';
+      try { sims.push(newSimulation(name + stage, status, columns, rows, events)); } catch (e) { /* one stage or one simulation that is not usable */ }
+    }
+    if (sims.length === before) empty.push(name);
+  }
+  return { sims, empty };
+}
+
+// The CSV export of OpenRocket, with any separator, comment sign and units
+function simulationOfCsv(text, fileName) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+  const isData = (l) => /^[-+]?(\d|NaN)/.test(l), firstData = lines.findIndex(isData);
+  const sep = firstData < 0 ? null : (/^[-+\d.eENaN]+(.)/.exec(lines[firstData]) || [])[1];
+  if (!sep) throw new Error('There is no table of OpenRocket in this file.');
+  const count = lines[firstData].split(sep).length;
+  // "# Time (s),Altitude (m)": every column ends with its unit. With a space between the columns "(zenith) (°)" is one column
+  const titles = lines.slice(0, firstData).map((l) => l.replace(/^[^\p{L}(]+/u, '').split(new RegExp('(?<=\\))' + sep.replace(/[|\\^$*+?.()[\]{}]/, '\\$&') + (sep === ' ' ? '(?!\\()' : ''), 'u')))
+    .find((c) => c.length === count && c.every((x) => /\([^()]*\)$/.test(x)));
+  if (!titles) throw new Error('The names of the columns are missing. Export it again with "Include field descriptions".');
+  const factors = [], columns = titles.map((title, i) => {
+    const [, name, unit] = /^(.*?)\s*\(([^()]*)\)$/.exec(title), k = simColumn(name);
+    if (!k) return undefined;
+    factors[i] = SIM_UNITS[k === 'az' || k === 'at' ? 'a' : k][unit.trim()];
+    if (!factors[i]) throw new Error(`The unit "${unit}" of "${name}" is not known here.`);
+    return k;
+  });
+  const events = {}, rows = [];
+  for (const l of lines) {
+    if (isData(l)) { rows.push(l.split(sep).map((x, i) => Number(x) * (factors[i] || 1))); continue; }
+    const e = /Event (LIFTOFF|GROUND_HIT) occurred at t=([-\d.eE]+)/.exec(l);
+    if (e) events[e[1].toLowerCase()] ??= Number(e[2]);
+  }
+  const head = /^\W*(.*) \((Up to date|Out of date|Data loaded from a file|Imported data|Not simulated yet)\)$/.exec(lines[0]);
+  return newSimulation(head ? head[1] : fileName, head && head[2] === 'Out of date' ? 'outdated' : '', columns, rows, events);
+}
+
+const inflated = async (bytes, format) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format))).arrayBuffer());
+// An .ork is a zip with rocket.ork in it, a gzip or (old) plain XML
+async function orkDocument(b) {
+  if (b[0] === 0x1F && b[1] === 0x8B) return inflated(b, 'gzip');
+  if (b[0] !== 0x50 || b[1] !== 0x4B) return b;
+  const d = new DataView(b.buffer, b.byteOffset, b.length), utf8 = new TextDecoder();
+  let end = b.length - 22;
+  while (end >= 0 && d.getUint32(end, true) !== 0x06054B50) end--;
+  if (end < 0) throw new Error('The file is damaged or not complete.');
+  // From the list at the end: in front of the data itself the sizes can be missing
+  for (let p = d.getUint32(end + 16, true), n = d.getUint16(end + 10, true); n > 0; n--) {
+    const method = d.getUint16(p + 10, true), size = d.getUint32(p + 20, true), nameLen = d.getUint16(p + 28, true), at = d.getUint32(p + 42, true);
+    if (/\.ork$/i.test(utf8.decode(b.subarray(p + 46, p + 46 + nameLen)))) {
+      const from = at + 30 + d.getUint16(at + 26, true) + d.getUint16(at + 28, true), data = b.subarray(from, from + size);
+      return method === 0 ? data : inflated(data, 'deflate-raw');
+    }
+    p += 46 + nameLen + d.getUint16(p + 30, true) + d.getUint16(p + 32, true);
+  }
+  throw new Error('There is no rocket in this file.');
+}
+// -> { sims, empty }. An Error has a text for the user
+async function readSimulations(bytes, fileName) {
+  const zipped = (bytes[0] === 0x50 && bytes[1] === 0x4B) || (bytes[0] === 0x1F && bytes[1] === 0x8B);
+  let text;
+  try { text = new TextDecoder().decode(await orkDocument(bytes)); } catch (e) { throw e.name === 'Error' ? e : new Error('The file is damaged or not complete.'); }
+  return zipped || /^\s*(\uFEFF)?</.test(text) ? simulationsOfXml(text) : { sims: [simulationOfCsv(text, fileName)], empty: [] };
+}
+
+// The expected band: width in %, slack: how late the launch can be seen (s). -> { step, h, v, a, tilt } with [lowest, highest] for
+// every step after the launch, null where the simulation has no value. A flight that goes width % higher and comes down width %
+// faster stays in it. The smallest widths keep a band around zero
+const SIM_LEAST = { h: 10, v: 3, a: 3, tilt: 10 }, SIM_SEEN_S = 0.2;
+function simBand(sim, width, slack) {
+  const w = width / 100, p = sim.points, step = Math.max(0.1, sim.end / 3000), out = { step, h: [], v: [], a: [], tilt: [] };
+  const from = { h: 0, v: 0, a: 0, tilt: 0 }, col = { h: 1, v: 2, a: 3, tilt: 4 }, base = SIM_SEEN_S + slack;
+  const value = (t, c) => { // between two points
+    let lo = 0, hi = p.length - 1;
+    if (t <= p[0][0]) return p[0][c];
+    if (t >= p[hi][0]) return p[hi][c];
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (p[m][0] <= t) lo = m; else hi = m; }
+    return p[lo][c] === null || p[hi][c] === null ? null : p[lo][c] + (p[hi][c] - p[lo][c]) * (t - p[lo][0]) / (p[hi][0] - p[lo][0]);
+  };
+  for (let i = 0; i * step <= sim.end; i++) {
+    const t = i * step, down = Math.max(0, t - sim.apogee);
+    for (const k of ['h', 'v', 'a', 'tilt']) {
+      const c = col[k], dt = base + (k === 'a' ? w * Math.min(t, 1.3 * sim.burnout) : k === 'tilt' ? w / 2 * t : w * down);
+      let lo = Infinity, hi = -Infinity;
+      const see = (v) => { if (v !== null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } };
+      see(value(t - dt, c)); see(value(t + dt, c));
+      while (from[k] < p.length && p[from[k]][0] < t - dt) from[k]++;
+      for (let j = from[k]; j < p.length && p[j][0] <= t + dt; j++) see(p[j][c]);
+      if (lo > hi) { out[k].push(null); continue; }
+      const least = Math.max(SIM_LEAST[k], k === 'h' && down ? w * sim.height : 0, k === 'v' && down < 2 && sim.speed ? w * sim.speed : 0);
+      lo -= Math.max(least, w * Math.abs(lo)); hi += Math.max(least, w * Math.abs(hi));
+      if (k === 'h' || k === 'a') lo = Math.max(k === 'h' ? -SIM_LEAST.h : 0, lo);
+      if (k === 'tilt') { lo = 0; hi = Math.min(180, hi); } // more upright than expected is not wrong
+      out[k].push([lo, hi]);
+    }
+  }
+  return out;
+}
+const bandAt = (band, k, t) => (t >= 0 ? band[k][Math.round(t / band.step)] : null) || null;
+
+// Why the flight does not follow the simulation: [] or a text for each value that is outside the band for longer than SIM_OUT_S.
+// Only a reason to CHECK: the simulation can be wrong as well (B39)
+const SIM_OUT_S = 1, ACCEL_LIMIT = 225; // each axis of the sensor ends at 24 g
+function simReasons(tr, frames, band) {
+  const f = tr.prev, s = tr.steps;
+  if (!f || !band || !s.launch || s.launch.est || f.state < S.LAUNCH || f.state >= S.LANDED) return [];
+  const one = {
+    h: { name: 'Height', unit: 'm', v: (x) => (x.height_dm === HEIGHT_LIMIT_DM ? null : x.height_dm / 10) },
+    v: { name: 'Vertical speed', unit: 'm/s', v: (x) => x.vz_dm_s / 10 },
+    // After the highest point it is the shock of the parachute, and the rocket hangs in any direction
+    a: { name: 'Acceleration', unit: 'm/s²', v: (x) => (x.state <= S.ASCENT ? x.accel_dm_s2 / 10 : null) },
+    tilt: { name: 'Tilt', unit: '°', v: (x) => (x.state <= S.ASCENT && x.vz_dm_s > tr.vzPeak * CLIMB_PART ? x.tilt_deg : null) }
+  };
+  const out = [];
+  for (const k of ['h', 'v', 'a', 'tilt']) {
+    const wrong = (x) => {
+      const b = bandAt(band, k, x.t - s.launch.t), v = one[k].v(x);
+      if (!b || v === null || (falling(x.state) && (x.height_dm < 200 || Math.abs(x.vz_dm_s) < 5))) return false; // perhaps on the ground
+      return v > b[1] || v < (k === 'a' ? Math.min(b[0], ACCEL_LIMIT) : b[0]);
+    };
+    if (!wrong(f)) continue;
+    let i = frames.length - 1;
+    while (i > tr.start && frames[i - 1].t >= s.launch.t && wrong(frames[i - 1])) i--;
+    if (f.t - frames[i].t < SIM_OUT_S) continue;
+    const [lo, hi] = bandAt(band, k, f.t - s.launch.t);
+    out.push(`${one[k].name} ${one[k].v(f).toFixed(0)} ${one[k].unit}, the simulation expects ${lo.toFixed(0)} to ${hi.toFixed(0)}.`);
+  }
   return out;
 }
 
@@ -858,7 +1050,7 @@ const sameClock = (uptimeMs, statusAge, tbootMs, frameAge) => Math.abs((uptimeMs
 
 // Exported for the node test only; the page itself uses the functions above directly.
 if (typeof module !== 'undefined' && module.exports)
-  module.exports = { dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
+  module.exports = { readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
                      parseDongleLine, framesToCsv, csvRow, CSV_HEADER, STATES, stateName,
                      EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf, planOf, planSummary, newTracker, trackerAdd, judge,
                      phaseSteps, charges, flightResults, goList, radioProof, sameClock, ROCKET_CLASSES, descentKind };
@@ -901,7 +1093,7 @@ const setLong = (id, t, max, title) => rebuild(id, t, () => longText(t, max, tit
 /* One dialog at a time; the next one waits. Never alert(), confirm() or prompt(): they stop the whole page, with the
    reception of the frames and the age of the last packet (TEL-15) */
 let dialogs = Promise.resolve();
-function openDialog({ title, text: words = '', items = [], yes = '', danger = false, input = null }) {
+function openDialog({ title, text: words = '', items = [], yes = '', danger = false, input = null, choices = null }) {
   const shown = dialogs.then(() => new Promise((resolve) => {
     $('dlg-title').textContent = title;
     $('dlg-text').textContent = words;
@@ -911,13 +1103,15 @@ function openDialog({ title, text: words = '', items = [], yes = '', danger = fa
     $('dlg-yes').className = danger ? 'danger' : '';
     $('dlg-no').textContent = yes ? 'Cancel' : 'Close';
     $('dlg-input').hidden = !input;
+    $('dlg-select').hidden = !choices;
+    $('dlg-select').replaceChildren(...(choices || []).map((t, i) => el('option', { textContent: t, value: String(i) })));
     Object.assign($('dlg-input'), { value: '', type: 'text', autocomplete: 'off', inputMode: 'text' }, input || {});
     const dlg = $('dlg');
     dlg.returnValue = '';
     dlg.addEventListener('close', () => {
       const ok = dlg.returnValue === 'yes', value = $('dlg-input').value;
       $('dlg-input').value = ''; // it can be a password
-      resolve(input ? (ok ? value : null) : ok);
+      resolve(choices ? (ok ? Number($('dlg-select').value) : null) : input ? (ok ? value : null) : ok);
     }, { once: true });
     dlg.showModal();
   }));
@@ -1143,7 +1337,7 @@ const WORD = { 'NO DATA': ['–', ''], PROBLEM: ['✖', 'problem'], CHECK: ['!',
 
 function renderFlight() {
   const { tr } = view, f = tr.prev, isLive = view === live, age = isLive ? liveAge() : 0;
-  const v = judge(tr, bands(), age, isLive && macs.size > 1);
+  const v = judge(tr, bands(), age, isLive && macs.size > 1, simReasons(tr, view.store, bandOf(tr)));
   const [mark, cls] = WORD[v.level];
   text('verdict-word', mark + ' ' + v.level);
   look('verdict', 'card ' + cls);
@@ -1175,7 +1369,7 @@ function renderFlight() {
   chips('chan-chips', f ? f.channels | (tr.steps.launch || tr.steps.landed ? tr.fired : 0) : 0, CH_NAMES, []);
   chips('flag-chips', f ? f.flags : 0, FLAG_NAMES, [8, 16, 32]);
   $('events-empty').classList.toggle('hidden', view.events.length > 0);
-  renderEvents('events-list', 'events-all', 4);
+  renderEvents('events-list', 'events-all', 3);
   const top = view.store.length ? maxHeight(view) : null;
   text('hero-max', top === null ? '–' : fmtHeight(top));
   renderAge();
@@ -1221,6 +1415,14 @@ function renderPost() {
     ['Duration', (r.estimate && r.duration !== null ? '≈ ' : '') + num(r.duration, 's'), log ? num(log.duration_s, 's') : ''],
     ['Lost packets', all ? `${r.lost} of ${all} (${(100 * r.lost / all).toFixed(1)} %)` : '–', log ? '–' : '']
   ];
+  if (sim) {
+    const steady = (from, to) => { const p = sim.points.filter((x) => x[0] >= from && x[0] <= to && x[2] !== null).map((x) => -x[2]); return p.length ? p.reduce((a, b) => a + b, 0) / p.length : null; };
+    const inClimb = sim.points.filter((x) => x[0] <= sim.apogee && x[3] !== null).map((x) => x[3]);
+    const values = [num(sim.height, 'm'), num(sim.speed, 'm/s'), num(inClimb.length ? inClimb.reduce((a, b) => Math.max(a, b)) : null, 'm/s²', 0), '–', '–',
+                    num(sim.landed ? steady(sim.end - 4, sim.end) : null, 'm/s'), num(sim.landed ? sim.end : null, 's'), '–'];
+    rows.forEach((r, i) => r.push(values[i]));
+  }
+  text('sim-head', sim ? 'simulation' : '');
   rebuild('results-body', rows, () => rows.map(([name, ...v]) => el('tr', {}, el('th', { textContent: name }), ...v.map((t) => el('td', { textContent: t })))));
   text('log-head', log ? craftLog.name : 'log of the craft');
   renderEvents('post-events', 'post-events-all', 6);
@@ -1373,7 +1575,7 @@ setInterval(() => { renderBar(); if (tab === 'arm') renderArm(); if (tab === 'fl
 
 /* ---------------------------------------------------------------- the charts (TEL-04): one time axis */
 
-const INK = { line: '#4da3ff', grid: '#2c3442', text: '#9aa3b2', strong: '#e6e9ee', area: 'rgba(154,163,178,.20)', ref: '#8b7fb0' };
+const INK = { line: '#4da3ff', grid: '#2c3442', text: '#9aa3b2', strong: '#e6e9ee', area: 'rgba(154,163,178,.20)', ref: '#8b7fb0', sim: 'rgba(45,190,170,.24)', simEdge: 'rgba(45,190,170,.75)' };
 let hover = null; // the time under the mouse, on all charts
 
 function niceStep(range, target) {
@@ -1382,7 +1584,7 @@ function niceStep(range, target) {
 }
 
 // o: frames, from (index), x0, x1, zero (the time that is called 0), pick, label, unit, least [lowest, highest] always in view,
-// lines [{v, name}], areas [{t0, t1, lo, hi}] (also for the expected band of TEL-19), marks [{t, name}], names (write them), ref [[t, v]], axis
+// lines [{v, name}], areas [{t0, t1, lo, hi}], band { step, at0, points: [[lowest, highest] or null] } (TEL-19), marks [{t, name}], names (write them), ref [[t, v]], axis
 function drawChart(canvas, o) {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (!w || !h) return; // on a hidden tab
@@ -1402,6 +1604,8 @@ function drawChart(canvas, o) {
   for (let i = o.from; i < o.frames.length; i++) if (o.frames[i].t <= o.x1) see(o.pick(o.frames[i]));
   for (const l of o.lines || []) see(l.v);
   for (const [t, v] of o.ref || []) if (t <= o.x1) see(v);
+  const band = o.band ? o.band.points.map((b, i) => b && [o.band.at0 + i * o.band.step, b[0], b[1]]).filter((b) => b && b[0] <= o.x1) : [];
+  for (const b of band) { see(b[1]); see(b[2]); }
   const room = (hi - lo) * 0.06;
   lo -= room; hi += room;
   const X = (t) => pad.l + (t - o.x0) / (o.x1 - o.x0) * pw, Y = (v) => pad.t + (hi - v) / (hi - lo) * ph;
@@ -1431,6 +1635,14 @@ function drawChart(canvas, o) {
     for (const [t, v] of points) { if (first) g.moveTo(X(t), Y(v)); else g.lineTo(X(t), Y(v)); first = false; }
     g.stroke();
   };
+  if (band.length) {
+    g.fillStyle = INK.sim;
+    g.beginPath();
+    for (const b of band) g.lineTo(X(b[0]), Y(b[2]));
+    for (const b of [...band].reverse()) g.lineTo(X(b[0]), Y(b[1]));
+    g.fill();
+    for (const c of [1, 2]) line(band.map((b) => [b[0], b[c]]), INK.simEdge, 1);
+  }
   if (o.ref) line(o.ref, INK.ref, 1.5);
   g.setLineDash([6, 4]);
   for (const l of o.lines || []) line([[o.x0, l.v], [o.x1, l.v]], INK.text, 1);
@@ -1492,15 +1704,15 @@ function heightChart(v, s) {
   const plan = v.tr.plan, lines = [];
   if (plan && plan.main) lines.push({ v: plan.mainAlt, name: `main at ${plan.mainAlt} m` });
   if (expected > 0) lines.push({ v: expected, name: `expected ${expected} m` });
-  return { ...s, pick: (f) => f.height_dm / 10, label: 'height (m)', unit: 'm', least: [0, 10], lines, marks: marksOf(v.tr), names: true, ref: refPoints(s.zero, 1, v.tr.steps.launch) };
+  return { ...s, pick: (f) => f.height_dm / 10, label: 'height (m)', unit: 'm', least: [0, 10], lines, marks: marksOf(v.tr), names: true, ref: refPoints(s.zero, 1, v.tr.steps.launch), band: simFor(v.tr, s, 'h') };
 }
 function drawCharts() {
   const s = span(view), tr = view.tr, flown = tr.steps.launch, marks = marksOf(tr), b = bands();
   const areas = flown ? descentAreas(tr, view.store, s.from).map((a) => ({ t0: a.t0, t1: a.t1, lo: -b[a.kind][1], hi: -b[a.kind][0] })) : [];
   drawChart($('chart-h'), heightChart(view, s));
-  drawChart($('chart-v'), { ...s, marks, pick: (f) => f.vz_dm_s / 10, label: 'vertical speed (m/s)' + (areas.length ? ', grey: normal descent' : ''), unit: 'm/s', least: [-5, 5], areas, ref: refPoints(s.zero, 2, flown) });
-  drawChart($('chart-a'), { ...s, marks, pick: (f) => f.accel_dm_s2 / 10, label: 'acceleration (m/s²), 9.8 at rest', unit: 'm/s²', least: [0, 20] });
-  drawChart($('chart-t'), { ...s, marks, pick: (f) => f.tilt_deg, label: 'tilt (°)', unit: '°', least: [0, 30], axis: true });
+  drawChart($('chart-v'), { ...s, marks, pick: (f) => f.vz_dm_s / 10, label: 'vertical speed (m/s)' + (areas.length ? ', grey: normal descent' : ''), unit: 'm/s', least: [-5, 5], areas, ref: refPoints(s.zero, 2, flown), band: simFor(tr, s, 'v') });
+  drawChart($('chart-a'), { ...s, marks, pick: (f) => f.accel_dm_s2 / 10, label: 'acceleration (m/s²), 9.8 at rest', unit: 'm/s²', least: [0, 20], band: simFor(tr, s, 'a') });
+  drawChart($('chart-t'), { ...s, marks, pick: (f) => f.tilt_deg, label: 'tilt (°)', unit: '°', least: [0, 30], axis: true, band: simFor(tr, s, 'tilt') });
 }
 function drawPost() {
   text('post-title', view === live ? 'The whole flight' : 'The whole flight (recorded, not live)');
@@ -1549,6 +1761,65 @@ $('ref-file').addEventListener('change', async () => {
   text('ref-pick', 'Remove');
   scheduleRender();
 });
+
+/* ---- a simulation of OpenRocket as the expected band (TEL-19, B39). It stays on this laptop and never goes to the craft ---- */
+
+const SIM_KEY = 'skybean_gs_sim_v1', SIM_WIDTH_KEY = 'skybean_gs_sim_width_v1';
+let sim = store.get(SIM_KEY, null), simWidth = store.get(SIM_WIDTH_KEY, SIM_WIDTH), simCache = { key: '', band: null };
+if (!sim || !Array.isArray(sim.points)) sim = null;
+function bandOf(tr) {
+  if (!sim || !tr.steps.launch) return null;
+  const slack = Math.min(tr.steps.launch.gap || 0, GAP_S), key = [sim.name, sim.height, sim.points.length, simWidth, slack].join('/');
+  if (simCache.key !== key) simCache = { key, band: simBand(sim, simWidth, slack) };
+  return simCache.band;
+}
+function simFor(tr, s, k) {
+  const b = bandOf(tr);
+  return b ? { step: b.step, at0: s.zero, points: b[k] } : null;
+}
+function showSim() {
+  text('sim-name', sim ? 'green: ' + (sim.name.length > 14 ? sim.name.slice(0, 13) + '…' : sim.name) : 'an OpenRocket simulation');
+  $('sim-name').title = sim ? sim.name : '';
+  text('sim-pick', sim ? 'Remove' : 'Choose…');
+  $('sim-width-row').classList.toggle('hidden', !sim);
+  $('sim-width').value = simWidth;
+  scheduleRender();
+}
+$('sim-width').addEventListener('change', () => {
+  const v = Number($('sim-width').value.trim().replace(',', '.'));
+  if (v >= 1 && v <= 100) { simWidth = v; store.set(SIM_WIDTH_KEY, v); }
+  showSim();
+});
+$('sim-pick').addEventListener('click', () => {
+  if (!sim) { $('sim-file').click(); return; }
+  sim = null;
+  store.set(SIM_KEY, null);
+  showSim();
+});
+$('sim-file').addEventListener('change', async () => {
+  const file = $('sim-file').files[0];
+  $('sim-file').value = '';
+  if (!file) return;
+  let read;
+  try { read = await readSimulations(new Uint8Array(await file.arrayBuffer()), file.name); } catch (e) { await ask('Not a usable simulation', e.message, []); return; }
+  const { sims, empty } = read;
+  if (!sims.length) {
+    await ask('No results in this file', empty.length ? 'OpenRocket did not save the results of its simulations in this file. Open it in OpenRocket, run the simulation, and save it with "All simulated data". A CSV export of the simulation works too.'
+      : 'There is no simulation in this file.', []);
+    return;
+  }
+  const old = (x) => (x.status === 'outdated' ? ' (out of date in OpenRocket)' : '');
+  let pick = 0;
+  if (sims.length > 1 || old(sims[0])) {
+    pick = await openDialog({ title: 'Which simulation?', text: 'It is lined up with the launch and shown as a green band in the charts.' + (empty.length ? ` Without results: ${empty.length}.` : ''), yes: 'Use it',
+      choices: sims.map((x) => `${x.name}: ${x.height.toFixed(0)} m, highest point after ${x.apogee.toFixed(1)} s${old(x)}`) });
+    if (pick === null) return;
+  }
+  sim = sims[pick];
+  store.set(SIM_KEY, sim);
+  showSim();
+});
+showSim();
 
 /* ---- rocket class and normal descent speeds (B38). On this laptop, never on the craft ---- */
 

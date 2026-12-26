@@ -1,4 +1,4 @@
-"""The ground station page (tools/groundstation.html, FSD 13.2 and 13.2.1 / B17 / B37 / TEL-01..TEL-18).
+"""The ground station page (tools/groundstation.html, FSD 13.2 and 13.2.1 / B17 / B37 / TEL-01..TEL-19).
 
 The page is one HTML file with the frame decoder in its own script block (id="gs-core").
 These tests load exactly that JavaScript with node and check it against the C code the
@@ -674,6 +674,9 @@ class PageAndCraft(unittest.TestCase):
             s.feed(fs[:fall])
             s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('PROBLEM')")
             s.p.fill("#expected", "12345")
+            s.p.set_input_files("#sim-file", os.path.join(OPENROCKET, "v24.12.csv"))
+            s.p.wait_for_function("sim && sim.points.length > 100")
+            s.p.evaluate("sim.name = 'The big rocket with the long name, 3 m rail and 5 m/s wind'; simWidth = 100; showSim()")
             s.check(size, "flight")
             s.p.evaluate("lastGoodAt -= 754000")
             s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('NO DATA')")
@@ -793,6 +796,68 @@ class PageFlight(unittest.TestCase):
         s.p.fill("#expected", "900")
         s.assertEqual(s.p.evaluate("[expected, heightChart(live, span(live)).ref.length > 100, heightChart(live, span(live)).lines[0].name]"), [900, True, "expected 900 m"])
 
+    def test_a_simulation_as_a_band(s):                                     # TEL-19
+        s.p.click("#tab-flight")
+        s.p.set_input_files("#sim-file", os.path.join(OPENROCKET, "v24.12_nl.ork"))
+        s.p.wait_for_function("sim")                                         # one simulation with results: no question
+        s.assertEqual(s.p.locator("#sim-name").inner_text(), "green: Simulation 2")
+        s.p.reload()                                                        # it stays after a reload in the flight
+        s.p.click("#tab-flight")
+        s.p.evaluate("(c) => { live.tr.plan = planOf(c); }", settings(p0="drogue", p1="main"))
+        good = gslib.from_simulation(s.rows())
+        s.feed(good[:80])
+        s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('NOMINAL')")
+        s.assertEqual(s.p.evaluate("[heightChart(live, span(live)).band.points.length > 300, simFor(live.tr, span(live), 'tilt').points[50][0]]"), [True, 0])
+        pixel = """() => { const c = $('chart-h'), g = c.getContext('2d'), d = g.getImageData(0, 0, c.width, c.height).data; let n = 0;
+                       for (let i = 0; i < d.length; i += 4) if (d[i + 1] > d[i] + 40 && d[i + 1] > d[i + 2] + 5) n++; return n; }"""
+        s.assertGreater(s.p.evaluate(pixel), 1000)                          # the green band is on the chart
+        s.p.fill("#sim-width", "1")
+        s.p.locator("#sim-width").blur()
+        s.assertEqual(s.p.evaluate("JSON.parse(localStorage.getItem('skybean_gs_sim_width_v1'))"), 1)
+        s.p.fill("#sim-width", "0")                                          # not a width: the last good one stays
+        s.p.locator("#sim-width").blur()
+        s.assertEqual(s.p.locator("#sim-width").input_value(), "1")
+        s.p.fill("#sim-width", "15")
+        s.p.locator("#sim-width").blur()
+        s.feed(good[80:])
+        s.p.click("#tab-post")
+        s.p.wait_for_function("document.querySelector('#sim-head').textContent === 'simulation'")
+        s.assertEqual(s.p.locator("#results-body tr:first-child td:last-child").inner_text(), f"{s.p.evaluate('sim.height'):.1f} m")
+        s.p.click("#tab-flight")
+        s.p.click("#sim-pick")                                              # remove
+        s.assertEqual(s.p.evaluate("[sim, bandOf(live.tr), localStorage.getItem('skybean_gs_sim_v1')]"), [None, None, "null"])
+
+    def test_a_flight_that_leaves_the_band_is_check(s):                      # B39: never a PROBLEM on its own
+        s.p.click("#tab-flight")
+        s.p.set_input_files("#sim-file", os.path.join(OPENROCKET, "v24.12.csv"))
+        s.p.wait_for_function("sim")
+        s.p.evaluate("(c) => { live.tr.plan = planOf(c); }", settings(p0="drogue", p1="main"))
+        low = [(t, h * .6, v * .6, a, tilt) for t, h, v, a, tilt in s.rows()]
+        s.feed(gslib.from_simulation(low)[:70])
+        s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('CHECK')")
+        s.assertIn("the simulation expects", s.p.locator("#verdict-why").inner_text())
+
+    def test_which_simulation(s):
+        s.p.click("#tab-flight")
+        s.p.set_input_files("#sim-file", os.path.join(OPENROCKET, "v26.11.ork"))
+        s.p.wait_for_function("dlg.open && document.querySelector('#dlg-title').textContent === 'Which simulation?'")
+        s.assertEqual(s.p.locator("#dlg-select option").all_inner_texts(), ["Simulation 2: 660 m, highest point after 11.3 s", "Simulation 6: 226 m, highest point after 7.3 s"])
+        s.p.select_option("#dlg-select", "1")
+        s.p.click("#dlg-yes")
+        s.p.wait_for_function("sim && sim.name === 'Simulation 6'")
+        s.p.click("#sim-pick")
+        for name, data, title, words in (("empty.ork", b"<openrocket version='1.10'><simulations><simulation status='outdated'><name>A</name></simulation></simulations></openrocket>", "No results in this file", "run the simulation"),
+                                         ("half.ork", b"PK\x03\x04" + bytes(5000), "Not a usable simulation", "damaged"),
+                                         ("x.csv", b"seq,tboot_ms\n1,2\n", "Not a usable simulation", "names of the columns")):
+            s.p.set_input_files("#sim-file", dict(name=name, mimeType="application/octet-stream", buffer=data))
+            s.p.wait_for_function("(t) => dlg.open && document.querySelector('#dlg-title').textContent === t", arg=title)
+            s.assertIn(words, s.p.locator("#dlg-text").inner_text())
+            s.p.click("#dlg-no")
+        s.assertIsNone(s.p.evaluate("sim"))
+
+    def rows(s):
+        return openrocket_rows()
+
     def test_own_descent_speeds(s):                                         # B38
         s.p.select_option("#class-select", "high")
         s.assertEqual(s.p.evaluate("bands()"), {"single": [4, 9], "drogue": [15, 30]})
@@ -829,6 +894,141 @@ class PageFlight(unittest.TestCase):
         s.p.evaluate("connectSerial()")
         s.p.wait_for_function("live.store.length === 4")
         s.assertEqual(s.p.evaluate("[!!port, fake.opened]"), [True, 1])
+
+
+OPENROCKET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "openrocket")
+
+
+def openrocket_rows():
+    """v24.12.csv as the craft would measure it: seconds since the liftoff, height, speed, acceleration, tilt"""
+    with open(os.path.join(OPENROCKET, "v24.12.csv"), encoding="utf-8") as f:
+        table = [[float(x) for x in line.split(",")] for line in f if line[0] != "#"]
+    return [(t - .04, h, v, math.hypot(az + 9.80665, math.sqrt(max(0, a * a - az * az))), 90 - up) for t, h, v, az, a, up in table]
+
+
+SIM_JS = r"""
+const fs = require('fs'), c = require(process.argv[2]), jobs = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+(async () => {
+  const out = [];
+  for (const job of jobs) {
+    try {
+      const { sims, empty } = await c.readSimulations(new Uint8Array(job.hex ? Buffer.from(job.hex, 'hex') : fs.readFileSync(job.file)), 'file.csv');
+      if (!job.frames) { out.push({ sims, empty }); continue; }
+      const tr = c.newTracker(null), frames = [], seen = [], last = { t: null };
+      let t0 = null, band = null;
+      for (const h of job.frames) {
+        const f = c.decodeFrame(c.hexToBytes(h));
+        t0 ??= f.tboot_ms; f.t = (f.tboot_ms - t0) / 1000; f.lost = 0;
+        frames.push(f); c.trackerAdd(tr, f);
+        if (tr.steps.launch) band ??= c.simBand(sims[0], job.width || 15, Math.min(1.5, tr.steps.launch.gap));
+        for (const r of c.simReasons(tr, frames, band)) seen.push([f.t - tr.steps.launch.t, r]);
+      }
+      out.push({ seen, v: c.judge(tr, c.ROCKET_CLASSES.none, 0, false, ['X']).level });
+    } catch (e) { out.push({ error: e.message }); }
+  }
+  process.stdout.write(JSON.stringify(out));
+})();
+"""
+
+
+class Simulation(unittest.TestCase):
+    """TEL-19: the simulation is read as OpenRocket calculated it, and the band says CHECK for a flight that is really different."""
+
+    @classmethod
+    def setUpClass(c):
+        CoreNode.setUpClass.__func__(c)
+        with open(os.path.join(c.dir, "sim.js"), "w", encoding="utf-8") as f:
+            f.write(SIM_JS)
+
+    tearDownClass = classmethod(CoreNode.tearDownClass.__func__)
+
+    def jobs(s, jobs):
+        with open(os.path.join(s.dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump(jobs, f)
+        r = subprocess.run(["node", os.path.join(s.dir, "sim.js"), os.path.join(s.dir, "core.js"), os.path.join(s.dir, "jobs.json")], capture_output=True, text=True, timeout=120)
+        s.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    # The highest height and vertical speed, from OpenRocket itself (FlightDataBranch.getMaximum), and its times
+    REAL = {"v24.12.csv": (661.239295, 132.300209, 11.336 - .04, 68.493 - .04), "v24.12_nl_ft.csv": (661.796196, 132.338690, None, None), "v24.12_nl.ork": (661.796196, 132.338690, None, None), "v26.11.ork": (660.149464, None, None, None)}
+
+    def test_the_values_are_those_of_openrocket(s):
+        out = s.jobs([dict(file=os.path.join(OPENROCKET, n)) for n in s.REAL])
+        for (name, (h, v, apogee, end)), got in zip(s.REAL.items(), out):
+            sim = got["sims"][0]
+            s.assertEqual(sim["name"], "Simulation 2", name)
+            s.assertAlmostEqual(sim["height"], h, delta=.01, msg=name)
+            if v: s.assertAlmostEqual(sim["speed"], v, delta=.01, msg=name)
+            if apogee: s.assertAlmostEqual(sim["apogee"], apogee, delta=.06); s.assertAlmostEqual(sim["end"], end, delta=.001)
+            p = sim["points"]
+            s.assertAlmostEqual(p[0][3], 9.807, delta=.001)                     # at rest the craft measures gravity
+            s.assertAlmostEqual(p[0][4], 0, delta=.02)                          # and it points up
+            s.assertLess(min(x[3] for x in p if 2 < x[0] < 11), 1)              # free fall near the highest point
+        s.assertEqual([got["empty"] for got in out], [[], [], ["Zonder data"], []])
+
+    def test_csv_and_ork_agree(s):                                          # two exports of one calculation
+        a, b = [g["sims"][0]["points"] for g in s.jobs([dict(file=os.path.join(OPENROCKET, n)) for n in ("v24.12_nl.ork", "v24.12_nl_ft.csv")])]
+        s.assertEqual(len(a), len(b))
+        # 3 decimals of a G: near free fall the root of (total² - vertical²) is then up to 0.44 m/s² off
+        for x, y in zip(a, b):
+            for i, delta in enumerate((.002, .002, .002, .5, .002)): s.assertAlmostEqual(x[i], y[i], delta=delta)
+
+    def test_other_ways_to_write_it(s):
+        with open(os.path.join(OPENROCKET, "v24.12.csv"), encoding="utf-8") as f: text = f.read()
+        import zipfile
+        with zipfile.ZipFile(os.path.join(OPENROCKET, "v24.12_nl.ork")) as z: xml = z.read("rocket.ork")
+        short = "Time (s),Altitude (m)\n" + "".join(",".join(l.split(",")[:2]) + "\n" for l in text.splitlines() if l[0] != "#")
+        variants = [text.replace(",", "\t").encode(), text.replace(",", " ").encode(), text.replace("\n", "\r\n").encode(), ("\ufeff" + text).encode(), xml, gzip.compress(xml), short.encode()]
+        out = s.jobs([dict(hex=v.hex()) for v in variants])
+        for i, got in enumerate(out):
+            s.assertNotIn("error", got, i)
+            s.assertGreater(got["sims"][0]["height"], 600, i)
+        s.assertEqual([out[-1]["sims"][0]["points"][50][i] for i in (2, 3, 4)], [None] * 3)
+        for i in range(4): s.assertEqual(len(out[i]["sims"][0]["points"]), sum(l[0] != "#" for l in text.splitlines()), i)
+
+    def test_what_cannot_be_used(s):
+        with open(os.path.join(OPENROCKET, "v24.12.csv"), encoding="utf-8") as f: text = f.read()
+        bad = {"names of the columns": "".join(l + "\n" for l in text.splitlines() if l[0] != "#"), "altitude is missing": text.replace("Altitude", "Mach number"), "unit": text.replace("Altitude (m)", "Altitude (parsec)"),
+               "no table": "hello", "not leave": "Time (s),Altitude (m)\n" + "0,0\n1,0\n" * 9, "not a file of OpenRocket": "<html></html>", "damaged": b"PK\x03\x04 not a zip at all, but long enough to look for its end", "damaged ": b"\x1f\x8b nothing"}
+        for (want, data), got in zip(bad.items(), s.jobs([dict(hex=(d if isinstance(d, bytes) else d.encode()).hex()) for d in bad.values()])):
+            s.assertIn(want.strip(), got.get("error", str(got)[:200]))
+
+    # ---- the judgement
+    def fly(s, change=lambda r: r, width=15, **kw):
+        frames = gslib.from_simulation([change(r) for r in openrocket_rows()], noise=.5, **kw)
+        return s.jobs([dict(file=os.path.join(OPENROCKET, "v24.12.csv"), width=width, frames=[telib.build_frame(f).hex() for f in frames])])[0]["seen"]
+
+    def test_a_flight_as_simulated_is_quiet(s):
+        for hz in (1, 5, 10):
+            for seen in (0.05, 0.3): s.assertEqual(s.fly(hz=hz, seen=seen), [], (hz, seen))
+        s.assertEqual(s.fly(lambda r: (r[0], r[1] * 1.1, r[2] * 1.1, r[3], r[4])), [])      # 10 % higher
+        s.assertEqual(s.fly(lambda r: (r[0], r[1] * .9, r[2] * .9, r[3], r[4])), [])
+
+    def test_a_different_flight_is_seen(s):
+        for part in (.7, 1.35):
+            seen = s.fly(lambda r: (r[0], r[1] * part, r[2] * part, r[3], r[4]))
+            s.assertTrue(any(w.startswith("Height") for _, w in seen) and seen[0][0] < 9, (part, seen[:2]))
+        brake = s.fly(lambda r: (r[0], r[1], r[2], r[3] + (25 if 3 < r[0] < 8 else 0), r[4]))        # something brakes it
+        s.assertTrue(brake and all(w.startswith("Acceleration") for _, w in brake), brake[:3])
+        weak = s.fly(lambda r: (r[0], r[1] * .7, r[2] * .7, r[3] * .6, r[4]))    # a weak motor shows in the speed
+        s.assertTrue(any(w.startswith("Vertical speed") for _, w in weak), weak[:3])
+        tilted = s.fly(lambda r: (r[0], r[1], r[2], r[3], r[4] + 40))
+        s.assertTrue(tilted and all(w.startswith("Tilt") for _, w in tilted), tilted[:3])
+        s.assertEqual(s.fly(lambda r: (r[0], r[1], r[2] + (60 if 5 < r[0] < 5.5 else 0), r[3], r[4])), [])     # shorter than 1 s is not enough
+        s.assertGreater(len(s.fly(lambda r: (r[0], r[1] * .9, r[2] * .9, r[3], r[4]), width=3)), 20)          # the width counts
+
+    def test_no_comparison_without_a_known_launch(s):
+        frames = gslib.from_simulation(openrocket_rows())
+        out = s.jobs([dict(file=os.path.join(OPENROCKET, "v24.12.csv"), frames=[telib.build_frame(f).hex() for f in fs]) for fs in (frames[60:], frames)])
+        s.assertEqual([o["seen"] for o in out], [[], []])
+        s.assertEqual(out[1]["v"], "CHECK")                                  # a reason of the simulation is never more than this
+
+    def test_the_height_that_the_frame_cannot_hold(s):
+        frames = gslib.from_simulation([(t, h * 6, v * 6, a, tilt) for t, h, v, a, tilt in openrocket_rows()])
+        for f in frames: f.vz_dm_s = 0
+        top = [telib.build_frame(f).hex() for f in frames if f.height_dm == 32767 or f.state < 3]
+        s.assertGreater(len(top), 40)
+        s.assertFalse([w for _, w in s.jobs([dict(file=os.path.join(OPENROCKET, "v24.12.csv"), frames=top)])[0]["seen"] if w.startswith("Height")])
 
 
 RULES_JS = r"""
