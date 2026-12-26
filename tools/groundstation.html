@@ -102,6 +102,7 @@
   .chan td input, .chan td select { width: calc(100% - .7rem); }
   .chan td.na { opacity: .4; }
   .chan td.wrong input, .chan td.wrong select { border-color: var(--armed); }
+  #cfg-empty .screenbox { margin-top: 1.4rem; border-top: 1px solid var(--line); padding-top: .7rem; }
   .maint { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; border-top: 1px solid var(--line); padding-top: .7rem; }
 
   /* ---- arming ---- */
@@ -294,6 +295,16 @@
 <section id="page-config">
   <div class="col">
     <div class="card">
+      <h2>Rocket class (on this laptop only)</h2>
+      <select id="class-select" aria-label="rocket class"></select>
+      <div class="bands" style="margin-top:.5rem">
+        <span>One parachute or main</span><input id="band-single-0" inputmode="decimal" aria-label="slowest, single"><span>to</span><input id="band-single-1" inputmode="decimal" aria-label="fastest, single"><span>m/s</span>
+        <span>Drogue</span><input id="band-drogue-0" inputmode="decimal" aria-label="slowest, drogue"><span>to</span><input id="band-drogue-1" inputmode="decimal" aria-label="fastest, drogue"><span>m/s</span>
+      </div>
+      <p id="class-note" class="muted small" style="margin-top:.4rem"></p>
+      <button id="band-reset" class="link small">Back to the numbers of this class</button>
+    </div>
+    <div class="card">
       <h2>What happens in this flight</h2>
       <ul id="plan-list"></ul>
       <p id="plan-note" class="muted small"></p>
@@ -304,23 +315,16 @@
       <ul id="cfg-notes"></ul>
       <p id="cfg-nonotes" class="muted">None.</p>
     </div>
-    <div class="card">
-      <h2>Rocket class and screen (on this laptop only)</h2>
-      <div style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem"><select id="class-select" aria-label="rocket class"></select>
-        <select id="screen-select" aria-label="screen"><option value="dark">Screen: dark</option><option value="sun">Screen: sunlight</option></select></div>
-      <div class="bands" style="margin-top:.5rem">
-        <span>One parachute or main</span><input id="band-single-0" inputmode="decimal" aria-label="slowest, single"><span>to</span><input id="band-single-1" inputmode="decimal" aria-label="fastest, single"><span>m/s</span>
-        <span>Drogue</span><input id="band-drogue-0" inputmode="decimal" aria-label="slowest, drogue"><span>to</span><input id="band-drogue-1" inputmode="decimal" aria-label="fastest, drogue"><span>m/s</span>
-      </div>
-      <p id="class-note" class="muted small" style="margin-top:.4rem"></p>
-      <button id="band-reset" class="link small">Back to the numbers of this class</button>
-    </div>
   </div>
   <div class="card">
     <div id="cfg-empty">
       <h2>Settings of the craft (TEL-06)</h2>
       <p style="margin:.6rem 0">Connect to the craft over WiFi to read and change its settings.</p>
       <button id="cfg-connect">Connect…</button>
+      <div id="screen-box" class="screenbox">
+        <h2>Screen (on this laptop only)</h2>
+        <select id="screen-select" aria-label="screen"><option value="dark">Dark</option><option value="sun">Sunlight</option></select>
+      </div>
     </div>
     <form id="cfg-form" class="hidden" novalidate>
       <div class="groups" id="cfg-groups"></div>
@@ -465,7 +469,7 @@
           <button id="log-csv" class="ghost" disabled>CSV</button><button id="log-bin" class="ghost" disabled>Log</button></div>
         <p id="play-note" class="small muted"></p>
         <h2 style="margin:0">Next</h2>
-        <div class="row"><button id="next-btn" disabled>Ready for next flight</button><span class="muted small">Also stops the radio.</span></div>
+        <div class="row"><button id="next-btn" disabled>Ready for next flight</button><span id="next-why" class="muted small"></span></div>
       </div>
     </div>
   </div>
@@ -1804,7 +1808,14 @@ function renderBar() {
   const btn = $('bar-disarm');
   btn.disabled = !host || disarmBusy || (!!fresh && (IN_FLIGHT.includes(p.state) || p.state === 'PRELAUNCH'));
   btn.title = !host ? 'Needs the WiFi connection to the craft' : fresh && IN_FLIGHT.includes(p.state) ? 'The craft refuses this in a confirmed flight' : '';
-  $('next-btn').disabled = !host || !statusFresh() || state !== 'LANDED' || disarmBusy;
+  const why = !host ? 'Connect to the craft over WiFi first.'
+    : !statusFresh() ? 'No answer from the craft now.'
+    : state === 'LANDED' ? ''
+    : state === 'PRELAUNCH' ? 'Not needed: the craft is ready (PRELAUNCH).' // also after a false launch: no landing, it disarms itself (SAF-10)
+    : state === 'ARMED' ? 'Still armed, no landing seen. Use Disarm at the top.'
+    : 'Only after the landing.';
+  $('next-btn').disabled = !!why || disarmBusy;
+  text('next-why', why || 'Also stops the radio.');
 }
 
 const recState = () => (!recording ? '' : !recHandle ? 'memory' : recError ? 'error' : 'file');
@@ -2537,6 +2548,7 @@ function disconnect() {
   $('disconnect-btn').disabled = true;
   $('cfg-form').classList.add('hidden');
   $('cfg-empty').classList.remove('hidden');
+  $('cfg-empty').append($('screen-box'));
   $('maint').classList.add('hidden');
   $('cfg-state').textContent = '';
   $('ota-confirm').hidden = true;
@@ -2887,6 +2899,7 @@ async function loadSettings() {
     $('cfg-form').classList.add('hidden');
     $('maint').classList.add('hidden');
     $('cfg-empty').classList.remove('hidden');
+    $('cfg-empty').append($('screen-box'));
     $('conn-state').textContent = 'The settings could not be loaded. Trying again.';
     clearTimeout(settingsTimer);
     settingsTimer = setTimeout(loadSettings, 3000);
@@ -2914,6 +2927,7 @@ function buildForm(rules) {
   const order = [...Object.keys(WORDS), ...rules.map((r) => r.path)];
   for (const path of new Set(order)) if (byPath.has(path) && !gridPlace(path)) addField(pages.get(groupOf(path)), byPath.get(path));
   pages.get('Channels').append(channelGrid(byPath));
+  $('maint').append($('screen-box')); // without a craft it stands under the Connect button: the screen is a setting of the laptop
   $('cfg-form').after($('maint')); // it moves into the group Maintenance, and must survive a new form
   $('cfg-pages').replaceChildren();
   $('cfg-groups').replaceChildren();

@@ -590,9 +590,11 @@ class PageAndCraft(unittest.TestCase):
         s.assertEqual(s.p.locator("#charge-list b").all_inner_texts(), ["✓ P0: pulse sent", "⚠ P1: charge may be LIVE", "P2: not used", "P3: not used"])
         s.p.wait_for_function("document.querySelector('#log-head').textContent === 'flight_010.bin'", timeout=8000)
         s.assertIn("850.4 m", s.p.locator("#results").inner_text())
+        s.assertIn("stops the radio", s.p.locator("#next-why").inner_text())
         s.p.click("#next-btn")
         s.dialog("Ready for next flight?")
         s.state("PRELAUNCH")
+        s.p.wait_for_function("document.querySelector('#next-why').textContent.startsWith('Not needed')")
         # The settings change after the flight: what flew stays as it was
         s.pyros(p0="drogue")
         s.p.evaluate("loadSettings()")
@@ -649,6 +651,29 @@ class PageAndCraft(unittest.TestCase):
         s.p.add_init_script("localStorage.setItem('skybean_gs_screen_v1', '\"sun\"')")
         s.every_tab_fits()
         s.assertEqual(s.p.evaluate("document.documentElement.dataset.screen"), "sun")
+
+    def test_the_screen_is_in_maintenance(s):
+        s.connect()
+        s.assertFalse(s.p.locator("#screen-select").is_visible())
+        s.p.click("#tabgroup-Maintenance")
+        s.p.evaluate("loadSettings()")
+        s.p.wait_for_timeout(300)
+        s.p.select_option("#screen-select", "sun")
+        s.p.evaluate("disconnect()")
+        s.assertTrue(s.p.locator("#screen-select").is_visible())             # also without a craft
+        s.assertEqual(s.p.input_value("#screen-select"), "sun")
+
+    def test_the_next_flight_button_says_why_not(s):
+        why = lambda: s.p.locator("#next-why").inner_text()
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-post")
+        s.assertIn("Connect to the craft", why())
+        s.connect()
+        s.p.click("#tab-post")
+        for state, words in (("PRELAUNCH", "Not needed"), ("ARMED", "Use Disarm"), ("LAUNCH", "after the landing"), ("LANDED", "stops the radio")):
+            s.dev.state = state
+            s.p.wait_for_function("(w) => document.querySelector('#next-why').textContent.includes(w)", arg=words, timeout=5000)
+            s.assertEqual(s.p.locator("#next-btn").is_disabled(), state != "LANDED")
 
     def test_the_screen_is_a_setting(s):
         s.p.goto("file://" + PAGE)
