@@ -49,7 +49,7 @@ class Source(unittest.TestCase):
     def test_an_unread_body_never_holds_up_the_server(s):                # SAF-05: a refused upload blocked a disarm for its whole duration
         with open(SOURCE, encoding="utf-8") as f: t = f.read()
         s.assertEqual(t.count("httpd_req_recv(req,"), 1); s.assertIn("uri.handler     = dispatch;", t); s.assertEqual(t.count("httpd_register_uri_handler(server, &uri)"), 1)
-        d = t[t.index("static esp_err_t dispatch("):]; d = d[:d.index("\n}\n")]; s.assertTrue(d.rstrip().endswith("return ESP_FAIL; // closes the connection"))
+        d = t[t.index("static esp_err_t handle_whole("):]; d = d[:d.index("\n}\n")]; s.assertTrue(d.rstrip().endswith("return ESP_FAIL; // closes the connection"))
         for call in re.findall(r"set_cors(?:_private)?\(req\);\n(.*)", t): s.assertNotIn("set_cors", call)
     def test_every_command_stops_after_a_refusal(s):                     # C1 in the device code itself
         with open(SOURCE, encoding="utf-8") as f: t = f.read()

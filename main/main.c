@@ -234,6 +234,7 @@ void app_main()
         // V7 OTA-05: confirms a new firmware, or goes back to the previous one. This must come before the USB stick
         // mode, which ends in a restart: a restart without the confirmation undoes the update
         bean_ota_boot_check(imu_ok, baro_ok, bean_storage_ok() && !config_store_needs_review());
+        bean_storage_keep_settings(); // not after a restart in flight: the next start does it
 
         bean_beep_sound(NOTE_C6, 100);
         bean_beep_sound(NOTE_E4, 100);

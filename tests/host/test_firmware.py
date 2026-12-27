@@ -60,6 +60,8 @@ class FreeActions(unittest.TestCase):
             f = Flight(act(p0="drogue", p1="main", p2=("altitude_down", 65), p3=("altitude_down", 65)), {"main_altitude_m": 50, "pulse_ms": pulse}, drag_drogue=.0157); s.assertGreater(f.height(1), 36)
     def test_a_running_free_pulse_makes_way(s):
         f = Flight(act(p0="drogue", p2=("start", 0, 9)), {"pulse_ms": 2000}); s.assertAlmostEqual(f.fire(2), 9.1, delta=.1); s.assertAlmostEqual(f.fire(0), 9.8, delta=.2); s.assertLess(f.pulse(2), .8)
+    def test_a_free_pulse_is_not_cut_for_a_parachute_that_still_waits(s):     # m4 of the review of 2026-12-26: only when it is due
+        f = Flight(act(p0="drogue", p2=("start", 0, 9)), {"pulse_ms": 1000, "apogee_delay_s": 3}); s.assertAlmostEqual(f.pulse(2), 1, delta=.02); s.assertAlmostEqual(f.fire(0), 12.8, delta=.2)
     def test_only_one_pulse_at_a_time(s):                                # SAF-04
         f = Flight(act(p0="drogue", p1=("apogee", 0, 0), p2=("apogee", 0, 0), p3=("apogee", 0, 0)), main=9); s.assertEqual(sorted(c for _, c in f.fires()), [0, 1, 2, 3]); on = 0
         for t, c, level, h in f.pins: on += 1 if level else -1; s.assertIn(on, (0, 1))
@@ -69,5 +71,34 @@ class FreeActions(unittest.TestCase):
         s.assertEqual([c for _, c in Flight(act(p0="drogue", p2=("altitude_down", 10)), end=80).fires()], [0])
     def test_no_free_action_in_the_descent_without_a_barometer(s): s.assertEqual([c for _, c in Flight(act(p0="drogue", p2=("altitude_down", 100)), baro_dead=12, end=950).fires()], [0])
     def test_a_dead_accelerometer_is_not_a_burnout(s): s.assertEqual([c for _, c in Flight(act(p0="drogue", p2=("burnout", 0, 0)), imu_dead=.8).fires()], [0])
+
+class SafetyRules(unittest.TestCase):                                     # m5 of the review of 2026-12-26: each of these could break unseen
+    SAFE = (PRELAUNCH, 0)
+    def test_arms_when_all_is_well(s): f = Flight(DUAL, HIGH, stay=1, end=2); s.assertFalse(f.refused); s.assertEqual(f.pyros[-1][1], 1)
+    def test_why_it_does_not_arm(s):                                       # CFG-03, SAF-05, FL-16, ARM-03, LOG-07
+        for why in ({"review": 1}, {"hold": 1}, {"disarm_while_arming": 1}, {"disarm_before_arming": 1}, {"tilt": 25}, {"battery": 3450}, {"no_storage": 1}, {"free_kb": 100}):
+            s.assertEqual(Flight(DUAL, HIGH, stay=1, end=2, **why).refused, s.SAFE, why)
+        for fine in ({"tilt": 15}, {"battery": 3550}, {"free_kb": 200}): s.assertFalse(Flight(DUAL, HIGH, stay=1, end=2, **fine).refused, fine)
+        s.assertFalse(Flight({}, stay=1, end=2, tilt=60).refused)           # a logger only warns
+    def test_nothing_fires_below_15_m_after_a_restart(s):                  # FL-12
+        for reset in (28.6, 28.8, 29): f = Flight(DUAL, {"main_altitude_m": 50}, drag_drogue=.0157, reset=reset); s.assertTrue(f.fire(1) is None or f.height(1) > 13, (reset, f.pins)); s.assertIsNotNone(f.fire(0))
+        s.assertIsNone(Flight(DUAL, {"main_altitude_m": 50}, drag_drogue=.0157, reset=27.2, outage=1.6).fire(1))
+    def test_the_landing_disarms(s):                                       # SAF-05: also a parachute that never fired
+        f = Flight(act(p0="drogue", p2=("altitude_up", 900)), end=80); at = f.reached(LANDED); s.assertIsNotNone(at); s.assertEqual([c for _, c in f.fires()], [0])
+        f = Flight(act(p2=("altitude_up", 900)), end=60); s.assertIsNotNone(f.reached(LANDED)); s.assertEqual([p for _, p in f.pyros], [1, 0]); s.assertAlmostEqual(f.pyros[1][0], f.reached(LANDED), delta=.05)
+    def test_laid_down_it_disarms_itself(s):                               # SAF-10
+        f = Flight(DUAL, HIGH, stay=1, lay_at=3, end=20); s.assertAlmostEqual(f.reached(PRELAUNCH), 9.5, delta=1.5); s.assertEqual(f.pyros[-1][1], 0)
+        s.assertIsNone(Flight(DUAL, HIGH, stay=1, end=20).reached(PRELAUNCH))
+    def test_disarm(s):                                                    # SAF-05, and never in a confirmed flight
+        f = Flight(DUAL, HIGH, stay=1, disarm_at=3, end=6); s.assertEqual((f.disarm, f.states[-1][1], f.pyros[-1][1]), (0, PRELAUNCH, 0))
+        f = Flight(DUAL, HIGH, disarm_at=5); s.assertNotEqual(f.disarm, 0); s.assertIsNotNone(f.fire(0)); s.assertIsNotNone(f.fire(1))
+    def test_automatic_arming(s):                                          # SAF-06: the pyros 30 s later, and only with their own option
+        auto = lambda **k: {**HIGH, "auto_arm_on_boot": True, "auto_arm_pyros": True, **k}
+        f = Flight(DUAL, auto(), auto=1, stay=1, pad=0, end=60); s.assertIsNotNone(f.reached(ARMED)); on = next(t for t, p in f.pyros if p == 1); s.assertAlmostEqual(on, 22, delta=.3)       # armed 8 s before t = 0
+        f = Flight(DUAL, auto(auto_arm_pyros=False), auto=1, stay=1, pad=0, end=60); s.assertIsNone(f.reached(ARMED)); s.assertEqual([p for _, p in f.pyros], [0])
+
+class Orientation(unittest.TestCase):                                      # TEL-22
+    def test_one_reading_at_the_limit_is_enough(s):                        # m8: the average of a step hides it
+        s.assertEqual([k for _, k in Flight(ONE, end=8).attitude], [1]); f = Flight(ONE, end=8, spin_at=4); s.assertEqual([k for _, k in f.attitude], [1, 0]); s.assertAlmostEqual(f.attitude[1][0], 4, delta=.05)
 
 if __name__ == "__main__": unittest.main()

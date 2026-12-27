@@ -50,7 +50,8 @@ channel, key and the sender filter live in NVS and survive a power cycle.
 the craft uses, so both sides agree. ESP-NOW decrypts an incoming frame only
 when the sender's MAC is a registered peer with the right lmk, so **with a key
 set, `mac` must name the craft** (the SkyBean's MAC is on its label / in the
-web UI). Unencrypted frames (empty key on both sides) arrive without any peer
+web UI). With a key and `mac auto` or `mac none` it refuses every frame and says
+so. Unencrypted frames (empty key on both sides) arrive without any peer
 at all, and `mac auto` can then lock onto the craft on the first frame.
 
 With a key set, the dongle refuses open broadcast frames: anyone can send those

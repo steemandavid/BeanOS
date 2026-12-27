@@ -126,11 +126,15 @@ int cfg_save(const char *directory, const char *config, int cut_at, int *ops)
     return result;
 }
 
-char *cfg_load(const char *directory, int *result)
+char *cfg_load(const char *directory, int *result, int keep)
 {
     cJSON *c = NULL;
     cut      = 0;
     *result  = (int)config_file_load(directory, &c);
+    if (*result == CONFIG_FILE_DAMAGED && keep)
+    { // as bean_storage_keep_settings() does
+        config_file_set_aside(directory);
+    }
     return text_of(c);
 }
 
@@ -155,7 +159,10 @@ int cfg_load_cut(const char *directory, int cut_at)
     op   = 0;
     if (setjmp(off) == 0)
     {
-        config_file_load(directory, &c);
+        if (config_file_load(directory, &c) == CONFIG_FILE_DAMAGED)
+        {
+            config_file_set_aside(directory);
+        }
         done = 1;
     }
     cut = 0;

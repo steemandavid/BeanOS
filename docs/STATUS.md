@@ -1,6 +1,9 @@
 # Status and test results
 
-As of 2026-12-27, firmware `beb9eba` on the SkyBean and the dongle. Of the review fixes in it, tried with simulated flights on the device: a slow flight (thrust 18 m/s²) is confirmed, the main fires after a software reset just above its height, and telemetry on channel 13. Only tested on the PC: a slow flight with vibration, and the safe channel when the driver refuses one. A real loss of power in flight is not tried. Everything on hardware was done with **one** SkyBean Nano, board E2.10.
+As of 2026-12-27, firmware `beb9eba` on the SkyBean and the dongle. Of the review fixes in it, tried with simulated flights on the device: a slow flight (thrust 18 m/s²) is confirmed, the main fires after a software reset just above its height, and telemetry on channel 13. Only tested on the PC: a slow flight with vibration, and the safe channel when the driver refuses one. A real loss of power in flight is not tried.
+
+After that the 19 minor findings of the same review were fixed. Tried on the device: a client that sends its request very slowly (two of them delay a disarm by 3 s, before there was no limit), an update over WiFi, the radio rhythm in a simulated flight (528 frames, 0 lost, longest pause 0.23 s at 5 per second), the messages for a key without an address, and changing the sender of the dongle ten times. Only tested on the PC: the other ones.
+Everything on hardware was done with **one** SkyBean Nano, board E2.10.
 
 | Word | Meaning |
 |---|---|

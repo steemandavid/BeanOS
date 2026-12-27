@@ -29,6 +29,8 @@ void hw_log(const char *tag, const char *format, ...)
     (void)format;
 }
 
+static bool arming, scenario_ran, setting_on(const char *name);
+
 /* ---------- FreeRTOS ---------- */
 
 typedef struct
@@ -129,6 +131,11 @@ void vTaskDelay(TickType_t ticks)
 {
     if (current < 0)
     { // called by main() below
+        if (setting_on("DISARM_WHILE_ARMING") && arming && !scenario_ran)
+        { // another phone, while the arming still waits for the flight task
+            scenario_ran = true;
+            bean_flight_disarm("other");
+        }
         advance(ticks * 10000ULL);
         return;
     }
@@ -339,6 +346,7 @@ int gptimer_register_event_callbacks(gptimer_handle_t timer, const gptimer_event
 static double height, speed, felt = G; // felt: what the accelerometer measures
 static double launch = 1e9, burn_s, thrust, drag_drogue, drag_main;
 static int open_parachute; // 1 drogue, 2 main
+static double tilt_deg, spin_at = 1e9; // degrees from vertical; moment of one gyro reading at its limit
 static double baro_dead, imu_dead, imu_every, vibration, dip_pa, dip_s, wander_pa;
 static int channel_drogue, channel_main;
 
@@ -346,6 +354,11 @@ static double setting(const char *name, double otherwise)
 {
     const char *text = getenv(name);
     return text != NULL ? atof(text) : otherwise;
+}
+
+static bool setting_on(const char *name)
+{
+    return setting(name, 0) != 0;
 }
 
 static double noise(void)
@@ -419,10 +432,16 @@ esp_err_t bean_imu_read_raw(int16_t a[3], int16_t g[3])
         shaken = t_us / 10000;
         shake  = t_us / 1e6 - launch > 0 && t_us / 1e6 - launch < burn_s ? vibration * noise() : 0;
     }
+    double up[3] = { cos(tilt_deg / 57.29578), sin(tilt_deg / 57.29578), 0 };
     for (int i = 0; i < 3; i++)
     {
-        a[i] = (int16_t)((i == 0 ? (felt + shake) / (24 * G / 32768) : 0) + noise() * 30);
+        a[i] = (int16_t)((felt + shake) * up[i] / (24 * G / 32768) + noise() * 30);
         g[i] = (int16_t)(noise() * 3);
+    }
+    if (t0 > 0 && seconds() >= spin_at)
+    {
+        g[1]    = 32767;
+        spin_at = 1e9;
     }
     return ESP_OK;
 }
@@ -457,7 +476,7 @@ double bean_altimeter_get_temperature(void)
 
 int bean_battery_get_voltage_mv(void)
 {
-    return 3900;
+    return (int)setting("BATTERY", 3900);
 }
 bool bean_battery_is_usb_powered(void)
 {
@@ -465,11 +484,16 @@ bool bean_battery_is_usb_powered(void)
 }
 bool bean_storage_ok(void)
 {
-    return true;
+    return !setting_on("NO_STORAGE");
 }
 uint32_t bean_storage_free_kb(void)
 {
-    return 1900;
+    if (setting_on("DISARM_BEFORE_ARMING") && arming && !scenario_ran)
+    { // the same, while the arming still checks the craft
+        scenario_ran = true;
+        bean_flight_disarm("other");
+    }
+    return (uint32_t)setting("FREE_KB", 1900);
 }
 bool bean_ota_confirm_pending(void)
 {
@@ -477,7 +501,7 @@ bool bean_ota_confirm_pending(void)
 }
 bool config_store_needs_review(void)
 {
-    return false;
+    return setting_on("REVIEW");
 }
 esp_err_t bean_signals_start(void)
 {
@@ -612,18 +636,31 @@ int main(int argc, char **argv)
     run_ready();
     if (!resume)
     {
+        tilt_deg = setting("TILT", 0);
+        spin_at  = setting("SPIN_AT", 1e9);
         advance(12000000);
-        if (bean_flight_arm("test") != ESP_OK)
+        if (setting_on("HOLD") && !bean_flight_hold_arming(true))
         {
-            printf("0 refused\n");
+            return 3;
+        }
+        arming        = true;
+        esp_err_t err = setting_on("AUTO") ? ESP_OK : bean_flight_arm("test");
+        arming        = false;
+        if (err != ESP_OK)
+        {
+            advance(1000000); // it must not arm later after all
+            bean_flight_status_t s;
+            bean_flight_get_status(&s);
+            printf("0 refused %d %d\n", (int)s.state, (int)bean_pyro_state());
             return 0;
         }
-        advance(5000000);
+        advance((uint64_t)(setting("PAD", 5) * 1e6));
         t0     = t_us / 1e6;
         launch = setting("STAY", 0) != 0 ? 1e9 : t0;
     }
-    int state = -1;
-    bool down = false;
+    int state = -1, pyros = -1;
+    bool down = false, known = false;
+    double lay_at = setting("LAY_AT", 1e9), disarm_at = setting("DISARM_AT", 1e9);
     while (seconds() < end)
     {
         advance(10000);
@@ -633,6 +670,26 @@ int main(int argc, char **argv)
         {
             state = (int)s.state;
             printf("%.3f state %d %.2f\n", seconds(), state, height);
+        }
+        if (seconds() >= lay_at)
+        { // somebody takes it off the pad
+            tilt_deg = 90;
+            lay_at   = 1e9;
+        }
+        if (seconds() >= disarm_at)
+        {
+            disarm_at = 1e9;
+            printf("%.3f disarm %d\n", seconds(), bean_flight_disarm("test"));
+        }
+        if ((int)bean_pyro_state() != pyros)
+        {
+            pyros = (int)bean_pyro_state();
+            printf("%.3f pyros %d\n", seconds(), pyros);
+        }
+        if (s.attitude_known != known)
+        {
+            known = s.attitude_known;
+            printf("%.3f attitude %d\n", seconds(), known);
         }
         if (!down && height <= 0 && seconds() > burn_s + 0.5 && launch < 1e8)
         {

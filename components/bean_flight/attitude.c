@@ -71,6 +71,11 @@ void attitude_init(attitude_t *at, float gyro_limit)
     at->gyro_limit = gyro_limit;
 }
 
+void attitude_lost(attitude_t *at)
+{
+    at->known = false;
+}
+
 static bool usable(const float *v)
 {
     return v != NULL && isfinite(v[0] + v[1] + v[2]);

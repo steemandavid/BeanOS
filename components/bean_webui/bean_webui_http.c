@@ -38,6 +38,7 @@
 // SAF-05: there is one server task, so every request that waits for data keeps a disarm waiting. Each read ends after
 // WEBUI_RECV_TIMEOUT_S without data, and a whole body has a limit too
 #define WEBUI_RECV_TIMEOUT_S 2
+#define WEBUI_HEADER_MS      2000 // the request line and the headers together, however slowly they come
 #define WEBUI_BODY_MS        2000 // login and arm code: less than 256 bytes
 #define WEBUI_CONFIG_BODY_MS 5000 // at most 16 kB
 #define WEBUI_OTA_BODY_MS    180000 // a firmware image. Arming ends it earlier
@@ -110,6 +111,44 @@ static bool receive_all(httpd_req_t *req, char *data, int64_t limit_ms)
     return true;
 }
 
+// The headers are read by the server itself, before any handler, so their limit is checked in the function that reads the
+// socket. There is no signal for the start of a request: it is the first read after a pause, because during one request
+// the server only waits inside recv()
+#define HEADER_PAUSE_MS 50
+static bool in_handler; // the handler has its own limits, see receive()
+static int header_fd = -1;
+static int64_t header_start_ms, header_read_ms;
+
+static int limited_recv(httpd_handle_t handle, int fd, char *data, size_t size, int flags)
+{
+    (void)handle;
+    if (!in_handler)
+    {
+        int64_t now = esp_timer_get_time() / 1000;
+        if (fd != header_fd || now - header_read_ms > HEADER_PAUSE_MS)
+        {
+            header_fd       = fd;
+            header_start_ms = now;
+        }
+        int64_t left = header_start_ms + WEBUI_HEADER_MS - now;
+        fd_set wait;
+        FD_ZERO(&wait);
+        FD_SET(fd, &wait);
+        struct timeval limit = { .tv_sec = left / 1000, .tv_usec = left % 1000 * 1000 };
+        if (left <= 0 || select(fd + 1, &wait, NULL, NULL, &limit) == 0)
+        {
+            ESP_LOGW(TAG, "a request takes too long, closed");
+            header_fd = -1;
+            return HTTPD_SOCK_ERR_FAIL;
+        }
+    }
+    int n          = recv(fd, data, size, flags);
+    header_read_ms = esp_timer_get_time() / 1000;
+    if (n >= 0)
+        return n;
+    return errno == EAGAIN || errno == EINTR ? HTTPD_SOCK_ERR_TIMEOUT : HTTPD_SOCK_ERR_FAIL;
+}
+
 // Browsers keep connections open that they do not use. Without a free place a new one, maybe a disarm, has to wait. The
 // purge of ESP-IDF (lru_purge_enable) queues the close of the oldest one and can then hit the new client that got its
 // place meanwhile: measured, most requests right after saving the settings failed. So one place is always kept free here,
@@ -128,6 +167,8 @@ static void session_used(int fd)
 static esp_err_t session_opened(httpd_handle_t handle, int new_fd)
 {
     session_used(new_fd);
+    httpd_sess_set_recv_override(handle, new_fd, limited_recv);
+    header_fd = -1; // the number of a closed connection is used again: the new client must not get its lost time
     int fds[WEBUI_SESSIONS];
     size_t count = WEBUI_SESSIONS;
     if (httpd_get_client_list(handle, &count, fds) != ESP_OK || count < WEBUI_SESSIONS)
@@ -156,7 +197,7 @@ static esp_err_t session_opened(httpd_handle_t handle, int new_fd)
 // Every request comes through here, with its real handler in user_ctx. When a handler has answered without reading the
 // body (a refusal), the server would first read all of it, and nothing else could be done meanwhile: a refused firmware
 // upload blocked a disarm for its whole duration (SAF-05). A small rest is read, otherwise the connection is closed
-static esp_err_t dispatch(httpd_req_t *req)
+static esp_err_t handle_whole(httpd_req_t *req)
 {
     session_used(httpd_req_to_sockfd(req));
     body_received = 0;
@@ -175,6 +216,15 @@ static esp_err_t dispatch(httpd_req_t *req)
         return ESP_OK;
     }
     return ESP_FAIL; // closes the connection
+}
+
+static esp_err_t dispatch(httpd_req_t *req)
+{
+    in_handler    = true;
+    esp_err_t ret = handle_whole(req);
+    in_handler    = false;
+    header_fd     = -1; // the next request starts from zero
+    return ret;
 }
 
 static esp_err_t h_index(httpd_req_t *req)

@@ -578,6 +578,7 @@ function decodeFrame(bytes) {
   const turn = frameTurn(bytes);
   return {
     turn,
+    version: bytes[0] & 0x0F,
     tilt_known: !!turn || bytes[7] <= 3, // without the orientation the craft stops following the tilt at the highest point
     seq: le16(bytes, 1),
     tboot_ms: le32(bytes, 3),
@@ -745,6 +746,8 @@ function trackerAdd(tr, f) {
   tr.moveSince = since(f.state === S.ARMED && (f.height_dm > MISSED_HEIGHT_M * 10 || Math.abs(f.vz_dm_s) > MISSED_MS * 10), tr.moveSince);
 
   if (f.state < S.LAUNCH) return;
+  // Old firmware (frame version 1) sets "drogue fired" and "main fired" at every landing. Before the landing they are true
+  if (f.version === 1 && f.state === S.LANDED) f.events &= tr.events | ~(4 | 8);
   const s = tr.steps, plan = tr.plan, at = { t: f.t, est };
   if (inFlight && !s.launch) s.launch = { ...at, gap: p ? f.t - p.t : 0 };
   tr.fired |= f.channels & 0x0F;
@@ -1067,6 +1070,11 @@ function simReasons(tr, frames, band) {
 
 // TEL-18. status: live, fired, none. Without certainty a charge is live. now: the settings as they are at this moment, used
 // when there was no flight, nowProven: they are surely of this craft. Fired only means that there was a pulse, not that the charge went off
+// The clock in the frame tells a late frame from a long gap. Nothing is sent between a disarm and the next arming
+function framesLost(prev, f) {
+  return f.tboot_ms > prev.tboot_ms && prev.state !== S.PRELAUNCH ? (f.seq - prev.seq - 1) & 0xFFFF : 0;
+}
+
 function charges(tr, now, nowProven) {
   const flown = tr && (tr.steps.launch || tr.steps.landed), plan = flown ? tr.plan : now, proven = !!plan && (flown ? tr.proven : !!nowProven);
   return PYROS.map((ch, i) => {
@@ -1221,7 +1229,7 @@ function sortLogs(files) {
 }
 
 if (typeof module !== 'undefined' && module.exports)
-  module.exports = { newAttitude, attitudeAdd, attitudePose, turnPose, tiltPose, splitFrames, logKind, sortLogs, readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
+  module.exports = { framesLost, newAttitude, attitudeAdd, attitudePose, turnPose, tiltPose, splitFrames, logKind, sortLogs, readSimulations, simBand, bandAt, simReasons, SIM_COLUMNS, dongleSays, crc16, hexToBytes, bytesToHex, magicVersionByte, frameValid, decodeFrame,
                      parseDongleLine, framesToCsv, csvRow, CSV_HEADER, STATES, stateName,
                      EVENT_NAMES, FLAG_NAMES, CH_NAMES, namesOf, planOf, planSummary, newTracker, trackerAdd, judge,
                      phaseSteps, charges, flightResults, goList, radioProof, sameClock, ROCKET_CLASSES, descentKind };
@@ -1345,6 +1353,7 @@ const lastFrame = (v) => v.store[v.store.length - 1];
 let recording = false;
 let recHandle = null;     // the chosen file, null when the frames only stay in memory
 let memLog = [];          // every frame of this recording, also when there is a file: a failed write loses nothing
+let memKept = 0;          // how many of them went to the download folder
 let recSaved = 0;         // how many of them are safely in the file
 let recBad = 0, recError = '', recBusy = null, recTimer = null;
 let unsaved = 0;          // frames that came in without a recording and were not downloaded
@@ -1416,7 +1425,7 @@ function handleDongleLine(line) {
 
 // Another craft: its frames are another flight. What came in stays in the download
 function forgetLive() {
-  earlier.push(...live.store.map((f) => f.raw));
+  for (const f of live.store) earlier.push(f.raw); // not push(...): that fails above about 100 000 frames
   Object.assign(live, newView(''));
   macs.clear();
   if (view === live) show(live);
@@ -1439,8 +1448,8 @@ function addFrame(v, f, gap) {
     v.t0 = f.tboot_ms - (prev.t + gap) * 1000; // the time on the screen continues
     v.events.push([prev.t + gap, 'THE CRAFT RESTARTED']);
   } else if (v.lastSeq !== null) {
-    const diff = (f.seq - v.lastSeq - 1) & 0xFFFF;
-    if (diff > 0 && diff < 1000) { f.lost = diff; v.recv.lost += diff; } // a jump means dropped frames
+    f.lost = framesLost(prev, f);
+    v.recv.lost += f.lost;
   }
   v.lastSeq = f.seq;
   v.lastBoot = f.tboot_ms;
@@ -1589,8 +1598,10 @@ function renderAge() {
 let craftLog = null; // {name, summary}
 function renderPost() {
   const list = charges(view.tr, view === live && planUsable() ? known.plan : null, view === live && planProven());
-  rebuild('charge-list', list, () => list.map((c) => el('li', { className: c.status },
-    el('b', { textContent: { live: '⚠ ', fired: '✓ ', none: '' }[c.status] + c.name + ': ' + { live: 'charge may be LIVE', fired: 'pulse sent', none: 'not used' }[c.status] }),
+  // After "Ready for next flight" new charges can be in it already: the pulses are those of the flight before
+  const now = view === live ? phaseNow() : null, before = !!view.tr.steps.launch && !!now && now.state === 'PRELAUNCH';
+  rebuild('charge-list', [list, before], () => list.map((c) => el('li', { className: c.status },
+    el('b', { textContent: { live: '⚠ ', fired: '✓ ', none: '' }[c.status] + c.name + ': ' + { live: 'charge may be LIVE', fired: before ? 'pulse sent in the LAST flight' : 'pulse sent', none: 'not used' }[c.status] }),
     el('span', { className: 'small muted', textContent: c.fn }))));
   if (view === live && !view.tr.steps.launch && state === 'PRELAUNCH' && statusFresh() && !planProven()) readPlan();
 
@@ -1781,10 +1792,10 @@ async function deleteLogs(files) {
   if (logBusy || !host || !files.length) return;
   const mine = connection, missing = files.filter((f) => !haveLog(f)), failed = [];
   if (!await ask(files.length === 1 ? `Delete ${files[0].name}?` : `Delete ${files.length} files?`,
-    'They are removed from the craft for good. ' + (missing.length ? 'Not downloaded with this page: ' + (missing.length === files.length && files.length > 1 ? 'none of them was.' : missing.length + ' of ' + files.length + '.') : 'All of them were downloaded with this page.'),
+    'They are removed from the craft for good. ' + (missing.length ? 'Not downloaded with this page: ' + (missing.length === files.length && files.length > 1 ? 'none of them was.' : missing.length + ' of ' + files.length + '.') : 'All of them were downloaded with this page.') + ' It cannot see if the browser really kept a file: look in the download folder first.',
     files.slice(0, 12).map((f) => `${f.name}, ${logSize(f.size)}: ${haveLog(f) ? 'downloaded' : 'NOT downloaded'}`).concat(files.length > 12 ? [`and ${files.length - 12} more`] : []), 'Delete', true)) return;
   if (mine !== connection || logBusy) return;
-  logBusy = { text: 'deleting…' };
+  const busy = logBusy = { text: 'deleting…' };
   try {
     for (const f of files) {
       renderLogs();
@@ -1796,7 +1807,8 @@ async function deleteLogs(files) {
         else failed.push(`${f.name}: ${(await res.json().catch(() => ({}))).error || 'the craft refused'}`);
       } catch (e) { failed.push(`${f.name}: no answer from the craft, look in the list if it is gone`); break; }
     }
-  } finally { logBusy = null; }
+  } finally { if (logBusy === busy) logBusy = null; }
+  if (mine !== connection) return;
   craftLogKey = ''; // the list on Post-flight
   await loadLogList(true);
   refreshStatus();
@@ -1851,7 +1863,7 @@ function renderBar() {
 
   // SAF-05: usable as long as the craft can accept it, also without a recent status. In a confirmed flight it refuses
   const btn = $('bar-disarm');
-  btn.disabled = !host || disarmBusy || (!!fresh && p.sure && (IN_FLIGHT.includes(p.state) || p.state === 'PRELAUNCH'));
+  btn.disabled = !host || disarmBusy || (!!fresh && p.sure && (IN_FLIGHT.includes(p.state) || (p.state === 'PRELAUNCH' && !arming))); // an arm request may be on its way
   btn.title = !host ? 'Needs the WiFi connection to the craft' : fresh && p.sure && IN_FLIGHT.includes(p.state) ? 'The craft refuses this in a confirmed flight' : '';
   const why = !host ? 'Connect to the craft over WiFi first.'
     : !statusFresh() ? 'No answer from the craft now.'
@@ -2458,7 +2470,7 @@ async function startRecording() {
   await recBusy;
   recHandle = handle;
   memLog = live.store.slice(live.tr.start).map((f) => f.raw); // started late: the frames since the arming are still here
-  recSaved = recBad = unsaved = 0;
+  recSaved = memKept = recBad = unsaved = 0;
   recError = '';
   recording = true;
   recTimer = handle && setInterval(saveFrames, REC_SAVE_MS);
@@ -2484,7 +2496,7 @@ $('rec-stop').addEventListener('click', async () => {
   scheduleRender();
 });
 window.addEventListener('beforeunload', (ev) => {
-  if ((memLog.length > recSaved && (recording || recError)) || (unsaved && live.tr.steps.launch)) ev.preventDefault();
+  if ((memLog.length > Math.max(recSaved, memKept) && (recording || recError || !recHandle)) || (unsaved && live.tr.steps.launch)) ev.preventDefault();
 });
 
 function downloadBlob(data, name, type) {
@@ -2504,6 +2516,7 @@ $('rec-bin').addEventListener('click', () => { // every frame since this page wa
   if (!raws.length) return;
   downloadBlob(joined(raws), `groundstation_${stamp()}.bin`, 'application/octet-stream');
   unsaved = 0;
+  memKept = memLog.length;
 });
 
 $('play-pick').addEventListener('click', () => $('rec-file').click());
@@ -2534,6 +2547,7 @@ let ws = null, wsBackoff = 1000, statusTimer = null, wsTimer = null, settingsTim
 let connection = 0; // counts the clicks on Connect, so answers and retries of an older one are dropped
 let sessionToken = null; // SAF-11
 let cfg = null;
+let arming = null; // AbortController of the arming that is going on
 let disarmBusy = false;
 const fields = new Map(); // path -> {read, rule, box, error, group}
 
@@ -2584,7 +2598,7 @@ function disconnect() {
   logFiles = null;
   logPicked.clear();
   logResults.clear();
-  if (logBusy && logBusy.stop) logBusy.stop.abort();
+  if (logBusy && logBusy.stop) logBusy.stop.abort(); else logBusy = null; // a delete without an answer does not hold up the next connection
   attitude = newAttitude();
   text('logs-note', '');
   $('log-pick').replaceChildren(el('option', { textContent: 'none' }));
@@ -2701,7 +2715,7 @@ function updateArmButton() {
   const ground = state === 'PRELAUNCH';
   btn.textContent = !state ? 'Arm' : state === 'LANDED' ? 'Ready for next flight' : ground ? 'Arm…' : 'Disarm';
   btn.className = !state || ground || state === 'LANDED' ? '' : 'danger';
-  btn.disabled = !state || disarmBusy || IN_FLIGHT.includes(state) || (ground && !ready);
+  btn.disabled = !state || disarmBusy || (ground && !!arming) || IN_FLIGHT.includes(state) || (ground && !ready);
   $('reboot-btn').disabled = !state;
 }
 
@@ -2712,6 +2726,7 @@ async function disarm() {
   if (fresh && state === 'ARMED' && !await ask('Disarm the craft?', 'It then does nothing at a launch: no parachute, no log.', [], 'Disarm', true)) return;
   if (fresh && state === 'LANDED' && !await ask('Ready for next flight?', 'The craft stops sending on the radio, so do this when you have found it.', [], 'Ready')) return;
   disarmBusy = true;
+  if (arming) arming.abort(); // its request may still wait for an answer, and must not go on after this
   updateArmButton();
   renderBar();
   const mine = connection;
@@ -2733,12 +2748,14 @@ $('next-btn').addEventListener('click', disarm);
 
 $('arm-btn').addEventListener('click', async () => {
   if (state !== 'PRELAUNCH') { disarm(); return; }
-  const btn = $('arm-btn');
+  if (arming) return;
+  const btn = $('arm-btn'), stop = arming = new AbortController();
   btn.disabled = true;
+  renderBar();
   try {
     // SAF-11 (FSD 485): arming is a command, so it needs a login first.
-    const first = await postPriv('/api/arm', null);
-    if (!first.res) return;
+    const first = await postPriv('/api/arm', null, stop.signal);
+    if (!first.res || stop.signal.aborted) return;
     // SAF-12 (FSD 486): a pyro arm needs the 4-digit code the craft displays. A logger
     // flight has no pyros, so the first post already succeeds and we are done.
     if (first.res.ok) { applyStatus(first.body); return; }
@@ -2748,17 +2765,19 @@ $('arm-btn').addEventListener('click', async () => {
     // A code works once and only a few attempts are allowed, so every attempt starts with a fresh code
     for (;;) {
       const code = await askArmCode();
-      if (code === null) return;
-      const second = await postPriv('/api/arm', { code, switch_confirmed: true });
-      if (!second.res) return;
+      if (code === null || stop.signal.aborted) return;
+      const second = await postPriv('/api/arm', { code, switch_confirmed: true }, stop.signal);
+      if (!second.res || stop.signal.aborted) return;
       if (second.res.ok) { applyStatus(second.body); return; }
       await ask('Not armed', second.body.error || 'The craft refused.', []);
       if (second.body.error !== 'arm code wrong or expired') return;
     }
   } catch (e) {
-    await ask('Not sure if the craft is armed', 'No answer from the craft. Check the connection and look at the state before you try again.', []);
+    if (!stop.signal.aborted) await ask('Not sure if the craft is armed', 'No answer from the craft. Check the connection and look at the state before you try again.', []);
   } finally {
+    arming = null;
     updateArmButton();
+    renderBar();
     refreshStatus();
   }
 });
@@ -2769,25 +2788,27 @@ async function postJson(path, obj) {
     method: 'POST',
     headers: obj ? { 'Content-Type': 'application/json' } : {},
     body: obj ? JSON.stringify(obj) : null,
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(ANSWER_MS)
   });
-  let body;
-  try { body = await res.json(); } catch (e) { body = {}; }
-  return { res, body };
+  return { res, body: await answerOf(res) };
+}
+const ANSWER_MS = 8000;
+// A refusal without a reason is still a refusal. But "yes" without the rest was cut off on the way: that is no answer
+async function answerOf(res) {
+  try { return await res.json(); } catch (e) { if (res.ok) throw e; }
+  return {};
 }
 
 // SAF-11 (FSD 485): a post for a command that needs a login. Disarm stays open (SAF-05),
 // so it keeps using postJson without a session.
-async function postPriv(path, obj) {
+async function postPriv(path, obj, signal) {
   const res = await privilegedFetch(path, {
     method: 'POST',
     headers: obj ? { 'Content-Type': 'application/json' } : {},
-    body: obj ? JSON.stringify(obj) : null
+    body: obj ? JSON.stringify(obj) : null,
+    signal
   });
-  if (!res) return { res: null, body: {} };
-  let body;
-  try { body = await res.json(); } catch (e) { body = {}; }
-  return { res, body };
+  return { res, body: res ? await answerOf(res) : {} };
 }
 
 // SAF-12 (FSD 486): fetch a fresh code from the craft (this needs the login) and have the
@@ -2816,7 +2837,8 @@ async function askLogin() {
     const res = await fetch(api('/api/login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: pw })
+      body: JSON.stringify({ password: pw }),
+      signal: AbortSignal.timeout(ANSWER_MS)
     });
     let body = {};
     try { body = await res.json(); } catch (e) {}
@@ -2835,7 +2857,8 @@ async function askLogin() {
 // retries the same request. Returns the Response, or null when the login itself did not work.
 async function privilegedFetch(path, init) {
   if (!sessionToken && !(await askLogin())) return null;
-  const withToken = () => ({ ...init, headers: Object.assign({}, init.headers, { 'X-Bean-Session': sessionToken }) });
+  const limit = () => (init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(ANSWER_MS)]) : AbortSignal.timeout(ANSWER_MS));
+  const withToken = () => ({ ...init, signal: init.unlimited ? null : limit(), headers: Object.assign({}, init.headers, { 'X-Bean-Session': sessionToken }) });
   let res = await fetch(api(path), withToken());
   if (res.status === 401) {
     sessionToken = null;
@@ -2946,7 +2969,7 @@ async function loadSettings() {
   let loaded, rules;
   try {
     [loaded, rules] = await Promise.all(['/api/config', '/api/config/rules'].map(async (p) => {
-      const res = await fetch(api(p));
+      const res = await fetch(api(p), { signal: AbortSignal.timeout(ANSWER_MS) });
       if (!res.ok) throw new Error(await res.text());
       return res.json();
     }));
@@ -3261,7 +3284,8 @@ $('ota-file').addEventListener('change', async () => {
     const res = await privilegedFetch('/api/ota', {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
-      body: file
+      body: file,
+      unlimited: true // the craft ends it after 3 minutes
     });
     if (!res) { prog.textContent = ''; return; }
     let body = {};

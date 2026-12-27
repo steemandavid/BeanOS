@@ -111,15 +111,7 @@ config_file_result_t config_file_load(const char *directory, cJSON **config)
         return CONFIG_FILE_OK;
     }
     if (*config == NULL)
-    { // CFG-03: keep it for the user. The mark first: after a power loss conf.json is only missing, not damaged
-        if (!config_file_set_review(directory))
-        {
-            return CONFIG_FILE_DAMAGED;
-        }
-        full(other, directory, "conf.bad");
-        unlink(other);
-        rename(path, other);
-        unlink(full(other, directory, "conf.tmp"));
+    {
         return CONFIG_FILE_DAMAGED;
     }
     // Left by an interrupted save. It must not come back when the user removes conf.json later
@@ -128,6 +120,21 @@ config_file_result_t config_file_load(const char *directory, cJSON **config)
         unlink(other);
     }
     return CONFIG_FILE_OK;
+}
+
+bool config_file_set_aside(const char *directory)
+{
+    char path[MAX_PATH], other[MAX_PATH];
+    // The mark first: after a power loss conf.json is only missing, not damaged
+    if (!config_file_set_review(directory))
+    {
+        return false;
+    }
+    full(other, directory, "conf.bad");
+    unlink(other);
+    rename(full(path, directory, "conf.json"), other);
+    unlink(full(other, directory, "conf.tmp"));
+    return true;
 }
 
 static bool write_text(const char *path, const char *text)

@@ -310,6 +310,31 @@ class PagePlaywright(unittest.TestCase):
         s.assertIn("RESTARTED", s.p.locator("#events-list").inner_text())
         s.assertEqual(s.p.evaluate("live.recv.lost"), 0)
 
+    def test_lost_frames(s):                                               # m12, m13 of the review of 2026-12-26
+        s.p.goto("file://" + PAGE)
+        lost = lambda *frames: (s.p.evaluate("forgetLive()"), [s.feed(f) for f in frames], s.p.evaluate("live.recv.lost"))[-1]
+        s.assertEqual(lost(s.level(5), s.level(5, start=2005, boot=401000)), 2000)                       # 400 s without radio
+        s.assertEqual(lost(s.level(5), s.level(1, start=3, boot=1600), s.level(1, start=5, boot=2000)), 1)  # a late frame is not 65 000 lost ones
+        s.assertEqual(lost(s.level(5, state=0), s.level(5, start=900, boot=180000)), 0)                   # disarmed: nothing was sent
+        s.assertEqual(lost(s.level(1, start=65535), s.level(1, start=1, boot=1400)), 1)                   # the number starts again
+        s.p.evaluate("""() => { const f = live.store[0]; live.store = new Array(300000).fill(f); forgetLive(); }""")
+        s.assertGreaterEqual(s.p.evaluate("earlier.length"), 300000)
+
+    def test_a_recording_in_memory_is_not_lost(s):                         # m17
+        s.p.goto("file://" + PAGE)
+        asks = lambda: s.p.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))")
+        s.p.evaluate("delete window.showSaveFilePicker; window.showSaveFilePicker = undefined")
+        s.p.evaluate("startRecording()")
+        s.p.wait_for_function("recording")
+        s.feed(s.level(5))
+        s.assertTrue(asks())
+        s.p.evaluate("document.querySelector('#rec-stop').click()")
+        s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('5 frames in memory')")
+        s.assertTrue(asks())
+        with s.p.expect_download():
+            s.p.evaluate("document.querySelector('#rec-bin').click()")
+        s.assertFalse(asks())
+
     def test_playback_never_mixes_with_live(s):
         s.p.goto("file://" + PAGE)
         s.feed(s.level(3, height_dm=100))
@@ -408,6 +433,50 @@ class PageAndCraft(unittest.TestCase):
         s.dialog("Log in to the craft", "wrong")
         s.assertEqual(s.dialog("Login refused", button="no"), "wrong password")
         s.assertEqual(s.dev.state, "PRELAUNCH")
+
+    def hold(s, path):
+        """The craft gets the request, but its answer never comes"""
+        s.held = []
+        s.p.route("**" + path + "*", lambda r: s.held.append(r))
+
+    def test_disarm_ends_an_arming_that_waits(s):                          # m11 of the review of 2026-12-26
+        s.pyros(p0="drogue")
+        s.connect()
+        s.p.click("#tab-arm")
+        s.hold("/api/arm")
+        s.p.click("#arm-btn")
+        s.dialog("Log in to the craft", s.password)
+        s.p.wait_for_function("arming !== null")
+        s.p.wait_for_timeout(300)
+        s.assertEqual(len(s.held), 1)
+        s.p.click("#bar-disarm")
+        s.p.wait_for_function("arming === null")
+        s.p.wait_for_timeout(300)
+        s.assertFalse(s.p.evaluate("dlg.open"))
+        s.assertEqual(s.dev.state, "PRELAUNCH")
+
+    def test_no_answer_ends_the_waiting(s):                                # m11
+        s.dev.files = {"flight_001.bin": None, "flight_002.bin": None}
+        s.connect()
+        s.p.evaluate("(p) => fetch(api('/api/login'), { method: 'POST', body: JSON.stringify({ password: p }) }).then((r) => r.json()).then((b) => { sessionToken = b.session; })", s.password)
+        s.p.wait_for_function("sessionToken")
+        s.logs()
+        s.hold("/api/logs?name=")
+        s.p.click("[aria-label='Delete… flight_002.bin']")
+        s.dialog("Delete flight_002.bin?")
+        s.p.wait_for_function("dlg.open && document.querySelector('#dlg-title').textContent === 'Not deleted'", timeout=12000)
+        s.p.click("#dlg-no")
+        s.assertIsNone(s.p.evaluate("logBusy"))
+
+    def test_half_an_answer_is_no_answer(s):                               # m15: {} would show a green "not armed"
+        s.connect()
+        s.dev.state = "ARMED"
+        s.state("ARMED")
+        s.p.route("**/api/disarm", lambda r: r.fulfill(status=200, body='{"armed": fal', headers={"Access-Control-Allow-Origin": "*"}))
+        s.p.click("#bar-disarm")
+        s.dialog("Disarm the craft?")
+        s.dialog("NOT DISARMED", button="no")
+        s.assertEqual(s.p.evaluate("state"), "ARMED")
 
     def test_a_wrong_code_gets_a_new_one(s):                                # SAF-12
         s.pyros(p0="drogue")
@@ -1069,6 +1138,16 @@ class PageFlight(unittest.TestCase):
         with open(d.value.path(), "rb") as f:
             s.assertEqual(f.read(), b"".join(telib.build_frame(x) for x in fs))
 
+    def test_charges_after_ready_for_next_flight(s):                       # m16 of the review of 2026-12-26: new charges may be in it by now
+        fs = flight()
+        words = lambda: s.p.evaluate("(() => { renderNow(); return document.querySelector('#charge-list').textContent; })()")
+        s.feed(fs)
+        s.p.click("#tab-post")
+        s.assertIn("pulse sent", words())
+        s.assertNotIn("LAST flight", words())
+        s.feed([telib.Frame(seq=fs[-1].seq + 1, tboot_ms=fs[-1].tboot_ms + 200, state=0, flags=0, batt_mv=4000, height_dm=0, vz_dm_s=0, accel_dm_s2=98, tilt_deg=0, channels=0, events=fs[-1].events)])
+        s.assertIn("pulse sent in the LAST flight", words())
+
     def test_a_late_recording_has_the_whole_flight(s):
         fs = flight()
         s.feed(fs[:100])
@@ -1340,7 +1419,7 @@ process.stdout.write(JSON.stringify(jobs.map((job) => {
     if (f.restart) t0 = f.tboot_ms - (last.t + 1) * 1000;
     t0 ??= f.tboot_ms;
     f.t = (f.tboot_ms - t0) / 1000;
-    f.lost = last && !f.restart ? (f.seq - last.seq - 1) & 0xFFFF : 0;
+    f.lost = last && !f.restart ? c.framesLost(last, f) : 0;
     frames.push(f); c.trackerAdd(tr, f); last = f;
     if (job.proven !== false && plan) tr.proven = true; // the page reads the settings at every arming
     const v = c.judge(tr, cls, 0, false);
@@ -1648,6 +1727,16 @@ class Rules(unittest.TestCase):
         s.assertEqual(status(s.fly(landed, None)), ["live"] * 4)
         again = flight(seq=5000, boot=500000)[:10]                           # armed again: new charges
         s.assertEqual(status(s.fly(fs + again, s.DUAL)), ["live", "live", "none", "none"])
+
+    def test_old_firmware_says_fired_at_every_landing(s):                  # m18: frame version 1
+        def seen(frames): return s.jobs([dict(frames=[telib.build_frame_v1(f).hex() for f in frames], cfg=s.DUAL)])[0]
+        fs = flight(drogue_fires=False, main_fires=False)
+        for f in fs:
+            if f.state == gslib.LANDED: f.events |= 4 | 8
+        r = seen(fs)
+        s.assertEqual([c["status"] for c in r["charges"]], ["live", "live", "none", "none"])
+        s.assertFalse(r["steps"].get("drogue") or r["steps"].get("main"))
+        s.assertEqual([c["status"] for c in seen(flight())["charges"]], ["fired", "fired", "none", "none"])
 
     # ---- TEL-17: each reason apart
     def test_go_list(s):

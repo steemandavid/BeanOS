@@ -70,7 +70,8 @@ static struct
     uint8_t lmk[16]; // SHA-256(key)[0:16], valid when have_lmk
     bool have_lmk;
     filter_mode_t filter;
-    uint8_t filter_mac[6]; // last fixed sender MAC (also the delete handle)
+    uint8_t filter_mac[6]; // last fixed sender MAC
+    uint8_t peer_mac[6]; // the registered peer, when peer_up
     bool first_sender_seen; // none: logged once; auto: the lock
     uint8_t first_sender[6];
     bool espnow_up;
@@ -189,6 +190,15 @@ static void handle_frame(const received_t *r)
 {
     const uint8_t *src = r->src;
 
+    // Without a fixed sender ESP-NOW has no peer to decrypt for, so with a key set every frame that arrives is an open
+    // one, also when it was sent to this address (TEL-08)
+    if (d.have_lmk && d.filter != FILTER_FIXED)
+    {
+        if (d.rx_open++ % 50 == 0)
+            emit_info("# ! frame refused: with a key the dongle needs the address of the craft too, type mac "
+                      "aa:bb:cc:dd:ee:ff\n");
+        return;
+    }
     // ESP-NOW cannot encrypt a broadcast (B29). With a key set, an open frame can come from anyone
     if (d.have_lmk && r->broadcast)
     {
@@ -251,7 +261,7 @@ static void refresh_peer(void)
         return;
     if (d.peer_up)
     {
-        esp_now_del_peer(d.filter_mac); // not found any more: fine
+        esp_now_del_peer(d.peer_mac); // not found any more: fine
         d.peer_up = false;
     }
     if (d.filter != FILTER_FIXED)
@@ -265,7 +275,10 @@ static void refresh_peer(void)
     if (esp_now_add_peer(&peer) != ESP_OK)
         emit_info("# ! could not register the sender peer\n");
     else
+    {
+        memcpy(d.peer_mac, d.filter_mac, 6); // the filter can change before this peer is removed
         d.peer_up = true;
+    }
 }
 
 // ---------------------------------------------------------------- settings

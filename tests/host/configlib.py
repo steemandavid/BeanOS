@@ -23,7 +23,7 @@ def update(incoming, current=DEFAULTS, fix=False): return _take(build().cfg_upda
 def public(c): return _take(build().cfg_public(_j(c)))
 def describe(c=DEFAULTS): return _take(build().cfg_describe(_j(c), _j(DEFAULTS)))
 def save(d, c, cut=0): n = ctypes.c_int(); r = build().cfg_save(d.encode(), _j(c), cut, ctypes.byref(n)); return r, n.value
-def load(d): r = ctypes.c_int(); c = _take(build().cfg_load(d.encode(), ctypes.byref(r))); return r.value, c
+def load(d, keep=True): r = ctypes.c_int(); c = _take(build().cfg_load(d.encode(), ctypes.byref(r), int(keep))); return r.value, c
 def previous(d): return _take(build().cfg_previous(d.encode()))
 def leaves(c, pre=""): return {k: v for n, x in c.items() for k, v in (leaves(x, pre+n+".") if isinstance(x, dict) else {pre+n: x}).items()}
 def at(path, v):

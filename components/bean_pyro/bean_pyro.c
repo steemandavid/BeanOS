@@ -59,10 +59,11 @@ typedef struct
 } pyro_request_t;
 
 // ACT-04: a parachute never waits for a free action. A free action is only taken when nothing else is on its way, so
-// it is never queued in front of a parachute, and its pulse is cut short when a parachute is asked meanwhile.
-// Both counters change under slot_lock
+// it is never queued in front of a parachute, and its pulse is cut short when a parachute is due meanwhile.
+// Both change under slot_lock
 static int requests_open; // taken by the executor, until the end of the pulse
-static volatile int recovery_waiting; // parachute requests that the fire task has not picked up yet
+static uint64_t
+  recovery_due[PYRO_CHANNELS]; // of the parachute requests that the fire task has not picked up yet, 0 = none
 
 // What became of the last request of each channel, for the flight task
 typedef struct
@@ -126,6 +127,19 @@ static int sim_fire_count   = 0;
 // The only place a pyro pin is ever driven. Runs on the dedicated fire task.
 // Device-only: the sim build records the request instead of touching a pin.
 #ifndef BEAN_PYRO_SIM
+static bool parachute_due(void)
+{
+    uint64_t now = (uint64_t)esp_timer_get_time();
+    bool due     = false;
+    taskENTER_CRITICAL(&slot_lock);
+    for (int i = 0; i < PYRO_CHANNELS; i++)
+    {
+        due |= recovery_due[i] != 0 && now >= recovery_due[i] && slots.ch[i].armed;
+    }
+    taskEXIT_CRITICAL(&slot_lock);
+    return due;
+}
+
 static void pyro_drive(int channel, int pulse_ms, bool recovery)
 {
     gpio_num_t pin = pyro_pins[channel];
@@ -141,7 +155,7 @@ static void pyro_drive(int channel, int pulse_ms, bool recovery)
     else
     { // ACT-04: make way for a parachute, but not before the shortest pulse the settings allow
         const TickType_t whole = pdMS_TO_TICKS(pulse_ms), least = pdMS_TO_TICKS(PYRO_PULSE_MIN_MS);
-        for (TickType_t t = 0; t < whole && (t < least || recovery_waiting == 0); t++)
+        for (TickType_t t = 0; t < whole && (t < least || !parachute_due()); t++)
         {
             vTaskDelay(1);
         }
@@ -162,7 +176,8 @@ static void fire_task(void *arg)
         if (req.channel < 0 || req.channel >= PYRO_CHANNELS)
             continue; // never drive an unknown pin (SAF-01). request_fire() never queues one
         taskENTER_CRITICAL(&slot_lock);
-        recovery_waiting -= req.recovery;
+        if (req.recovery)
+            recovery_due[req.channel] = 0;
         taskEXIT_CRITICAL(&slot_lock);
 
         // One channel at a time (SAF-04): this task handles one request at a time, for the whole
@@ -337,7 +352,8 @@ static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_ga
         {
             results[channel].reason = PYRO_PENDING; // before the queue: the fire task preempts this one
             requests_open++;
-            recovery_waiting += recovery;
+            if (recovery)
+                recovery_due[channel] = req.fire.due_us;
         }
     }
     taskEXIT_CRITICAL(&slot_lock);
@@ -345,7 +361,7 @@ static pyro_reason_t request_fire(int channel, bool recovery_set, bool apogee_ga
     {
         taskENTER_CRITICAL(&slot_lock);
         requests_open--;
-        recovery_waiting -= recovery;
+        recovery_due[channel] = 0;
         if (results[channel].reason == PYRO_PENDING) // the flight task asks again
             results[channel].reason = PYRO_BUSY;
         taskEXIT_CRITICAL(&slot_lock);

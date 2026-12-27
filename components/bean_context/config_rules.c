@@ -239,13 +239,20 @@ static bool decides_pyros(const char *path)
     return strncmp(path, "act.", 4) == 0;
 }
 
-// CFG-03: a name that is not known in a file at the start. In a file of this version it is a typing mistake, so what
-// the user meant is lost: "Act", "act.P0" or "flight.main_altitude" would silently give a flight without that parachute.
-// An older file may hold names that no longer exist
+// CFG-03: a name that is not known in a file at the start. It is a typing mistake, so what the user meant is lost: "Act",
+// "act.P0" or "flight.main_altitude" would silently give a flight without that parachute, and "apogee_chanel" in an older
+// file moves the drogue to another channel. Only the groups that version 1 really had are left out in silence.
 static bool unknown_needs_review(int version, const char *path)
 {
-    return strncmp(path, "act.", 4) == 0 ||
-           (version >= CONFIG_VERSION && (strchr(path, '.') == NULL || strncmp(path, "flight.", 7) == 0));
+    static const char *const old_groups[] = { "bean_beep", "bean_core", "bean_leds" };
+    for (size_t i = 0; version < 2 && i < sizeof(old_groups) / sizeof(old_groups[0]); i++)
+    {
+        if (strcmp(path, old_groups[i]) == 0)
+        {
+            return false;
+        }
+    }
+    return strchr(path, '.') == NULL || strncmp(path, "act.", 4) == 0 || strncmp(path, "flight.", 7) == 0;
 }
 
 static void add_error(work_t *w, const char *path, const char *text)

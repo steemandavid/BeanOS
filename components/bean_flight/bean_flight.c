@@ -50,6 +50,7 @@
 #define SENSOR_RETRY   40 // after that, try only every n-th time: a dead bus costs up to 20 ms per try
 #define SENSOR_STUCK   10 // FL-13: a try that waited for the bus counts for this many, so it stops after 80 ms
 #define STUCK_US       5000
+#define GYRO_LIMIT_RAW 32000
 #define FREE_REFUSE_KB 150
 #define FREE_WARN_KB   1200
 #define BATTERY_MIN_MV 3500
@@ -1071,13 +1072,13 @@ static void flight_task(void *arg)
     int imu_failures = imu_present ? 0 : SENSOR_FAILED, baro_failures = baro_present ? 0 : SENSOR_FAILED;
     int32_t sum_a[3] = { 0 }, sum_g[3] = { 0 };
     int in_sum     = 0;
-    bool saturated = false;
+    bool saturated = false, gyro_limited = false;
     uint32_t n = 0, run = 0, logged_drops = 0;
     uint64_t last = 0;
     uint8_t record[FLOG_MAX_RECORD];
 
     static attitude_t attitude; // for the ground station; nothing in this task looks at it
-    attitude_init(&attitude, 32000 * gyro_lsb);
+    attitude_init(&attitude, GYRO_LIMIT_RAW * gyro_lsb);
 
     flight_logic_init(&fl, &active.logic);
     if (interrupted)
@@ -1167,6 +1168,10 @@ static void flight_task(void *arg)
                 in_sum++;
                 int long_raw = a[fl.config.long_axis];
                 saturated |= long_raw >= FLOG_SATURATED || long_raw <= -FLOG_SATURATED;
+                for (int i = 0; i < 3; i++)
+                { // here, because the average of a step can hide it
+                    gyro_limited |= g[i] >= GYRO_LIMIT_RAW || g[i] <= -GYRO_LIMIT_RAW;
+                }
                 uint32_t divider = SAMPLE_HZ / (uint32_t)(fast ? active.fast_hz : active.slow_hz);
                 if (recordable && n / divider != before / divider)
                 {
@@ -1303,6 +1308,11 @@ static void flight_task(void *arg)
             bool on_pad = fl.state <= FLIGHT_STATE_ARMED;
             float tilt  = on_pad ? pad_tilt_deg(s.accel) : flight_logic_tilt_deg(&fl);
             // After every decision of this step, so it can change none of them (TEL-22)
+            if (gyro_limited)
+            {
+                attitude_lost(&attitude);
+                gyro_limited = false;
+            }
             attitude_step(&attitude,
                           now,
                           s.accel_valid ? s.accel : NULL,

@@ -21,7 +21,7 @@ def act(**channels):
 class Flight:
     """One flight. reset: seconds after launch of a reset in flight. again: resets while the device is still starting"""
     def __init__(s, act, flight={}, reset=None, again=0, **env):
-        s.pins = []; s.states = []; s.log = []; s.notes = []; s.down = None; s.refused = False
+        s.pins = []; s.states = []; s.log = []; s.notes = []; s.down = None; s.refused = False; s.pyros = []; s.attitude = []; s.disarm = None
         rtc = os.path.join(tempfile.mkdtemp(), "rtc"); cfg = json.dumps({"flight": flight, "act": act}); env = {k.upper(): v for k, v in env.items()}
         s._run(cfg, rtc, {**env, **({"STOP": reset} if reset is not None else {"STOP": 1e9})})
         for _ in range(again): s._run(cfg, rtc, {**env, "RESUME": 1, "START_ONLY": 1})
@@ -35,7 +35,10 @@ class Flight:
             elif what == "log": s.log.append(tuple(map(int, rest.split())))
             elif what == "note": s.notes.append(rest)
             elif what == "touchdown": s.down = s.down or t
-            elif what == "refused": s.refused = True
+            elif what == "refused": s.refused = tuple(map(int, rest.split()))       # (state, pyros) one second later
+            elif what == "pyros": s.pyros.append((t, int(rest)))                    # 0 safe, 1 armed, 2 fired: the worst of the channels
+            elif what == "attitude": s.attitude.append((t, int(rest)))
+            elif what == "disarm": s.disarm = int(rest)
     def fires(s): return [(t, c) for t, c, level, h in s.pins if level]
     def fire(s, c): f = [t for t, ch in s.fires() if ch == c]; return f[0] if len(f) == 1 else None      # None: never, or more than once
     def height(s, c): return next(h for t, ch, level, h in s.pins if ch == c and level)

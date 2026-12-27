@@ -103,7 +103,10 @@ class Rules(unittest.TestCase):
         for c in ({"Act": {"p0": {"function": "drogue"}}}, {"flight": 5}, {"flight": {"main_altitude": 100}}, {"flight": {"apogee_delay_s": 9}}, {"flight": {"recovery": "dual"}}): s.assertTrue(update({**V, **c}, fix=True)["review"], c)
         for a in ({}, {"p0": {"function": "off"}}, {"p0": {"function": "backup"}}, {"p1": {"function": "free"}}, {"p0": {"trigger": "burnout"}}, {"s0": {"trigger": "landing"}}):   # "landing" is valid on a servo only
             s.assertFalse(update({**V, "act": a}, fix=True)["review"], a)
-        s.assertFalse(update({"config_version": 2, "old": 1, "flight": {"gone": 1}}, fix=True)["review"])   # an older file may hold old names
+        # m1 of the review of 2026-12-26: a typing mistake in an older file is one too
+        for c in ({"recovery": "dual", "apogee_chanel": 2}, {"recovry": "dual"}, {"main_altitude": 100}): u = update({"config_version": 3, "flight": c}, fix=True); s.assertTrue(u["ok"]); s.assertTrue(u["review"], c)
+        for c in ({"config_version": 3, "Flight": {"recovery": "dual"}}, {"config_version": 2, "bean_core": {}}, {"flght": {}}): s.assertTrue(update(c, fix=True)["review"], c)
+        s.assertFalse(update({"bean_core": {}, "bean_beep": {}, "bean_leds": {}, "bean_webui": {"wifi": {"disable_on_takeoff": True}}}, fix=True)["review"])   # version 1 had these
     def test_automatic_arming_for_a_free_action_alone(s):                # B25
         for fn, ok in (("off", False), ("free", True), ("drogue", True)): s.assertEqual(update({**V, "flight": {"auto_arm_pyros": True}, "act": {"p2": {"function": fn}}})["ok"], ok, fn)
     def test_a_free_action_below_the_descent_limit_warns(s):             # B36
@@ -196,6 +199,8 @@ class Saving(unittest.TestCase):                                         # CFG-1
             save(s.d, MINE); s.put("conf.json", b"{"); done = load_cut(s.d, cut); got = load(s.d)[0]; s.assertTrue(review(s.d), (cut, got))
             if done: break
         s.assertGreater(cut, 3)
+    def test_reading_changes_nothing(s):                                 # m2: firmware that is rejected at its first start must leave the settings
+        save(s.d, MINE); s.put("conf.json", b"{"); before = sorted(os.listdir(s.d)); s.assertEqual(load(s.d, keep=False), (DAMAGED, None)); s.assertEqual(sorted(os.listdir(s.d)), before); s.assertFalse(review(s.d)); s.assertEqual(Path(s.f("conf.json")).read_bytes(), b"{")
     def test_removed_file_gives_defaults(s): save(s.d, MINE); save(s.d, MINE); os.unlink(s.f("conf.json")); s.assertEqual(load(s.d), (MISSING, None))
     def test_windows_editor(s): s.put("conf.json", b"\xef\xbb\xbf" + json.dumps(MINE, indent=1).replace("\n", "\r\n").encode()); s.assertEqual(load(s.d), (OK, MINE))
     def test_a_file_that_cannot_be_opened_is_not_missing(s):             # CFG-03: the defaults may not replace it without a review

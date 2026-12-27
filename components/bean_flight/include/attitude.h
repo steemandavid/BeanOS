@@ -34,6 +34,9 @@ extern "C"
                        const float bias[3],
                        bool on_ground);
 
+    // The turn is not known any more, because the gyro was at its limit. Call it before attitude_step()
+    void attitude_lost(attitude_t *at);
+
     // The orientation of the rocket instead of the sensor: its z axis is the nose, its x axis is the sensor axis after
     // long_axis. sign: -1 when the long axis of the sensor points to the tail (FL-15). false: not known
     bool attitude_rocket(const attitude_t *at, int long_axis, float sign, float q[4]);

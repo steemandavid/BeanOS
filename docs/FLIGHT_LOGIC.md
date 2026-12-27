@@ -63,7 +63,7 @@ Every decision goes into the log with its reason, the height, all three speeds a
 
 - The **drogue** fires at the highest point, after `apogee_delay_s` and not before `apogee_lock_s`.
 - A **back-up** follows 1 s after the pulse of its parachute started, or should have started.
-- A **free action** waits for its trigger, then its delay. It waits longer while a parachute or back-up still has to fire. A running pulse of a free action is cut short, to 100 ms at least, when a parachute has to fire.
+- A **free action** waits for its trigger, then its delay. It waits longer while a parachute or back-up still has to fire. A running pulse of a free action is cut short, to 100 ms at least, when a parachute has to fire at that moment; one that still waits for its own delay does not cut it.
 - One task drives the pins and handles one request at a time.
 - The device remembers a pulse *before* it starts. If the pulse makes the device restart, that channel does not fire again.
 

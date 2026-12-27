@@ -8,7 +8,7 @@ change the same file.
 - A value outside its limits is replaced by the default at the start, and the page says so. When you save on a page, one error means that nothing is saved.
 - `conf.bak` holds the settings from before the last save. *Previous settings* brings them back.
 - An export never contains passwords or the telemetry key. After an import the ones on the device stay.
-- After a damaged file, or a wrong parachute or channel value, no pyro can be armed until you have saved the settings once.
+- After a damaged file, a wrong parachute or channel value, or a name in `act` or `flight` that the firmware does not know (a typing mistake), no pyro can be armed until you have saved the settings once.
 
 `conf_help.txt` on the stick has the same explanation, written by the device.
 
@@ -101,3 +101,6 @@ use a home network, so then the telemetry channel always counts.
 ## Older files
 
 `config_version` is the layout of the file, now 4. Files of older firmware are converted at the start and the page tells what changed. Do not change this number yourself.
+
+After an update the new firmware writes the settings only once its self-test has passed, so firmware that is rejected at its first start leaves them as they were. Older firmware does not understand the settings
+of a later `config_version`: it can then fail its own self-test and the device goes back to the newer firmware. Export the settings before you install older firmware.

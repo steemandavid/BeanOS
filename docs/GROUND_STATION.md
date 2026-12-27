@@ -80,7 +80,7 @@ Then the results of the radio, next to those from the log of the craft and of th
 ### 5. Logs
 
 All files on the craft. Select several to download or delete. The list shows which files this browser has already downloaded. A file counts as downloaded only when it
-arrived completely.
+arrived completely, but the page cannot see whether the browser really kept it. Look in the download folder before you delete a flight from the craft.
 
 ## OpenRocket
 

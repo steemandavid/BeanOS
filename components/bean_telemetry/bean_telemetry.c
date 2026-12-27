@@ -51,6 +51,7 @@
 #include <string.h>
 
 #define TEL_CLOSING_FRAMES 3
+#define TEL_PRIORITY       7 // above the recorder (6) and the web server (5), which both work long at arming and disarming
 
 static const char *TAG            = "BEAN_TEL";
 static const uint8_t BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -84,6 +85,7 @@ static tel_state_t tel = { .prev_state = -1 };
 // For the status on the web page. Written by the telemetry task and the ESP-NOW callback
 static volatile uint8_t other_channel; // sending here instead of on telemetry.channel, 0 = on the right one
 static volatile bool send_failing;
+static volatile bool sending; // the window is open. Closed: nothing is known about the dongle (TEL-17)
 static volatile int unanswered; // encrypted frames in a row that the dongle did not confirm
 
 _Static_assert(TEL_STATE_LAUNCH == (int)FLIGHT_STATE_LAUNCH && TEL_STATE_DESCENT == (int)FLIGHT_STATE_DESCENT &&
@@ -107,7 +109,7 @@ static void on_send(const esp_now_send_info_t *info, esp_now_send_status_t statu
 {
     (void)info;
     // Only an addressed frame is confirmed, so this says something about the dongle, not about a broadcast
-    if (status == ESP_NOW_SEND_SUCCESS)
+    if (status == ESP_NOW_SEND_SUCCESS || !sending)
         unanswered = 0;
     else if (unanswered < 1000)
         unanswered++;
@@ -338,7 +340,7 @@ static void tick(void)
         ch |= TEL_CH_S1_MOVED;
 
     tel_frame_t f = { 0 };
-    f.seq         = tel.seq++;
+    f.seq         = tel.seq;
     f.tboot_ms    = (uint32_t)esp_log_timestamp();
     f.state       = state;
     f.flags       = flags;
@@ -369,8 +371,9 @@ static void tick(void)
         uint8_t frame[TEL_FRAME_LEN];
         tel_build_frame(&f, frame);
         esp_err_t err = esp_now_send(tel.peer_addr, frame, TEL_FRAME_LEN);
-        tel.rejected  = err == ESP_OK ? 0 : tel.rejected + 1;
-        send_failing  = tel.rejected >= 3;
+        tel.seq++; // only frames that are sent: a hole is a lost frame (TEL-03)
+        tel.rejected = err == ESP_OK ? 0 : tel.rejected + 1;
+        send_failing = tel.rejected >= 3;
         if (send_failing)
         {
             char text[64];
@@ -381,13 +384,20 @@ static void tick(void)
 
     tel.prev_state = state;
     if (state == FLIGHT_STATE_PRELAUNCH && (tel.closing == 0 || --tel.closing == 0))
+    {
         tel.window_open = false;
+        tel.rejected    = 0;
+        send_failing    = false;
+        unanswered      = 0;
+    }
+    sending = tel.window_open;
 }
 
 static void tel_task(void *arg)
 {
     (void)arg;
-    int failures = 0;
+    int failures    = 0;
+    TickType_t last = xTaskGetTickCount();
     while (1)
     {
         int hz = config_store_live().tel_hz;
@@ -435,7 +445,10 @@ static void tel_task(void *arg)
             keep_channel();
             tick();
         }
-        vTaskDelay(pdMS_TO_TICKS(1000 / hz));
+        // A fixed rhythm. After a long wait the missed frames are not sent all at once
+        const TickType_t period = pdMS_TO_TICKS(1000 / hz);
+        if (xTaskDelayUntil(&last, period) == pdFALSE)
+            last = xTaskGetTickCount();
     }
 }
 
@@ -455,8 +468,10 @@ void bean_telemetry_problem(char *text, size_t size)
         snprintf(text, size, "telemetry: the frames are not sent");
     else if (other_channel != 0)
         snprintf(text, size, "telemetry: on channel %d, not %d, because of a WiFi network", other_channel, tel.channel);
-    else if (tel.encrypt && unanswered >= 20)
+    else if (tel.encrypt && sending && unanswered >= 20)
         snprintf(text, size, "telemetry: no answer from the dongle");
+    else if (tel.enc_warning)
+        snprintf(text, size, "telemetry: not encrypted, a key needs telemetry.dongle_mac too");
 }
 
 esp_err_t bean_telemetry_init(bean_context_t *ctx)
@@ -491,7 +506,7 @@ esp_err_t bean_telemetry_init(bean_context_t *ctx)
         tel.enabled = false; // the radio follows the flight as without telemetry
         return ESP_FAIL;
     }
-    if (xTaskCreatePinnedToCore(tel_task, "telemetry", 4096, NULL, 3, NULL, 0) != pdPASS)
+    if (xTaskCreatePinnedToCore(tel_task, "telemetry", 4096, NULL, TEL_PRIORITY, NULL, 0) != pdPASS)
     {
         ESP_LOGE(TAG, "could not start the telemetry task");
         tel.enabled = false;

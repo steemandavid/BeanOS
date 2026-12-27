@@ -34,7 +34,7 @@ extern const char conf_help_start[] asm("_binary_conf_help_txt_start");
 extern const char conf_help_end[] asm("_binary_conf_help_txt_end");
 
 static void write_config_help(void);
-static esp_err_t load_config(void);
+static void load_config(void);
 
 static esp_flash_t *init_ext_flash(void)
 {
@@ -188,16 +188,12 @@ esp_err_t bean_storage_init(bean_context_t *ctx)
     }
     mounted = true;
 
-    if (load_config() != ESP_OK)
-    { // the defaults are in use, so the device still works
-        ESP_LOGE(TAG, "Failed to write the configuration");
-    }
+    load_config();
     if (!bean_storage_journal_ok())
     {
         config_store_add_warning("no journal: a power loss while files change can damage the file list. Flash the "
                                  "firmware again with its partition table");
     }
-    write_config_help();
     return ESP_OK;
 }
 
@@ -245,16 +241,19 @@ esp_err_t storage_iterate_files(storage_file_cb_t cb, void *arg)
     return ESP_OK;
 }
 
-// The defaults stay in use when this fails
-static esp_err_t load_config(void)
+static bool settings_changed, settings_damaged; // the file differs from what is in use
+
+// Only reads, see bean_storage_keep_settings()
+static void load_config(void)
 {
     cJSON *stored               = NULL;
     bool marked                 = config_file_needs_review(base_path); // by an earlier start
     config_file_result_t result = config_file_load(base_path, &stored);
-    bool save                   = true;
+    settings_changed            = true;
+    settings_damaged            = result == CONFIG_FILE_DAMAGED;
     if (result == CONFIG_FILE_OK)
     {
-        save = config_store_load(stored);
+        settings_changed = config_store_load(stored);
         cJSON_Delete(stored);
     }
     else if (result == CONFIG_FILE_DAMAGED)
@@ -262,16 +261,34 @@ static esp_err_t load_config(void)
         config_store_set_needs_review();
         config_store_add_warning("conf.json was not readable and is kept as conf.bad, using the defaults");
     }
-    if (config_store_needs_review())
-    { // CFG-03. Without the mark the bad file must stay, so the next start finds the fault again
-        save = config_file_set_review(base_path) && save;
-    }
-    else if (marked)
+    if (!config_store_needs_review() && marked)
     {
         config_store_set_needs_review();
         config_store_add_warning("the settings were repaired earlier: check them and save them on the web page");
     }
-    return !save || config_file_save(base_path, config_store_get()) ? ESP_OK : ESP_FAIL;
+}
+
+void bean_storage_keep_settings(void)
+{
+    if (!mounted)
+    {
+        return;
+    }
+    bool save = settings_changed;
+    if (settings_damaged)
+    {
+        save = config_file_set_aside(base_path);
+    }
+    else if (config_store_needs_review())
+    { // CFG-03. Without the mark the bad file must stay, so the next start finds the fault again
+        save = config_file_set_review(base_path) && save;
+    }
+    if (save && !config_file_save(base_path, config_store_get()))
+    { // the settings are in use all the same
+        ESP_LOGE(TAG, "Failed to write the configuration");
+    }
+    settings_changed = settings_damaged = false;
+    write_config_help();
 }
 
 static void write_config_help(void)
