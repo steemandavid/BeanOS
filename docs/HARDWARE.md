@@ -59,13 +59,27 @@ From `components/bean_context/include/pins.h`:
 | Servo 2 (S1, not measured) | 36 | Battery voltage, half | 1 |
 | USB present | 6 | Charging | 2 |
 
+## Antenna
+
+The radio is 2.4 GHz only, so use an antenna for 2.4 GHz (WiFi) with a U.FL (IPEX, MHF1) plug. The smaller MHF4 plug does not fit. The plugs only last about 30 connections.
+
+The coil antenna of our unit broke off. Two replacements were compared with it on 2026-12-27, indoors, with the craft and the laptop on a desk. The values are medians; indoors they change by several dB with the position:
+
+| Antenna | WiFi of the craft, received by a laptop | WiFi network, received by the craft |
+|---|---|---|
+| Coil antenna, broken off | 42 % | -70 dBm (5 values, -68 to -80) |
+| Home-made dipole, 2 x 29 mm, two directions | 59 % and 57 % | -84.5 and -79 dBm |
+| PCB antenna with a U.FL cable, two directions | 61 % and 63 % | -78 and -74 dBm |
+
+Our unit now has the PCB antenna: its worst direction was better than that of the dipole, and it has no soldered joint made by hand. The range outdoors is not measured.
+
 ## Mounting
 
 - **The long side lies along the rocket.** Either end may point up. The pull of the motor must be along that axis.
 - Two holes of about 2.1 mm (M2), 10 mm apart on the center line. There is bare metal around them: use nylon screws.
 - The opening of the barometer is on the side with the chips, close to USB. Keep it free, and away from ejection gas.
 - Give the electronics bay vent holes. Without them the measured height is wrong.
-- Keep the antenna away from metal and carbon.
+- Keep the antenna at least 2 to 3 cm away from metal, carbon, the battery and wiring. Secure its cable close to the plug.
 
 ## Wiring a pyro channel
 
