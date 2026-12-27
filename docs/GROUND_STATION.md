@@ -19,7 +19,7 @@ arming to disarming, so before arming the dongle shows nothing.
 1. Flash an ESP32-S3 or ESP32-C3 board with the [dongle firmware](../dongle/README.md).
 2. Join the WiFi of the craft. Open the page, click **WiFi to the craft** in the bar, enter `192.168.4.1` and connect.
 3. *Configuration*, *Radio*: switch telemetry on and choose a channel. Save and restart the craft.
-4. Set the dongle to the same channel, with the command `channel <number>` in a serial monitor. It remembers the channel.
+4. Set the dongle to the same channel, with the button on the *Arming* tab, or with the command `channel <number>` in a serial monitor. It remembers the channel.
 5. Click **Radio** in the bar, *Connect dongle*, and choose the port. Only one program at a time can use that port.
 
 For encrypted frames, set a key and the address of the dongle on the craft, and the key and the address of the craft on the dongle. See the
@@ -60,7 +60,7 @@ The page jumps here once, at launch. The verdict is the worst rule that applies:
 |---|---|
 | **NOMINAL** | Nothing below applies |
 | **CHECK** | Descent speed outside the normal range, outside the band of the simulation for more than 1 s, tilt above 30° in the climb, a storage fault or settings warning, a restart in flight, more than 20 % lost packets, or the last packet is older than 3 s |
-| **PROBLEM** | A sensor fault, a parachute that did not fire when it should, or falling more than 1.5 times too fast |
+| **PROBLEM** | A sensor fault, a parachute that did not fire when it should or had not fired at the landing, falling more than 1.5 times too fast, or falling faster than 10 m/s for 2 s before the craft saw the highest point |
 | **NO DATA** | No packet for 10 s |
 
 The verdict informs you. It never sends anything to the craft.
@@ -73,13 +73,13 @@ The 3D rocket turns with the craft. There is no compass, so the direction it poi
 
 ![After the flight](images/gs-postflight.png)
 
-**Charges first.** Every pyro channel of which it is not certain that it fired shows *charge may be LIVE*, also when data is missing. *Pulse sent* only means that there was a pulse.
+**Charges first.** Every pyro channel of which it is not certain that it fired shows *charge may be LIVE*, also when data is missing. *Not used* appears only when the page read the settings while this craft was armed or after its landing; otherwise the settings are not proven, and the verdict says so with CHECK. *Pulse sent* only means that there was a pulse.
 
 Then the results of the radio, next to those from the log of the craft and of the simulation. Here you also download the data and play a recording.
 
 ### 5. Logs
 
-All files on the craft. Select several to download or delete. The list shows which files are already on this laptop. A file counts as downloaded only when it
+All files on the craft. Select several to download or delete. The list shows which files this browser has already downloaded. A file counts as downloaded only when it
 arrived completely.
 
 ## OpenRocket

@@ -24,7 +24,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Settings page needs cJSON and a browser
       run: |
-        sudo apt-get update && sudo apt-get install -y libcjson-dev
+        sudo apt-get update && sudo apt-get install -y libcjson-dev fonts-dejavu-core
         pip install playwright cryptography && playwright install --with-deps chromium-headless-shell
     - name: All PC tests (tests/host/README.md)
       working-directory: tests/host

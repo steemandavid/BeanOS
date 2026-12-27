@@ -138,7 +138,7 @@ extern "C"
         int n_up, n_pad_unsaturated, n_thrust;
         float thrust_speed; // speed gained during n_thrust
         bool thrust_seen; // pushed longer or harder than any knock
-        int n_push; // samples in a row with a push along the rocket, however small
+        float push_speed; // speed gained by any push along the rocket, drains away at rest
         bool push_seen; // B35: the accelerometer saw this launch too
         bool pad_saturated; // saturation that may belong to a launch being detected
         uint64_t reverse_us, resume_us;

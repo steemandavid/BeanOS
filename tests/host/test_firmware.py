@@ -20,6 +20,10 @@ class Restart(unittest.TestCase):                                        # FL-12
     def test_dual_deploy_in_every_phase(s):
         for t in (.3, 1, 5, 9.7, 9.82, 10.2, 12, 20, 35, 39.7, 41):      # LAUNCH, ASCENT, just before and during the drogue pulse, under the drogue, during and after the main pulse
             f = Flight(DUAL, HIGH, reset=t); s.assertIsNotNone(f.fire(0), t); s.assertIsNotNone(f.fire(1), t); s.assertGreater(f.height(1), 130, t); s.assertLess(f.fire(0), 11.5, t)
+    def test_the_main_is_not_late_after_a_restart(s):                    # G2 of the review of 2026-12-26: the 2 s of FL-09 count from the pulse, not from the restart
+        for alt in (50, 100, 150):
+            due = Flight(DUAL, {"main_altitude_m": alt}, drag_drogue=.0157)
+            for before in (2, 1, .6, .2): f = Flight(DUAL, {"main_altitude_m": alt}, drag_drogue=.0157, reset=due.fire(1) - before); s.assertIsNotNone(f.fire(1), (alt, before)); s.assertGreater(f.height(1), due.height(1) - 30, (alt, before))
     def test_a_drogue_that_was_still_waiting(s):
         for flight, reset, at in (({"apogee_delay_s": 3}, 10.8, 12.8), ({"apogee_lock_s": 15}, 11, 15.1)): f = Flight(ONE, flight, reset=reset); s.assertAlmostEqual(f.fire(0), at, delta=.1)
     def test_a_back_up_waits_for_its_drogue(s):                          # ACT-10
@@ -41,6 +45,11 @@ class OnThePad(unittest.TestCase):                                       # B35, 
         for seed in range(8): s.assertEqual(Flight(DUAL, stay=1, dip_pa=400, dip_s=.6, wander_pa=40, seed=seed, end=40).pins, [], seed)
     def test_a_weak_rocket_is_confirmed(s):                              # 1.6 times its weight, far below the launch limit of 2 g net
         f = Flight(ONE, thrust=15.7, burn=8, drogue=0); s.assertIsNotNone(f.reached(ASCENT)); s.assertIsNotNone(f.fire(0))
+    def test_a_weak_rocket_that_vibrates_is_confirmed(s):                # G1 of the review of 2026-12-26: one low sample must not forget the push
+        for ratio, vibration in ((1.6, 5), (1.6, 10), (2, 10), (2.5, 10), (1.6, 20)):
+            for seed in range(6): s.assertIsNotNone(Flight(ONE, thrust=9.81 * ratio, burn=5, vibration=vibration, seed=seed).fire(0), (ratio, vibration, seed))
+    def test_an_accelerometer_with_gaps_does_not_block_it(s):            # G1: one good reading every so many seconds
+        for every in (.05, .11, .2, .45, .6, 1): s.assertIsNotNone(Flight(ONE, thrust=20, burn=5, imu_every=every).fire(0), every)
     def test_a_failed_accelerometer_does_not_block_it(s):                # FL-11
         for t in (.05, .2, .5): s.assertIsNotNone(Flight(ONE, imu_dead=t).fire(0), t)
 

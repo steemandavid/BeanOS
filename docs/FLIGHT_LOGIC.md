@@ -45,14 +45,14 @@ estimate.
 | Decision | Rule |
 |---|---|
 | **Launch** | More than 2 g net (a setting) and faster than 5 m/s, for 50 ms. Or 20 m above the ground for 50 ms |
-| **Confirmed** | Above 15 m within 4 s. Without a barometer: an uninterrupted push of 0.5 s, or up to 40 m/s. A launch seen only by the barometer also needs a measured push |
+| **Confirmed** | Above 15 m within 4 s. Without a barometer: an uninterrupted push of 0.5 s, or up to 40 m/s. A launch seen only by the barometer also needs a measured push: 1.5 m/s in total above 0.2 g. It is a sum, so vibration does not hide a slow launch |
 | **Burnout** | Slowing down by more than 2.5 m/s² along the rocket for 100 ms, or 15 s after launch. New thrust sets it back |
 | **Highest point** | Vertical speed below 0 for 100 ms after burnout, **and** the barometer climbs slower than 5 m/s |
 | - without that confirmation | After 2 s it counts anyway |
 | - barometer first | Falling faster than 8 m/s for 0.3 s, while the estimated speed is below 30 m/s |
 | - never | While the speed without the barometer is above 100 m/s. This lock ends when the accelerometer reached its limit or failed |
 | **Backup timer** | At burnout: `1.1 x speed / 9.81 + 1 s`. Then the highest point counts, unless the barometer still climbs faster than 10 m/s. No timer after the accelerometer reached its limit |
-| **Main** | Below the set height for 300 ms, at least 2 s after the drogue |
+| **Main** | Below the set height for 300 ms, at least 2 s after the drogue. After a restart in flight these 2 s still count from the pulse |
 | - fast descent (a setting) | Faster than 50 m/s for 300 ms, from 3 s after the drogue |
 | - no barometer | After 3 s without a useful value under the drogue, at any height |
 | **Landed** | Less than 4 m change in 10 s, or 15 minutes after launch |

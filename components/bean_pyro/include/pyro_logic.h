@@ -209,7 +209,7 @@ typedef struct
 void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17);
 
 // Mark the drogue charge as fired. now_us is the moment of the pulse, not of the request (FL-09), and may
-// lie slightly after the next sample.
+// lie slightly after the next sample. After a restart it can lie before the zero of the clock (wrapped around).
 void pyro_dual_drogue_fired(pyro_dual_t *d, uint64_t now_us);
 
 // One sample per flight run, while the craft is descending after the drogue.

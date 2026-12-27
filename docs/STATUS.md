@@ -1,6 +1,6 @@
 # Status and test results
 
-As of 2026-12-26, firmware `a4415ac`. Everything on hardware was done with **one** SkyBean Nano, board E2.10.
+As of 2026-12-26, firmware `a4415ac`. The fixes of the review of 2026-12-26 (confirmation of slow flights, the main after a restart, WiFi country) came later and are only tested on the PC. Everything on hardware was done with **one** SkyBean Nano, board E2.10.
 
 | Word | Meaning |
 |---|---|

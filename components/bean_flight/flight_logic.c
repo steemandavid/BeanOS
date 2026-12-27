@@ -43,10 +43,14 @@
 #define THRUST_SAMPLES  50
 #define THRUST_SPEED    40.0f
 #define THRUST_MAX_SAME 5 // identical IMU samples: probably frozen, so no evidence
-// B35: a start seen by the barometer only is confirmed when the accelerometer felt a push too: 0.3 s above 0.3 g.
-// Low on purpose: the weakest rocket that can fly gives more, and a pressure change on the pad gives nothing
-#define PUSH_MIN_G      0.3f
-#define PUSH_SAMPLES    30
+// B35: a start seen by the barometer only is confirmed when the accelerometer felt a push too: 1.5 m/s gained above
+// 0.2 g. Low on purpose: the weakest rocket that can fly gives more, and a pressure change on the pad gives nothing.
+// A sum and not a row of samples, because vibration interrupts every row. A sample counts for 2 g at most, so a
+// single knock is not enough, and an old push is forgotten within 1.5 s
+#define PUSH_LEAK_G     0.2f
+#define PUSH_MAX_G      2.0f
+#define PUSH_SPEED      1.5f
+#define PUSH_SPEED_MAX  3.0f
 #define BURNOUT_DECEL   2.5f // FL-05
 #define BURNOUT_SAMPLES 10
 #define BURNOUT_LATEST  15.0f
@@ -133,7 +137,7 @@ static void reset_estimate(flight_logic_t *fl)
     fl->n_reverse                                    = 0;
     fl->reverse_us                                   = 0;
     fl->n_up = fl->n_pad_unsaturated = fl->n_thrust = 0;
-    fl->thrust_speed                                = 0.0f;
+    fl->thrust_speed = fl->push_speed = 0.0f;
     fl->pad_saturated = fl->thrust_seen = false;
     fl->axial = fl->vertical = 0.0f;
     fl->inertial_ok          = true;
@@ -460,7 +464,7 @@ static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool 
     fl->inertial_ok   = accel_ok;
     fl->saturated     = fl->pad_saturated;
     fl->pad_saturated = false;
-    fl->push_seen     = fl->n_launch_accel >= LAUNCH_SAMPLES || fl->n_push >= PUSH_SAMPLES;
+    fl->push_seen     = fl->n_launch_accel >= LAUNCH_SAMPLES || fl->push_speed > PUSH_SPEED;
     return go(
       fl, FLIGHT_STATE_LAUNCH, fl->n_launch_accel >= LAUNCH_SAMPLES ? FLIGHT_REASON_ACCEL : FLIGHT_REASON_HEIGHT);
 }
@@ -501,17 +505,20 @@ static bool update_burnout(flight_logic_t *fl, float axial_net, bool accel_ok, f
     return false;
 }
 
+// Any push along the rocket, counted from before the launch detection. It drains away at rest. Also called without a new
+// reading, with the last value: an accelerometer that answers only now and then must not keep a flight unconfirmed
+static void update_push(flight_logic_t *fl, float axial_net, float dt)
+{
+    if (fl->same_imu < THRUST_MAX_SAME)
+    {
+        float gain     = (fminf(axial_net, PUSH_MAX_G * G) - PUSH_LEAK_G * G) * dt;
+        fl->push_speed = clampf(fl->push_speed + gain, 0.0f, PUSH_SPEED_MAX);
+    }
+}
+
 // An uninterrupted push along the rocket, counted from before the launch detection
 static void update_thrust(flight_logic_t *fl, float axial_net, float dt)
 {
-    if (axial_net <= PUSH_MIN_G * G)
-    {
-        fl->n_push = 0;
-    }
-    else if (fl->same_imu < THRUST_MAX_SAME)
-    {
-        fl->n_push++;
-    }
     if (axial_net <= THRUST_MIN_G * G)
     {
         fl->n_thrust     = 0;
@@ -713,6 +720,10 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
             update_thrust(fl, axial - G, dt);
         }
     } // A short gap keeps the last value, so one missed reading changes nothing
+    if (accel_ok && (fl->state == FLIGHT_STATE_ARMED || fl->state == FLIGHT_STATE_LAUNCH))
+    {
+        update_push(fl, fl->axial - G, dt);
+    }
     float a = fl->vertical;
     if (accel_ok)
     {
@@ -753,7 +764,7 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
         }
         // B35 (David, 2026-12-25): wind or a door can look like 20 m of height. While the accelerometer works it must
         // have felt the launch as well, or a free action or the drogue could fire on the pad
-        fl->push_seen |= fl->n_push >= PUSH_SAMPLES;
+        fl->push_seen |= fl->push_speed > PUSH_SPEED;
         fl->thrust_seen |= fl->n_thrust >= THRUST_SAMPLES || fl->thrust_speed > THRUST_SPEED;
         fl->n_confirm = fl->h > CONFIRM_HEIGHT && (fl->push_seen || !accel_ok) &&
                             (baro_ok ? fl->baro_height > CONFIRM_HEIGHT / 2 : fl->thrust_seen)

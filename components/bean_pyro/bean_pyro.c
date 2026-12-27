@@ -255,7 +255,8 @@ bool bean_pyro_resume(bool in_flight, float outage_s)
             {
                 fired_rtc_us[i] = best->fired_rtc_us[i];
                 uint64_t ago    = rtc >= fired_rtc_us[i] ? rtc - fired_rtc_us[i] : 0;
-                results[i]      = (pyro_result_t){ .reason = PYRO_FIRED, .at_us = now > ago ? now - ago : 0 };
+                // Can lie before the zero of the new clock and then wraps around: only use differences (FL-09)
+                results[i] = (pyro_result_t){ .reason = PYRO_FIRED, .at_us = now - ago };
             }
         }
         keep_slots();

@@ -137,7 +137,7 @@
   #phases .step b { display: block; }
   #phases .done { border-top-color: var(--accent); } #phases .late, #phases .missing { border-color: var(--armed); background: var(--alarm); }
   #phases .wait { color: var(--muted); }
-  #flight-body { display: grid; grid-template-columns: minmax(0, 1fr) 15rem 23rem; gap: .6rem; min-height: 0; }
+  #flight-body { display: grid; grid-template-columns: minmax(0, 1fr) 15rem 24rem; gap: .6rem; min-height: 0; }
   #attitude { display: flex; flex-direction: column; }
   #attitude .plot { min-height: 12rem; }
   #charts { display: flex; flex-direction: column; padding: .4rem .5rem; }
@@ -148,6 +148,7 @@
   .chip { padding: 0 .5rem; border-radius: 99rem; border: 1px solid var(--line); font-size: .82rem; color: var(--muted); background: var(--bg); }
   .chip.on { border-color: var(--accent); color: var(--accent); font-weight: 700; }
   .chip.bad { border-color: var(--armed); color: var(--badtext); font-weight: 700; }
+  #compare button { padding: .3rem .6rem; }
   ol.events { margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
 
   /* ---- post-flight ---- */
@@ -199,7 +200,7 @@
   [data-screen=sun] #hero .card { height: 8.6rem; }
   [data-screen=sun] #flag-chips .chip:not(.on):not(.bad), [data-screen=sun] #chan-chips .chip:not(.on) { display: none; }
   [data-screen=sun] #flag-chips:not(:has(.on, .bad))::after, [data-screen=sun] #chan-chips:not(:has(.on))::after { content: 'none'; }
-  [data-screen=sun] #hero .big { font-size: 3.1rem; } [data-screen=sun] #hero .big.long { font-size: 1.7rem; } [data-screen=sun] #verdict .word { font-size: 2.3rem; }
+  [data-screen=sun] #hero .big { font-size: 2.85rem; } [data-screen=sun] #hero .big.long { font-size: 1.7rem; } [data-screen=sun] #verdict .word { font-size: 2.3rem; }
   [data-screen=sun] #phases .done { background: var(--accent); border-color: var(--accent); } [data-screen=sun] #phases .done * { color: #fff; }
   [data-screen=sun] #phases .late *, [data-screen=sun] #phases .missing * { color: var(--badtext); font-weight: 800; }
   [data-screen=sun] .chip.on { background: var(--accent); color: #fff; } [data-screen=sun] .chip.bad { background: var(--armed); color: #fff; }
@@ -207,7 +208,7 @@
   [data-screen=sun] #go.ok { background: var(--safe); } [data-screen=sun] #go.bad { background: var(--armed); } [data-screen=sun] #go.wait { background: #ffd21a; }
   [data-screen=sun] #go { border-radius: .4rem; padding: 0 .8rem; } [data-screen=sun] #go.ok span, [data-screen=sun] #go.bad span { color: #fff; } [data-screen=sun] #go.wait span { color: #000; }
   [data-screen=sun] #go #go-word#go-word { color: inherit; } [data-screen=sun] #go.ok, [data-screen=sun] #go.bad { color: #fff; }
-  [data-screen=sun] #compare, [data-screen=sun] #compare .small { font-size: .82rem; } [data-screen=sun] #compare button { padding: .3rem .6rem; }
+  [data-screen=sun] #compare, [data-screen=sun] #compare .small { font-size: .82rem; }
 
   /* From 1366 x 650 nothing scrolls. A smaller window may scroll (TEL-13) */
   @media (min-width: 1366px) and (min-height: 650px) { body { height: 100vh; overflow: hidden; } }
@@ -697,6 +698,9 @@ const falling = (state) => state >= S.DESCENT && state <= S.MAIN;
 const HEIGHT_LIMIT_DM = 32767;   // the frame cannot hold more: 3276.7 m
 const GAP_S = 1.5;               // the craft sends at least once per second; a longer hole makes a time an estimate
 const DROGUE_LATE_S = 2, MAIN_LATE_S = 3, MAIN_AFTER_DROGUE_S = 5, CHUTE_OPENS_S = 3, LOGGER_CHUTE_S = 5;
+const FALL_MS = 10, FALL_S = 2;                 // before the highest point no rocket falls this fast for this long
+const MISSED_HEIGHT_M = 30, MISSED_MS = 10, MISSED_S = 1; // armed on the pad nothing moves like this
+const PROOF_GAP_S = 10;                         // on the pad, longer without a frame: disarmed and changed meanwhile?
 
 const newFlight = () => ({
   steps: { launch: null, burnout: null, apogee: null, drogue: null, main: null, landed: null }, // {t, est}
@@ -704,17 +708,22 @@ const newFlight = () => ({
   fired: 0, events: 0,                   // everything seen in this flight. The craft clears the channels at the landing
   vzPeak: -Infinity, vzPeakT: 0,
   belowSince: null, mainLate: false,
+  fallSince: null, moveSince: null,      // falling before the highest point, moving while armed
   restarts: 0
 });
 
-// plan: from planOf, or null when the settings are unknown
-const newTracker = (plan) => ({ plan, n: 0, start: 0, prev: null, recent: [], ...newFlight() });
+// plan: from planOf, or null when the settings are unknown. proven: the craft had these settings while it was armed for
+// this flight. Without that a channel is never called "not used"
+const newTracker = (plan, proven = false) => ({ plan, proven, n: 0, start: 0, prev: null, recent: [], ...newFlight() });
 
 // One decoded frame, with .t (seconds, never going back), .lost (frames missing before it) and .restart (the craft started
 // again). The times follow from the PHASE: the events stay set until a disarm, also after a false start
 function trackerAdd(tr, f) {
   const p = tr.prev, index = tr.n++;
   if (p && f.t < p.t) return;            // late
+  // Another arming can have other settings. A false start is still the same arming
+  if (p && !tr.steps.launch && f.t - p.t > PROOF_GAP_S || p && f.state <= S.ARMED && p.state !== f.state && !(f.state === S.ARMED && p.state === S.LAUNCH)
+      || p && f.state >= S.LAUNCH && f.state <= S.MAIN && (p.state === S.LANDED || p.state === S.PRELAUNCH)) tr.proven = false;
   const est = !p || f.t - p.t > GAP_S || !!f.restart;
   const inFlight = f.state >= S.LAUNCH && f.state <= S.MAIN;
   if (f.state === S.ARMED && p && p.state !== S.ARMED) {
@@ -730,6 +739,10 @@ function trackerAdd(tr, f) {
   if (f.restart) { tr.recent = []; if (tr.steps.launch && !tr.steps.landed) tr.restarts++; }
   tr.recent.push([f.t, f.lost || 0]);
   while (f.t - tr.recent[0][0] > 10) tr.recent.shift();
+
+  const since = (is, from) => (is ? from ?? f.t : null);
+  tr.fallSince = since(f.state >= S.ARMED && f.state <= S.ASCENT && f.vz_dm_s < -FALL_MS * 10, tr.fallSince);
+  tr.moveSince = since(f.state === S.ARMED && (f.height_dm > MISSED_HEIGHT_M * 10 || Math.abs(f.vz_dm_s) > MISSED_MS * 10), tr.moveSince);
 
   if (f.state < S.LAUNCH) return;
   const s = tr.steps, plan = tr.plan, at = { t: f.t, est };
@@ -811,8 +824,11 @@ function judge(tr, bands, age, mixed, sim = []) {
   if (!f) return { level: 'NO DATA', reasons: ['No frame received yet. The craft sends from the moment it is armed.'], last: null };
   const problem = [], check = [], s = tr.steps, plan = tr.plan;
   if (f.flags & 8) problem.push('Sensor fault on the craft.');
-  if (drogueLate(tr)) problem.push(`The drogue has NOT fired${tr.backupDrogue ? ', its back-up did' : ''}.`);
-  if (tr.mainLate && !s.main) problem.push(`The main has NOT fired below ${plan.mainAlt} m${tr.backupMain ? ', its back-up did' : ''}.`);
+  // After the landing it is certain, also when the radio was lost near the ground: the events in the frames stay until a disarm
+  if (drogueLate(tr) || s.landed && plan && plan.drogue && !s.drogue) problem.push(`The drogue has NOT fired${tr.backupDrogue ? ', its back-up did' : ''}.`);
+  if ((tr.mainLate || s.landed && plan && plan.main) && !s.main) problem.push(`The main has NOT fired${tr.mainLate ? ` below ${plan.mainAlt} m` : ''}${tr.backupMain ? ', its back-up did' : ''}.`);
+  if (tr.fallSince !== null && f.t - tr.fallSince >= FALL_S) problem.push(`Falling at ${(-f.vz_dm_s / 10).toFixed(0)} m/s, but the craft did not see the highest point: no parachute.`);
+  if (tr.moveSince !== null && f.t - tr.moveSince >= MISSED_S) check.push('The craft moves, but it did not see a launch.');
 
   const kind = descentKind(tr, f.state, f.t), down = -f.vz_dm_s / 10;
   if (kind) {
@@ -833,6 +849,7 @@ function judge(tr, bands, age, mixed, sim = []) {
   if (all >= 10 && lost / all > 0.2) check.push(`${Math.round(100 * lost / all)} % of the packets lost in the last 10 s.`);
   if (mixed) check.push('Frames of more than one craft are mixed.');
   if (!plan) check.push('The settings of the channels are unknown, so a parachute that does not fire is not seen.');
+  else if (!tr.proven) check.push('It is not proven that the craft flies with the settings that were read, so a parachute that does not fire can be missed.');
   if (age > LATE_S && age <= NO_DATA_S) check.unshift(`No packet for ${Math.floor(age)} s.`);
 
   const now = { level: problem.length ? 'PROBLEM' : check.length ? 'CHECK' : 'NOMINAL', reasons: [...problem, ...check] };
@@ -1049,15 +1066,16 @@ function simReasons(tr, frames, band) {
 /* ---------------------------------------------------------------- after the flight */
 
 // TEL-18. status: live, fired, none. Without certainty a charge is live. now: the settings as they are at this moment, used
-// when there was no flight. Fired only means that there was a pulse, not that the charge went off
-function charges(tr, now) {
-  const flown = tr && (tr.steps.launch || tr.steps.landed), plan = flown ? tr.plan : now;
+// when there was no flight, nowProven: they are surely of this craft. Fired only means that there was a pulse, not that the charge went off
+function charges(tr, now, nowProven) {
+  const flown = tr && (tr.steps.launch || tr.steps.landed), plan = flown ? tr.plan : now, proven = !!plan && (flown ? tr.proven : !!nowProven);
   return PYROS.map((ch, i) => {
-    const bit = 1 << i, name = ch.toUpperCase(), fn = plan ? plan.fn[i] : 'function unknown';
+    const bit = 1 << i, name = ch.toUpperCase(), set = plan ? plan.fn[i] : 'function unknown';
+    const fn = !plan || proven ? set : (set === 'off' ? 'no function' : set) + ', but these settings are not proven';
     // Joined after the landing: the channels are cleared then, but the events stay. Only certain with one such channel
-    const byEvent = !!flown && !!plan && [[4, plan.drogue], [8, plan.main], [128, plan.backupDrogue | plan.backupMain]].some(([ev, mask]) => tr.events & ev && mask === bit);
+    const byEvent = !!flown && proven && [[4, plan.drogue], [8, plan.main], [128, plan.backupDrogue | plan.backupMain]].some(([ev, mask]) => tr.events & ev && mask === bit);
     const fired = !!flown && (!!(tr.fired & bit) || byEvent);
-    return { name, fn, status: fired ? 'fired' : plan && fn === 'off' ? 'none' : 'live' };
+    return { name, fn, status: fired ? 'fired' : proven && set === 'off' ? 'none' : 'live' };
   });
 }
 
@@ -1304,6 +1322,19 @@ let view = live;            // what the Flight and Post-flight tabs show
 let reference = null;       // {name, points: [[seconds since the launch, height, speed]]}
 const macs = new Map();     // sender mac -> frame count
 let lockMac = null;         // TEL-08: locked sender address, null = accept all
+// Which sender is the craft on WiFi. Its address never changes, so what the clocks proved once stays true when WiFi goes off
+let wifiMac = null;
+const otherMacs = new Set();
+function forgetSenders() { wifiMac = null; otherMacs.clear(); }
+// true, false, or null when it is not known. frameAge: how old the frame is
+function fromWifiCraft(mac, f, frameAge) {
+  if (!wifiMac && statusAge() < 30 && frameAge < 30) {
+    if (sameClock(uptime, statusAge(), f.tboot_ms, frameAge)) { wifiMac = mac; otherMacs.delete(mac); }
+    else if (statusFresh()) otherMacs.add(mac);
+    else return false;
+  }
+  return wifiMac ? mac === wifiMac : otherMacs.has(mac) ? false : null;
+}
 let lastGoodAt = null;      // of the live frames, performance.now()
 let earlier = [];           // raw frames of a sender that was released: still in the binary download
 
@@ -1356,7 +1387,7 @@ function handleDongleLine(line) {
   }
   if (!lockMac && !$('accept-all').checked) {
     // The craft on WiFi is armed and this is another one: not the sender to lock to
-    if (statusFresh() && state !== 'PRELAUNCH' && !sameClock(uptime, statusAge(), f.tboot_ms, 0)) { live.recv.filtered++; scheduleRender(); return; }
+    if (host && state && state !== 'PRELAUNCH' && fromWifiCraft(r.mac, f, 0) === false) { live.recv.filtered++; scheduleRender(); return; }
     if (macs.size && !macs.has(r.mac)) forgetLive();
     lockMac = r.mac; // lock to one sender, like the dongle's "mac auto"
     $('serial-note').textContent = '';
@@ -1366,9 +1397,11 @@ function handleDongleLine(line) {
   $('sender-mac').textContent = [...macs.keys()].slice(-3).join(' ');
   const gap = lastGoodAt === null ? 0 : liveAge(), before = live.tr.steps.launch, landed = live.tr.steps.landed;
   f.raw = b.slice();
+  f.mac = r.mac;
   lastGoodAt = performance.now();
-  if (live.tr.plan === null || !live.tr.steps.launch) usePlan(f, r.mac);
+  if (!live.tr.proven || !live.tr.steps.launch) usePlan(f, r.mac);
   addFrame(live, f, gap);
+  if (!live.tr.proven) usePlan(f, r.mac); // this frame can start a new session
   if (recording) { memLog.push(f.raw); recStatus(); } else unsaved++;
   if (view !== live) show(live); // a flight goes before a file
   else if (live.recv.ok === 1) recStatus(); // the CSV button becomes useful with the first frame
@@ -1431,27 +1464,36 @@ const PLAN_KEY = 'skybean_gs_plan_v1', PLAN_HOURS = 12;
 let known = store.get(PLAN_KEY, null); // {host, at, mac, plan}
 const planUsable = () => known && Date.now() - known.at < PLAN_HOURS * 3600e3;
 
-function rememberPlan(settings) {
+let planRead = null; // {at, locked}: the last time they were read over this WiFi connection. locked: while the craft was armed or later
+
+function rememberPlan(settings, locked = false) {
   const plan = planOf(settings);
   if (!plan) return;
+  planRead = { at: seconds(), locked };
   known = { host, at: Date.now(), mac: null, plan }; // every craft has the address 192.168.4.1 on its own network, so the MAC must be proven again
   store.set(PLAN_KEY, known);
-  if (lockMac && live.store.length) usePlan(lastFrame(live), lockMac);
+  if (live.store.length) usePlan(lastFrame(live), lastFrame(live).mac);
   scheduleRender();
 }
 
-// Before the launch the plan can still change. After it only an unknown one can be filled in, and only while the craft
-// still has the settings it flew with: they are locked from arming to disarming
+// Are these surely the settings of the craft on WiFi? From arming to disarming they are locked. Before that another page or
+// phone can change them, so then only a recent answer counts
+const planProven = () => !!known && known.host === host && statusFresh() && !!planRead && (state === 'PRELAUNCH' ? seconds() - planRead.at < 15 : planRead.locked);
+
+// Before the launch the plan can still change. After it only an unproven one can be replaced, by the settings it flew with
 function usePlan(f, mac) {
   if (!planUsable()) return;
-  const same = statusFresh() ? sameClock(uptime, statusAge(), f.tboot_ms, f === lastFrame(live) ? liveAge() : 0) : null;
+  const same = statusFresh() ? fromWifiCraft(mac, f, f === lastFrame(live) ? liveAge() : 0) : null;
   if (same && known.host === host && known.mac !== mac) { known.mac = mac; store.set(PLAN_KEY, known); }
   const ours = known.mac ? known.mac === mac : same !== false;
-  const tr = live.tr, locked = statusFresh() && state !== 'PRELAUNCH';
+  const tr = live.tr, proven = same === true && state !== 'PRELAUNCH' && planProven(), flown = tr.steps.launch || tr.steps.landed;
   const plan = ours ? known.plan : null;
-  if (tr.steps.launch || tr.steps.landed ? tr.plan || !plan || !(same && locked) : JSON.stringify(tr.plan) === JSON.stringify(plan)) return;
-  live.tr = newTracker(plan);
-  for (const old of live.store) trackerAdd(live.tr, old);
+  if (flown && (tr.proven || !proven || state === 'ARMED')) return;       // ARMED: over WiFi the next flight has begun
+  if (JSON.stringify(tr.plan) !== JSON.stringify(plan)) {
+    live.tr = newTracker(plan);
+    for (const old of live.store) trackerAdd(live.tr, old);
+    live.tr.proven = proven;
+  } else if (proven) tr.proven = true;
 }
 
 /* ---- rendering ---- */
@@ -1546,10 +1588,11 @@ function renderAge() {
 
 let craftLog = null; // {name, summary}
 function renderPost() {
-  const list = charges(view.tr, view === live && planUsable() ? known.plan : null);
+  const list = charges(view.tr, view === live && planUsable() ? known.plan : null, view === live && planProven());
   rebuild('charge-list', list, () => list.map((c) => el('li', { className: c.status },
     el('b', { textContent: { live: '⚠ ', fired: '✓ ', none: '' }[c.status] + c.name + ': ' + { live: 'charge may be LIVE', fired: 'pulse sent', none: 'not used' }[c.status] }),
     el('span', { className: 'small muted', textContent: c.fn }))));
+  if (view === live && !view.tr.steps.launch && state === 'PRELAUNCH' && statusFresh() && !planProven()) readPlan();
 
   const r = flightResults(view.store, view.tr), log = view === live && craftLog && craftLog.summary;
   const num = (v, unit, digits = 1) => (v === null || v === undefined ? '–' : v.toFixed(digits) + ' ' + unit);
@@ -1771,14 +1814,16 @@ $('logs-all').addEventListener('change', () => { logPicked = new Set($('logs-all
 // The newest answer about the phase, from the radio or WiFi
 function phaseNow() {
   const f = lastFrame(live), same = sameCraft();
-  const radio = f && !(same === false && statusFresh()) ? { state: stateName(f.state), armed: !!(f.flags & 1), age: liveAge() } : null;
-  const wifi = state ? { state, armed: armed || IN_FLIGHT.includes(state) || state === 'LAUNCH', age: statusAge() } : null;
-  return !radio ? wifi : !wifi || radio.age < wifi.age ? radio : wifi;
+  const radio = f && same !== false ? { state: stateName(f.state), armed: !!(f.flags & 1), age: liveAge(), sure: same === true } : null;
+  const wifi = state ? { state, armed: armed || IN_FLIGHT.includes(state) || state === 'LAUNCH', age: statusAge(), sure: true } : null;
+  if (!radio || !wifi) return radio || wifi;
+  if (!radio.sure && wifi.armed && !radio.armed) return wifi; // perhaps another craft: that never makes this one "not armed"
+  return radio.age < wifi.age ? radio : wifi;
 }
-// true or false when both are fresh enough to compare, null when not
+// Is the last frame of the craft on WiFi? null: not known
 function sameCraft() {
   const f = lastFrame(live);
-  return f && statusAge() < 30 && liveAge() < 30 ? sameClock(uptime, statusAge(), f.tboot_ms, liveAge()) : null;
+  return f ? fromWifiCraft(f.mac, f, liveAge()) : null;
 }
 
 function cell(id, t, cls) { look(id, 'cell ' + cls); text($(id).lastElementChild, t); }
@@ -1789,7 +1834,7 @@ function renderBar() {
   // TEL-03: an old "not armed" is no safe state
   cell('b-armed', !p ? 'unknown' : fresh ? (p.armed ? 'ARMED' : 'not armed') : `may be ARMED (${ago(p.age)} old)`, !p ? 'old' : fresh ? (p.armed ? 'bad' : 'ok') : 'warn');
   // ARM-05: the craft switches WiFi off in flight, so that is no error
-  const flying = p && (IN_FLIGHT.includes(p.state) || (live.tr.steps.launch && !live.tr.steps.landed));
+  const ours = sameCraft() !== false, flying = p && (IN_FLIGHT.includes(p.state) || (ours && live.tr.steps.launch && !live.tr.steps.landed));
   if (!host) cell('b-wifi', 'not connected', 'old');
   else if (statusFresh()) cell('b-wifi', '✓ connected', 'ok');
   else if (flying) cell('b-wifi', 'off in flight, normal', 'old');
@@ -1797,7 +1842,7 @@ function renderBar() {
 
   if (!f) cell('b-radio', port ? 'no frames yet' : 'no dongle', 'old');
   else cell('b-radio', (age > STALE_BAD_S ? '✖ LOST ' : age > STALE_WARN_S ? '! LATE ' : '✓ ') + ago(age), age > STALE_BAD_S ? (f.state === S.PRELAUNCH ? 'old' : 'bad') : age > STALE_WARN_S ? 'warn' : 'ok');
-  const viaRadio = f && age < statusAge(), mv = viaRadio ? f.batt_mv : battMv, usb = viaRadio ? f.flags & 2 : battUsb, old = Math.min(age, statusAge());
+  const viaRadio = f && ours && age < statusAge(), mv = viaRadio ? f.batt_mv : battMv, usb = viaRadio ? f.flags & 2 : battUsb, old = ours ? Math.min(age, statusAge()) : statusAge();
   if (mv === null) cell('b-batt', 'unknown', 'old');
   else cell('b-batt', battery(mv, usb) + (old > STALE_WARN_S ? `, ${ago(old)} ago` : !usb && mv > 0 && mv < 3500 ? ' LOW' : ''),
     old > STALE_WARN_S || usb || mv <= 0 ? 'old' : mv < 3500 ? 'bad' : 'ok');
@@ -1806,8 +1851,8 @@ function renderBar() {
 
   // SAF-05: usable as long as the craft can accept it, also without a recent status. In a confirmed flight it refuses
   const btn = $('bar-disarm');
-  btn.disabled = !host || disarmBusy || (!!fresh && (IN_FLIGHT.includes(p.state) || p.state === 'PRELAUNCH'));
-  btn.title = !host ? 'Needs the WiFi connection to the craft' : fresh && IN_FLIGHT.includes(p.state) ? 'The craft refuses this in a confirmed flight' : '';
+  btn.disabled = !host || disarmBusy || (!!fresh && p.sure && (IN_FLIGHT.includes(p.state) || p.state === 'PRELAUNCH'));
+  btn.title = !host ? 'Needs the WiFi connection to the craft' : fresh && p.sure && IN_FLIGHT.includes(p.state) ? 'The craft refuses this in a confirmed flight' : '';
   const why = !host ? 'Connect to the craft over WiFi first.'
     : !statusFresh() ? 'No answer from the craft now.'
     : state === 'LANDED' ? ''
@@ -2184,7 +2229,7 @@ function simFor(tr, s, k) {
   return b ? { step: b.step, at0: s.zero, points: b[k] } : null;
 }
 function showSim() {
-  text('sim-name', sim ? 'green: ' + (sim.name.length > 14 ? sim.name.slice(0, 13) + '…' : sim.name) : 'an OpenRocket simulation');
+  text('sim-name', sim ? 'green: ' + (sim.name.length > 12 ? sim.name.slice(0, 11) + '…' : sim.name) : 'an OpenRocket simulation');
   $('sim-name').title = sim ? sim.name : '';
   text('sim-pick', sim ? 'Remove' : 'Choose…');
   $('sim-width-row').classList.toggle('hidden', !sim);
@@ -2530,6 +2575,8 @@ function disconnect() {
   clearTimeout(wsTimer);
   clearTimeout(settingsTimer);
   statusBusy = false;
+  planRead = null;
+  forgetSenders();
   state = '';
   armed = ready = false;
   cfg = lastStatus = statusAt = battMv = tilt = wsAt = craftLog = null;
@@ -2595,7 +2642,10 @@ function showUnknown() {
 }
 
 function applyStatus(st) {
-  const before = state;
+  // After a gap, a restart or on the WiFi of another craft: what was read before proves nothing now
+  const jump = statusAt === null ? 0 : st.uptime_ms - uptime - statusAge() * 1000;
+  if (Math.abs(jump) > 3000) forgetSenders();
+  if (Math.abs(jump) > 3000 || !statusFresh() || state === 'PRELAUNCH' && st.flight_state !== 'PRELAUNCH' || st.flight_state === 'PRELAUNCH' && state !== 'PRELAUNCH') planRead = null;
   lastStatus = st;
   statusAt = seconds();
   uptime = st.uptime_ms;
@@ -2626,17 +2676,24 @@ function applyStatus(st) {
   // V7 OTA: an update is accepted before arming only, the same lock as the settings
   $('ota-pick').disabled = state !== 'PRELAUNCH';
   $('ota-confirm').hidden = !st.ota_confirm_pending; // B32
-  // Another page or phone can have changed the settings: read what this flight flies with
-  if (before === 'PRELAUNCH' && state === 'ARMED') readPlan();
+  // Another page or phone can have changed the settings: read what this flight flies with, and try until it works
+  if (state !== 'PRELAUNCH' && !(planRead && planRead.locked)) readPlan();
+  else if (state === 'PRELAUNCH' && !live.tr.steps.launch) live.tr.proven = false; // disarmed: they can change now
   scheduleRender();
 }
 
+let planBusy = false;
 async function readPlan() {
-  const mine = connection;
+  if (planBusy || !host) return;
+  planBusy = true;
+  const mine = connection, locked = state !== 'PRELAUNCH';
   try {
-    const settings = await (await fetch(api('/api/config'), { signal: AbortSignal.timeout(5000) })).json();
-    if (mine === connection) rememberPlan(settings);
-  } catch (e) {}
+    const res = await fetch(api('/api/config'), { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error('no settings');
+    const settings = await res.json();
+    if (mine === connection && locked === (state !== 'PRELAUNCH')) rememberPlan(settings, locked);
+  } catch (e) {} // asked again with the next status
+  finally { planBusy = false; }
 }
 
 function updateArmButton() {

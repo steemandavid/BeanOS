@@ -76,8 +76,12 @@ static bool usable(const float *v)
     return v != NULL && isfinite(v[0] + v[1] + v[2]);
 }
 
-void attitude_step(
-  attitude_t *at, uint64_t now_us, const float *accel, const float *gyro, const float bias[3], bool on_ground)
+void attitude_step(attitude_t *at,
+                   uint64_t now_us,
+                   const float *accel,
+                   const float *gyro,
+                   const float bias[3],
+                   bool on_ground)
 {
     float dt = at->started ? (float)((double)(int64_t)(now_us - at->last_us) / 1e6) : 0.0f;
     if (dt < 0.0f || dt > LONGEST_HOLE_S)
@@ -124,14 +128,16 @@ bool attitude_rocket(const attitude_t *at, int long_axis, float sign, float q[4]
         return false;
     }
     // The three axes of the rocket in the axes of the sensor, as columns, and then that turn as a quaternion
-    float m[3][3]                = { { 0 } };
-    m[(long_axis + 1) % 3][0]    = 1.0f;
-    m[(long_axis + 2) % 3][1]    = sign < 0.0f ? -1.0f : 1.0f;
-    m[long_axis][2]              = sign < 0.0f ? -1.0f : 1.0f;
-    float mount[4], best         = -1.0f;
-    const float squares[4]       = { 1.0f + m[0][0] + m[1][1] + m[2][2], 1.0f + m[0][0] - m[1][1] - m[2][2],
-                                     1.0f - m[0][0] + m[1][1] - m[2][2], 1.0f - m[0][0] - m[1][1] + m[2][2] };
-    int largest                  = 0;
+    float m[3][3]             = { { 0 } };
+    m[(long_axis + 1) % 3][0] = 1.0f;
+    m[(long_axis + 2) % 3][1] = sign < 0.0f ? -1.0f : 1.0f;
+    m[long_axis][2]           = sign < 0.0f ? -1.0f : 1.0f;
+    float mount[4], best = -1.0f;
+    const float squares[4] = { 1.0f + m[0][0] + m[1][1] + m[2][2],
+                               1.0f + m[0][0] - m[1][1] - m[2][2],
+                               1.0f - m[0][0] + m[1][1] - m[2][2],
+                               1.0f - m[0][0] - m[1][1] + m[2][2] };
+    int largest            = 0;
     for (int i = 0; i < 4; i++)
     {
         if (squares[i] > best)

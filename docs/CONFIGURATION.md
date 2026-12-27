@@ -91,7 +91,7 @@ Arming is always refused below 3.5 V, whatever these settings say.
 |---|---|---|---|
 | `enabled` | true, false | false | **R** Send frames by radio from arming to disarming |
 | `hz` | 1 to 10 | 5 | Frames per second |
-| `channel` | 1 to 13 | 1 | **R** Radio channel. The own WiFi network uses it too. Set the dongle to the same channel |
+| `channel` | 1 to 13 | 1 | **R** Radio channel. 12 and 13 have not been tried on the device yet, so prefer 1 to 11. The own WiFi network uses it too. Set the dongle to the same channel |
 | `key` | 8 to 63 characters, or empty | empty | **R** Encrypts the frames. The dongle needs the same key |
 | `dongle_mac` | `aa:bb:cc:dd:ee:ff`, or empty | empty | **R** Address of the dongle. **A key without this address does not encrypt**: the device then sends open frames and shows a warning |
 

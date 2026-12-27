@@ -339,7 +339,7 @@ int gptimer_register_event_callbacks(gptimer_handle_t timer, const gptimer_event
 static double height, speed, felt = G; // felt: what the accelerometer measures
 static double launch = 1e9, burn_s, thrust, drag_drogue, drag_main;
 static int open_parachute; // 1 drogue, 2 main
-static double baro_dead, imu_dead, dip_pa, dip_s, wander_pa;
+static double baro_dead, imu_dead, imu_every, vibration, dip_pa, dip_s, wander_pa;
 static int channel_drogue, channel_main;
 
 static double setting(const char *name, double otherwise)
@@ -407,13 +407,21 @@ float bean_imu_gyro_lsb(void)
 }
 esp_err_t bean_imu_read_raw(int16_t a[3], int16_t g[3])
 {
-    if (t0 > 0 && seconds() > imu_dead)
+    static double shake;
+    static uint64_t answered, shaken;
+    if (t0 > 0 && (seconds() > imu_dead || (seconds() > 0 && (t_us - answered) / 1e6 < imu_every)))
     {
         return ESP_FAIL;
     }
+    answered = t_us;
+    if (t_us / 10000 != shaken)
+    { // the same for the four readings of one step, so averaging them does not remove it
+        shaken = t_us / 10000;
+        shake  = t_us / 1e6 - launch > 0 && t_us / 1e6 - launch < burn_s ? vibration * noise() : 0;
+    }
     for (int i = 0; i < 3; i++)
     {
-        a[i] = (int16_t)((i == 0 ? felt / (24 * G / 32768) : 0) + noise() * 30);
+        a[i] = (int16_t)((i == 0 ? (felt + shake) / (24 * G / 32768) : 0) + noise() * 30);
         g[i] = (int16_t)(noise() * 3);
     }
     return ESP_OK;
@@ -564,6 +572,8 @@ int main(int argc, char **argv)
     channel_main   = (int)setting("MAIN", 1);
     baro_dead      = setting("BARO_DEAD", 1e9);
     imu_dead       = setting("IMU_DEAD", 1e9);
+    imu_every      = setting("IMU_EVERY", 0);
+    vibration      = setting("VIBRATION", 0);
     dip_pa         = setting("DIP_PA", 0);
     dip_s          = setting("DIP_S", 0);
     wander_pa      = setting("WANDER_PA", 0);

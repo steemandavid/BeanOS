@@ -402,6 +402,7 @@ bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v
         // Hard gate: the main parachute never fires without the drogue (FSD 257, FL-09).
         return false;
     }
+    // Also zero in the first step after a restart, so that one sample never counts as the whole 300 ms
     uint64_t dt = now_us >= d->last_us ? now_us - d->last_us : 0;
     d->last_us  = now_us;
     // FL-08 (FSD 256): 300 ms below the set altitude without interruption. FL-17: the same for the speed.
@@ -410,8 +411,9 @@ bool pyro_dual_sample(pyro_dual_t *d, uint64_t now_us, float altitude_m, float v
     d->fast_us  = hold_time(d->fast_us, baro_ok && v_down_m_s > PYRO_DUAL_FL17_RATE_M_S, dt, fast_limit);
     d->lost_us  = hold_time(d->lost_us, !baro_ok, dt, PYRO_DUAL_BARO_LOST_MS * 1000U);
 
-    // The pulse can be slightly newer than this sample, so never let the difference wrap around
-    uint64_t since_us = now_us > d->drogue_us ? now_us - d->drogue_us : 0;
+    // Signed: the pulse can be slightly newer than this sample, or lie before the zero of the clock after a restart
+    int64_t since     = (int64_t)(now_us - d->drogue_us);
+    uint64_t since_us = since > 0 ? (uint64_t)since : 0;
     // FL-08 + FL-09 (FSD 256/257): at least 2 s after the drogue, which also lets the ejection
     // pressure pulse settle (FSD 282).
     bool height_due = d->below_us >= below_limit && since_us >= PYRO_DUAL_MAIN_DELAY_MS * 1000ULL;

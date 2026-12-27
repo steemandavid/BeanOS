@@ -18,7 +18,7 @@ T <sender mac 12 hex> <payload 54 hex> <crc 4 hex>     (42 hex for a version 1 f
 ```
 
 - sender mac: the craft's ESP-NOW source address (its Wi-Fi MAC), lowercase hex
-- payload: the first 21 frame bytes, magic+version .. gebeurtenissen
+- payload: the frame without its CRC: 27 bytes for version 2, 21 for version 1, magic+version .. gebeurtenissen
   (FSD 13.2 table, little-endian fields)
 - crc: the frame's own CRC-16/CCITT-FALSE field, so a bare serial monitor is
   enough to check a frame by hand

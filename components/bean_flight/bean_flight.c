@@ -771,7 +771,8 @@ static void poll_drogue(uint64_t now)
 {
     if (drogue_step == FIRE_ASK)
     {
-        if (!may_fire(now))
+        // Asking about a pulse from before a restart does not have to wait: the clock of the main starts then (FL-09)
+        if (!may_fire(now) && bean_pyro_result(active.apogee_channel, NULL) != PYRO_FIRED)
         {
             return;
         }

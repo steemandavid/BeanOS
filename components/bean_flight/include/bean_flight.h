@@ -27,7 +27,8 @@ typedef struct
     float gyro[3]; // rad/s
     float pressure, temperature;
     float height, velocity, max_height;
-    float tilt_deg; // from vertical, on the ground or in flight. The flight logic follows it only up to the highest point
+    float
+      tilt_deg; // from vertical, on the ground or in flight. The flight logic follows it only up to the highest point
     bool attitude_known;
     float attitude[4]; // rocket to world, w x y z, see attitude_rocket(). For the ground station only (TEL-22)
     uint32_t problems; // BEAN_FAULT_ and BEAN_WARN_ bits

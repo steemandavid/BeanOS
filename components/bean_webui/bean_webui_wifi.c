@@ -15,6 +15,12 @@
 // First this many attempts only on the telemetry channel, when the network has more than one access point (B30)
 #define WEBUI_STA_CHANNEL_TRIES 5
 
+// Without a country the driver allows an access point on channels 1 to 11 only. The European rules are 1 to 13 and at most
+// 20 dBm (TEL-11), the same in every country of the EU
+#define WEBUI_COUNTRY "DE"
+// When the driver refuses the settings of the access point: every country allows this one
+#define WEBUI_AP_SAFE_CHANNEL 6
+
 static const char *TAG = "BEAN_WEBUI_WIFI";
 
 typedef enum
@@ -54,6 +60,21 @@ static int cfg_int(const cJSON *obj, const char *key, int fallback)
     return cJSON_IsNumber(item) ? (int)cJSON_GetNumberValue(item) : fallback;
 }
 
+// Without the access point nobody can reach the device any more, so a refused channel must not stop it
+static esp_err_t set_ap_config(void)
+{
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+    if (err == ESP_OK || ap_config.ap.channel == WEBUI_AP_SAFE_CHANNEL)
+        return err;
+    ESP_LOGE(TAG,
+             "Access point refused on channel %d (%s), using %d",
+             ap_config.ap.channel,
+             esp_err_to_name(err),
+             WEBUI_AP_SAFE_CHANNEL);
+    ap_config.ap.channel = WEBUI_AP_SAFE_CHANNEL;
+    return esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+}
+
 // The configured network is unreachable: bring up the AP so the device
 // stays accessible in the field
 static void start_ap_fallback(void)
@@ -62,7 +83,7 @@ static void start_ap_fallback(void)
         return;
     ap_fallback_started = true;
     ESP_LOGW(TAG, "Configured network not found, starting fallback access point \"%.32s\"", (char *)ap_config.ap.ssid);
-    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK || esp_wifi_set_config(WIFI_IF_AP, &ap_config) != ESP_OK)
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK || set_ap_config() != ESP_OK)
         ESP_LOGE(TAG, "Failed to start fallback access point");
 }
 
@@ -280,6 +301,9 @@ esp_err_t bean_webui_wifi_init(const cJSON *webui_cfg, int telemetry_channel)
     }
     // conf.json is the source of truth for credentials, don't shadow them in NVS
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage failed");
+    // false: a network that is joined does not change it
+    if (esp_wifi_set_country_code(WEBUI_COUNTRY, false) != ESP_OK)
+        ESP_LOGW(TAG, "WiFi country not set, channels 12 and 13 may not work");
 
     if (!handlers_ready)
     {
@@ -351,7 +375,7 @@ esp_err_t bean_webui_wifi_start(void)
                                                                            : WIFI_MODE_APSTA;
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(esp_mode), TAG, "wifi set mode failed");
     if (wifi_mode != WEBUI_WIFI_MODE_STA)
-        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "wifi AP config failed");
+        ESP_RETURN_ON_ERROR(set_ap_config(), TAG, "wifi AP config failed");
     // STA join failures must never take down the AP, so errors only log
     if (wifi_mode != WEBUI_WIFI_MODE_AP && esp_wifi_set_config(WIFI_IF_STA, &sta_config) != ESP_OK)
         ESP_LOGW(TAG, "STA config invalid");

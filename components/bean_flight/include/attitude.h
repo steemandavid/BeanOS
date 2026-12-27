@@ -27,8 +27,12 @@ extern "C"
     // One sample. accel (m/s2) or gyro (rad/s) NULL: no value this time. bias: the offset of the gyro. on_ground: gravity
     // may correct. A hole in the samples or a gyro at its limit makes the orientation unknown until the next time on the
     // ground: better nothing than something wrong
-    void attitude_step(
-      attitude_t *at, uint64_t now_us, const float *accel, const float *gyro, const float bias[3], bool on_ground);
+    void attitude_step(attitude_t *at,
+                       uint64_t now_us,
+                       const float *accel,
+                       const float *gyro,
+                       const float bias[3],
+                       bool on_ground);
 
     // The orientation of the rocket instead of the sensor: its z axis is the nose, its x axis is the sensor axis after
     // long_axis. sign: -1 when the long axis of the sensor points to the tail (FL-15). false: not known

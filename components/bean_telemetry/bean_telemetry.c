@@ -151,6 +151,7 @@ static esp_err_t radio_up_self(void)
         return err;
     }
     esp_wifi_set_storage(WIFI_STORAGE_RAM); // no network from an older configuration
+    esp_wifi_set_country_code("DE", false); // the European rules: channels 1 to 13 (TEL-11)
     err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err != ESP_OK)
     {
@@ -357,7 +358,7 @@ static void tick(void)
             f.tilt_deg = (uint8_t)clamp_u16(attitude_tilt_deg(st.attitude));
     }
     f.channels = ch;
-    f.events      = tel.latch;
+    f.events   = tel.latch;
 
     // Send window: frames flow while the window is open. A disarm closes it after a few more frames: nothing repeats
     // the DISARMED event later, and one frame can get lost. Then nothing goes out until the next arm.

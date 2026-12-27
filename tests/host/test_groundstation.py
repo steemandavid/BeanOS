@@ -568,19 +568,21 @@ class PageAndCraft(unittest.TestCase):
         s.dev.files = {"flight_009.bin": dict(max_height_m=1.0), "flight_010.bin": dict(max_height_m=850.4, max_accel_ms2=70., landed=True, duration_s=79., landing_speed_ms=6.1)}
         s.connect()
         s.arm()
-        fs = flight(main_fires=False, boot=s.boot())
+        s.p.wait_for_function("planProven()")                                # read again at the arming
+        fs = flight(main_fires=False, boot=s.boot(), pad=1.0)
         up = next(i for i, f in enumerate(fs) if f.state == gslib.LAUNCH)
         s.feed(fs[:up])
         s.assertTrue(s.p.locator("#page-arm").is_visible())
-        s.now(fs[up + 39])
+        s.p.wait_for_timeout(max(0, fs[up + 9].tboot_ms - s.boot()))          # in real time: a clock that jumps is another craft
         s.dev.state, s.dev.silent = "ASCENT", True                         # ARM-05: WiFi goes off in flight
-        s.feed(fs[up:up + 40])
+        s.p.wait_for_timeout(300)                                            # an answer that was on its way still says ARMED
+        s.feed(fs[up:up + 10])
         s.p.wait_for_selector("#page-flight", state="visible")               # one jump
         s.p.wait_for_function("document.querySelector('#verdict-word').textContent === '✓ NOMINAL'")
         s.assertTrue(s.p.locator("#bar-disarm").is_disabled())
         s.p.wait_for_function("document.querySelector('#b-wifi .v').textContent.includes('normal')", timeout=8000)
         s.p.click("#tab-config")
-        s.feed(fs[up + 40:])
+        s.feed(fs[up + 10:])
         s.p.wait_for_function("document.querySelector('#tab-post').classList.contains('lit')")
         s.assertTrue(s.p.locator("#page-config").is_visible())               # no jump any more
         s.dev.state, s.dev.silent = "LANDED", False
@@ -609,6 +611,95 @@ class PageAndCraft(unittest.TestCase):
         s.p.reload()
         s.feed(flight()[:3])                                                # after a reload without WiFi the last settings count
         s.assertEqual(s.p.evaluate("live.tr.plan.main"), P1)
+
+    # ---- the review of 2026-12-26
+    def charge_words(s):
+        s.p.click("#tab-post")
+        return [t.split(": ")[1] for t in s.p.locator("#charge-list b").all_inner_texts()]
+
+    def test_settings_of_another_craft_prove_nothing(s):                    # G3, case 1
+        s.pyros(p0="drogue")
+        s.connect()
+        s.p.evaluate("disconnect()")
+        s.feed(flight(boot=5_000_000, main_fires=False), mac="AABBCCDDEEFF")
+        s.assertEqual(s.charge_words(), ["pulse sent"] + ["charge may be LIVE"] * 3)
+        s.p.click("#tab-flight")
+        s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('CHECK')")
+        s.assertIn("not proven", s.p.locator("#verdict-why").inner_text())
+
+    def test_settings_changed_without_wifi(s):                              # G3, case 2: by phone, while the laptop is out of range
+        s.pyros(p0="drogue")
+        s.connect()
+        s.arm()
+        s.feed(flight(boot=s.boot())[:3])
+        s.p.wait_for_function("live.tr.proven")
+        s.dev.disarm()
+        s.p.wait_for_function("state === 'PRELAUNCH'")
+        s.dev.silent = True
+        s.p.wait_for_function("!statusFresh()", timeout=8000)
+        s.pyros(p0="drogue", p1="main")
+        s.dev.state = "ARMED"
+        fs = flight(boot=s.boot(), main_fires=False, seq=50)
+        s.feed(fs)
+        s.assertFalse(s.p.evaluate("live.tr.proven"))
+        s.assertEqual(s.charge_words()[1], "charge may be LIVE")
+        s.dev.state, s.dev.silent = "LANDED", False                          # WiFi is back: now the settings it flew with are known
+        s.now(fs[-1])
+        s.p.wait_for_function("live.tr.proven && live.tr.plan.main === 2", timeout=8000)
+        s.assertEqual(s.charge_words(), ["pulse sent", "charge may be LIVE", "not used", "not used"])
+        s.p.click("#tab-flight")
+        s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('PROBLEM')")
+
+    def test_the_settings_are_read_until_it_works(s):                       # G3
+        s.pyros(p0="drogue")
+        s.connect()
+        tries = []
+        def fail(route):
+            tries.append(1)
+            route.abort() if len(tries) < 3 else route.continue_()
+        s.p.route("**/api/config", fail)
+        s.arm()
+        s.feed(flight(boot=s.boot())[:3])
+        s.p.wait_for_function("live.tr.proven", timeout=8000)
+        s.assertEqual(len(tries), 3)
+        s.p.wait_for_timeout(1500)
+        s.assertEqual(len(tries), 3)                                        # once is enough: the craft is not asked again and again
+
+    def test_a_second_craft_never_speaks_for_this_one(s):                   # G4
+        s.pyros(p0="drogue")
+        s.connect()
+        s.arm()
+        s.feed(flight(boot=s.boot())[:3])
+        s.p.wait_for_function("sameCraft() === true")
+        s.p.evaluate("$('accept-all').click()")
+        other = flight(boot=5_000_000)
+        flying = next(i for i, f in enumerate(other) if f.state == gslib.DROGUE) + 3
+        off = [telib.Frame(seq=9000 + i, tboot_ms=5_400_000 + i * 200, state=gslib.PRELAUNCH, flags=0, batt_mv=3950, accel_dm_s2=98) for i in range(3)]
+        s.feed(other[:flying], mac="AABBCCDDEEFF")                           # WiFi still answers here
+        s.dev.silent = True
+        for wait in (0, 5000):
+            s.p.wait_for_timeout(wait)
+            for frames in (other[flying:flying + 3], off):
+                s.feed(frames, mac="AABBCCDDEEFF")
+                s.p.evaluate("renderBar()")
+                s.assertIn("ARMED", s.p.locator("#b-armed .v").inner_text())
+                s.assertIn("ARMED", s.p.locator("#b-phase .v").inner_text())
+                s.assertTrue(s.p.locator("#bar-disarm").is_enabled())
+        s.feed([telib.Frame(seq=3, tboot_ms=s.boot(), state=gslib.ARMED, flags=1, batt_mv=3950, accel_dm_s2=98)])       # its own frame counts again
+        s.assertEqual(s.p.evaluate("[phaseNow().state, phaseNow().sure, phaseNow().age < 1]"), ["ARMED", True, True])
+
+    def test_an_unknown_sender_never_says_not_armed(s):                     # G4: heard for the first time after WiFi was gone for long
+        s.pyros(p0="drogue")
+        s.connect()
+        s.arm()
+        s.dev.silent = True
+        s.p.wait_for_timeout(300)
+        s.p.evaluate("statusAt -= 60")
+        s.p.evaluate("$('accept-all').click()")
+        s.feed([telib.Frame(seq=i, tboot_ms=5_400_000 + i * 200, state=gslib.PRELAUNCH, flags=0, batt_mv=3950, accel_dm_s2=98) for i in range(3)], mac="AABBCCDDEEFF")
+        s.p.evaluate("renderBar()")
+        s.assertIn("may be ARMED", s.p.locator("#b-armed .v").inner_text())
+        s.assertTrue(s.p.locator("#bar-disarm").is_enabled())
 
     def test_every_tab_has_the_bar(s):                                      # TEL-14
         s.connect()
@@ -646,6 +737,19 @@ class PageAndCraft(unittest.TestCase):
 
     def test_every_tab_fits(s):
         s.every_tab_fits()
+
+    def test_every_tab_fits_with_wide_letters(s):                           # G8: the default font of other computers. One of the widest
+        s.wide_letters()
+        s.every_tab_fits()
+
+    def test_every_tab_fits_on_the_sunlight_screen_with_wide_letters(s):
+        s.p.add_init_script("localStorage.setItem('skybean_gs_screen_v1', '\"sun\"')")
+        s.wide_letters()
+        s.every_tab_fits()
+
+    def wide_letters(s):
+        if "DejaVu Sans" not in subprocess.run(["fc-match", "DejaVu Sans"], capture_output=True, text=True).stdout: s.skipTest("the font DejaVu Sans is not installed")
+        s.p.add_init_script("addEventListener('DOMContentLoaded', () => { document.body.style.fontFamily = '\"DejaVu Sans\"'; })")
 
     def test_every_tab_fits_on_the_sunlight_screen(s):
         s.p.add_init_script("localStorage.setItem('skybean_gs_screen_v1', '\"sun\"')")
@@ -993,7 +1097,7 @@ class PageFlight(unittest.TestCase):
         s.assertEqual(s.p.locator("#sim-name").inner_text(), "green: Simulation 2")
         s.p.reload()                                                        # it stays after a reload in the flight
         s.p.click("#tab-flight")
-        s.p.evaluate("(c) => { live.tr.plan = planOf(c); }", settings(p0="drogue", p1="main"))
+        s.p.evaluate("(c) => { live.tr.plan = planOf(c); live.tr.proven = true; }", settings(p0="drogue", p1="main"))
         good = gslib.from_simulation(s.rows())
         s.feed(good[:80])
         s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('NOMINAL')")
@@ -1021,7 +1125,7 @@ class PageFlight(unittest.TestCase):
         s.p.click("#tab-flight")
         s.p.set_input_files("#sim-file", os.path.join(OPENROCKET, "v24.12.csv"))
         s.p.wait_for_function("sim")
-        s.p.evaluate("(c) => { live.tr.plan = planOf(c); }", settings(p0="drogue", p1="main"))
+        s.p.evaluate("(c) => { live.tr.plan = planOf(c); live.tr.proven = true; }", settings(p0="drogue", p1="main"))
         low = [(t, h * .6, v * .6, a, tilt) for t, h, v, a, tilt in s.rows()]
         s.feed(gslib.from_simulation(low)[:70])
         s.p.wait_for_function("document.querySelector('#verdict-word').textContent.includes('CHECK')")
@@ -1238,10 +1342,11 @@ process.stdout.write(JSON.stringify(jobs.map((job) => {
     f.t = (f.tboot_ms - t0) / 1000;
     f.lost = last && !f.restart ? (f.seq - last.seq - 1) & 0xFFFF : 0;
     frames.push(f); c.trackerAdd(tr, f); last = f;
+    if (job.proven !== false && plan) tr.proven = true; // the page reads the settings at every arming
     const v = c.judge(tr, cls, 0, false);
     seen.push([f.t, f.state, v.level, v.reasons]);
   }
-  return { seen, end: c.judge(tr, cls, job.age || 0, !!job.mixed), steps: tr.steps, phases: c.phaseSteps(tr), charges: c.charges(tr, plan), results: c.flightResults(frames, tr) };
+  return { seen, end: c.judge(tr, cls, job.age || 0, !!job.mixed), steps: tr.steps, phases: c.phaseSteps(tr), charges: c.charges(tr, plan, job.proven !== false), results: c.flightResults(frames, tr) };
 })));
 """
 
@@ -1494,6 +1599,34 @@ class Rules(unittest.TestCase):
             s.assertTrue(r["results"]["above"] if height > 3277 else abs(r["results"]["height"] - height) < 25, (name, height, r["results"]))
             s.assertLess(r["steps"]["launch"]["t"], r["steps"]["burnout"]["t"], name); s.assertLess(r["steps"]["burnout"]["t"], r["steps"]["apogee"]["t"], name)
         s.assertLessEqual(tilted, 8)                                         # 29 when the last seconds before the highest point count too
+
+    # ---- the review of 2026-12-26
+    def test_a_parachute_that_did_not_fire_is_a_problem_after_the_landing(s):      # G5: the radio is often lost near the ground
+        for kw, words in ((dict(main_fires=False), "main has NOT fired"), (dict(drogue_fires=False), "drogue has NOT fired"), (dict(main_fires=False, drogue_fires=False), "drogue has NOT fired")):
+            fs = flight(**kw)
+            low = next(i for i, f in enumerate(fs) if f.state == gslib.DROGUE and f.height_dm < 1600)
+            r = s.fly(fs[:low] + [f for f in fs if f.state == gslib.LANDED], s.DUAL)
+            s.assertEqual(r["end"]["level"], "PROBLEM", kw); s.assertIn(words, " ".join(r["end"]["reasons"]))
+        fs = flight()
+        low = next(i for i, f in enumerate(fs) if f.state == gslib.DROGUE and f.height_dm < 1600)       # it did fire in the hole: the events say so
+        s.assertNotIn("PROBLEM", {x[2] for x in s.fly(fs[:low] + [f for f in fs if f.state == gslib.LANDED], s.DUAL)["seen"]})
+
+    def test_falling_before_the_highest_point(s):                           # G6: the craft misses the highest point, or the launch
+        fs = flight(drogue_fires=False, main_fires=False, chute=False)
+        for state, before in ((gslib.ASCENT, {"NOMINAL"}), (gslib.ARMED, {"NOMINAL", "CHECK"})):
+            for f in fs:
+                if gslib.LAUNCH <= f.state <= gslib.DROGUE and (state == gslib.ARMED or f.state == gslib.DROGUE): f.state, f.events = state, 0
+            air = [f for f in fs if f.state != gslib.LANDED and f.height_dm > 0 or f.tboot_ms < 14000]
+            r = s.fly(air, s.DUAL)
+            s.assertEqual(r["end"]["level"], "PROBLEM"); s.assertIn("did not see the highest point", " ".join(r["end"]["reasons"]))
+            up = {x[2] for x, f in zip(r["seen"], air) if f.vz_dm_s >= -90}
+            s.assertEqual(up, before, state)
+        s.assertIsNotNone(s.first(r, "CHECK", "did not see a launch"))
+
+    def test_settings_that_are_not_proven(s):                               # G3
+        r = s.fly(flight(), s.DUAL, proven=False)
+        s.assertEqual(s.levels(r), {"CHECK"})
+        s.assertEqual([c["status"] for c in r["charges"]], ["fired", "fired", "live", "live"])
 
     # ---- TEL-18
     def test_charges(s):
