@@ -1,6 +1,6 @@
 # Status and test results
 
-As of 2026-12-26, firmware `a4415ac`. The fixes of the review of 2026-12-26 (confirmation of slow flights, the main after a restart, WiFi country) came later and are only tested on the PC. Everything on hardware was done with **one** SkyBean Nano, board E2.10.
+As of 2026-12-27, firmware `beb9eba` on the SkyBean and the dongle. Of the review fixes in it, tried with simulated flights on the device: a slow flight (thrust 18 m/s²) is confirmed, the main fires after a software reset just above its height, and telemetry on channel 13. Only tested on the PC: a slow flight with vibration, and the safe channel when the driver refuses one. A real loss of power in flight is not tried. Everything on hardware was done with **one** SkyBean Nano, board E2.10.
 
 | Word | Meaning |
 |---|---|
