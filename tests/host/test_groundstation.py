@@ -648,7 +648,7 @@ class PageAndCraft(unittest.TestCase):
         s.feed(fs[up:up + 10])
         s.p.wait_for_selector("#page-flight", state="visible")               # one jump
         s.p.wait_for_function("document.querySelector('#verdict-word').textContent === '✓ NOMINAL'")
-        s.assertTrue(s.p.locator("#bar-disarm").is_disabled())
+        s.p.wait_for_function("document.querySelector('#bar-disarm').disabled")      # drawn with the next frame of the screen
         s.p.wait_for_function("document.querySelector('#b-wifi .v').textContent.includes('normal')", timeout=8000)
         s.p.click("#tab-config")
         s.feed(fs[up + 10:])
