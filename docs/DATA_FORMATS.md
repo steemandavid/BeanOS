@@ -28,7 +28,7 @@ A header of 80 bytes, then records. Each record begins with a letter and the tim
 | 6 | u16 | Size of the header, 80 |
 | 8 | 32 bytes | Firmware version, text |
 | 40 | 6 bytes | Device number |
-| 46 | i8 | Mounting: the long axis plus 1, negative when that axis points down |
+| 46 | i8 | Mounting: the long axis plus 1, negative when that axis points to the tail. Always 1 (+x to the nose) since 2026-12-28; before, the device chose the end that was up |
 | 47 | u8 | Bit 0: continued after a restart. Bit 1: slow logging only |
 | 48 | f32 | Acceleration per step, m/s² |
 | 52 | f32 | Rotation per step, rad/s |
@@ -79,7 +79,7 @@ The web page and `tools/flightlog.py` give the same file, with one row per motio
 | `batterij_v` | Battery |
 | `begrensd` | 1: a value is at the limit of the sensor |
 
-The x axis lies along the board.
+The x axis lies along the board and points to the LEDs (the nose).
 
 ## Radio frame
 

@@ -5,15 +5,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-flight_logic_t *shim_new(int axis, int stuck, int imu_stuck)
+flight_logic_t *shim_new(int axis, int stuck, int imu_stuck, int sign)
 {
     flight_logic_t *fl        = malloc(sizeof(*fl));
     flight_config_t config    = flight_logic_default_config();
     config.long_axis          = axis;
+    config.up_sign            = (float)sign;
     config.baro_stuck_samples = stuck;
     config.imu_stuck_samples  = imu_stuck;
     flight_logic_init(fl, &config);
     return fl;
+}
+
+// The mounting that the device uses: axis + 1, negative when that axis points to the tail
+int shim_default_mounting(void)
+{
+    flight_config_t config = flight_logic_default_config();
+    return (config.long_axis + 1) * (config.up_sign < 0 ? -1 : 1);
+}
+
+double shim_pad_tilt(const flight_logic_t *fl, double x, double y, double z)
+{
+    const float accel[3] = { (float)x, (float)y, (float)z };
+    return flight_logic_pad_tilt_deg(fl, accel);
 }
 
 void shim_free(flight_logic_t *fl)

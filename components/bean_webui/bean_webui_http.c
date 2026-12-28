@@ -541,11 +541,9 @@ static esp_err_t h_arm(httpd_req_t *req)
     esp_err_t err = bean_flight_arm("web");
     if (err == ESP_OK)
         return send_status_json(req);
-    bean_flight_status_t s;
-    bean_flight_get_status(&s);
     char text[512] = "not possible in this flight state";
     if (err == ESP_FAIL)
-        bean_flight_problem_text(s.problems & BEAN_FAULT_MASK, text, sizeof(text));
+        bean_flight_problem_text(bean_flight_refused_for(), text, sizeof(text));
     return send_conflict(req, text);
 }
 

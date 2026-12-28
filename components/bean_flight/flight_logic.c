@@ -116,13 +116,23 @@ static bool in_flight(const flight_logic_t *fl)
 
 float flight_logic_tilt_deg(const flight_logic_t *fl)
 {
-    return acosf(clampf(fl->axis_sign * fl->up[fl->config.long_axis], -1.0f, 1.0f)) * RAD_TO_DEG;
+    return acosf(clampf(fl->config.up_sign * fl->up[fl->config.long_axis], -1.0f, 1.0f)) * RAD_TO_DEG;
+}
+
+float flight_logic_pad_tilt_deg(const flight_logic_t *fl, const float a[3])
+{
+    float norm = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    return norm < 1.0f ? 0.0f
+                       : acosf(clampf(fl->config.up_sign * a[fl->config.long_axis] / norm, -1.0f, 1.0f)) * RAD_TO_DEG;
 }
 
 flight_config_t flight_logic_default_config(void)
 {
-    return (
-      flight_config_t){ .long_axis = 0, .launch_accel_g = 2.0f, .baro_stuck_samples = 8, .imu_stuck_samples = 50 };
+    // FL-15 (B40): USB and battery connectors down, LEDs up. The x axis of the sensor then reads +1 g (measured on the
+    // SkyBean Nano E2.10, 2026-12-28)
+    return (flight_config_t){
+        .long_axis = 0, .up_sign = 1.0f, .launch_accel_g = 2.0f, .baro_stuck_samples = 8, .imu_stuck_samples = 50
+    };
 }
 
 static void reset_estimate(flight_logic_t *fl)
@@ -154,9 +164,9 @@ void flight_logic_init(flight_logic_t *fl, const flight_config_t *config)
     {
         fl->config.long_axis = 0;
     }
+    fl->config.up_sign           = fl->config.up_sign < 0.0f ? -1.0f : 1.0f;
     fl->accel_scale              = 1.0f;
-    fl->axis_sign                = 1.0f;
-    fl->up[fl->config.long_axis] = 1.0f;
+    fl->up[fl->config.long_axis] = fl->config.up_sign;
     reset_estimate(fl);
 }
 
@@ -211,7 +221,6 @@ static void finish_pad_block(flight_logic_t *fl)
     {
         memcpy(fl->up, fl->pending_up, sizeof(fl->up));
         fl->accel_scale = fl->pending_scale;
-        fl->axis_sign   = fl->up[fl->config.long_axis] >= 0.0f ? 1.0f : -1.0f; // FL-15
         fl->attitude_ok = true;
         if (fl->pending_gyro_ok)
         {
@@ -453,7 +462,11 @@ static bool step_armed(flight_logic_t *fl, float net_accel, bool accel_ok, bool 
     {
         return false;
     }
-    if (fl->n_launch_accel < LAUNCH_SAMPLES && fl->reverse_us != 0 && seconds_since(now, fl->reverse_us) < 10.0f)
+    bool turned =
+      fl->n_launch_accel < LAUNCH_SAMPLES && fl->reverse_us != 0 && seconds_since(now, fl->reverse_us) < 10.0f;
+    // A logger may leave upside down (FL-16 only warns): the thrust then points to the tail. The barometer still works
+    bool upside_down = fl->attitude_ok && fl->config.up_sign * fl->up[fl->config.long_axis] < 0.0f;
+    if (turned || upside_down)
     {
         fl->accel_unusable = true;
         accel_ok           = false;
@@ -695,10 +708,10 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
     }
     else if (accel_now)
     {
-        float axial = fl->axis_sign * s->accel[axis] * fl->accel_scale;
+        float axial = fl->config.up_sign * s->accel[axis] * fl->accel_scale;
         if (in_flight(fl))
         {
-            fl->vertical = axial * (fl->axis_sign * fl->up[axis]) - G - fl->bias;
+            fl->vertical = axial * (fl->config.up_sign * fl->up[axis]) - G - fl->bias;
         }
         else
         {

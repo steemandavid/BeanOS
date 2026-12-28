@@ -7,7 +7,7 @@ K = "max_height_m apogee_s max_accel_ms2 accel_limited landed duration_s landing
 
 class Recording(Flight):
     """Writes the same records as the device: estimates at 10 Hz, barometer and IMU at 100 Hz"""
-    def __init__(s, *a): super().__init__(*a); s.rec = []; s.n = 0; s.t_launch = None
+    def __init__(s, *a, **k): super().__init__(*a, **k); s.rec = []; s.n = 0; s.t_launch = None
     def step(s, t, p, a, g=(0, 0, 0), flags=ALL):
         e = super().step(t, p, a, g, flags); k = round(t*1e4); st = s.get()["state"]; s.n += 1; L.log_reset(4096)
         if ARMED <= st < LANDED or e:

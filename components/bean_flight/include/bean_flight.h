@@ -81,4 +81,5 @@ bool bean_flight_web_session_valid(const char *stored, const char *presented, in
 void bean_flight_get_status(bean_flight_status_t *status);
 bool bean_flight_in_flight(flight_state_t state); // flight confirmed and not landed
 void bean_flight_problem_text(uint32_t problems, char *text, size_t size);
+uint32_t bean_flight_refused_for(void); // the problems that made the last arming fail, also the tilt (FL-16)
 bool bean_flight_file_active(const char *name);

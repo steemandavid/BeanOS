@@ -7,7 +7,7 @@ alt = lambda p: 44330.8*(1-(p/101325)**.190263)
 
 def replay(f, flip=False, gyro=True):
     """12 s of rest before the log, then the log at 100 Hz. Times relative to the log."""
-    r = random.Random(1); F = Flight(f["axis"], 0); m = -1 if flip else 1; R = f["rows"]; lim = .98*f["lim"] if f["lim"] else 1e9
+    r = random.Random(1); m = -1 if flip else 1; R = f["rows"]; F = Flight(f["axis"], 0, sign=m if f["g0"][f["axis"]] >= 0 else -m); lim = .98*f["lim"] if f["lim"] else 1e9
     flags = ALL if gyro else ACC | BAR; ax = f["axis"]; o = (ax+1) % 3
     def feed(t, x):
         a, g = list(x[2:5]), list(x[5:8])

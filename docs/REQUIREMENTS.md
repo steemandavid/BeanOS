@@ -29,7 +29,7 @@ reference such as "FSD 13.2" is a chapter of it. This page tells in short what t
 | FL-12 | The flight goes on after a restart |
 | FL-13 | The flight logic never waits for storage, WiFi, lights or buzzer |
 | FL-14 | It runs on a PC too, and a change may not make the recorded flights worse |
-| FL-15, FL-16 | Long side along the rocket, either end up; arming pyros within 20° |
+| FL-15, FL-16 | Fixed mounting: LEDs to the nose, USB and battery connectors to the tail; arming pyros within 20° |
 | FL-20 | Every decision can be checked from the log |
 
 ## Logging: LOG

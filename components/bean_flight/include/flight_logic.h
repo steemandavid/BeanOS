@@ -79,7 +79,9 @@ extern "C"
 
     typedef struct
     {
-        int long_axis; // sensor axis along the rocket: 0 = x, 1 = y, 2 = z. Its sign does not matter
+        int long_axis; // sensor axis along the rocket: 0 = x, 1 = y, 2 = z
+        float
+          up_sign; // 1 when that axis points to the nose, -1 when it points to the tail. Fixed, never measured (FL-15)
         float launch_accel_g; // net, default 2
         int baro_stuck_samples; // identical readings before the barometer counts as failed, 0 = off
         int imu_stuck_samples; // the same for all six IMU values together, 0 = off
@@ -114,7 +116,6 @@ extern "C"
         int ground_queued, ground_updates;
         float ground_pressure;
         float up[3], accel_scale, gyro_bias[3];
-        float axis_sign;
         bool attitude_ok; // pad attitude known
         bool tilt_ok; // attitude tracked without gaps since launch
 
@@ -173,6 +174,8 @@ extern "C"
     bool flight_logic_resume(flight_logic_t *fl, uint64_t now_us, float outage_s);
 
     float flight_logic_tilt_deg(const flight_logic_t *fl);
+    // Degrees from vertical at rest, from one acceleration: 0 = nose up, 180 = nose down
+    float flight_logic_pad_tilt_deg(const flight_logic_t *fl, const float accel[3]);
     float flight_logic_altitude(float pressure, float ground_pressure);
     const char *flight_logic_state_name(flight_state_t state);
     const char *flight_logic_reason_name(flight_reason_t reason);

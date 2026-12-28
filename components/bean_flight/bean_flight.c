@@ -429,7 +429,7 @@ void bean_flight_problem_text(uint32_t problems, char *text, size_t size)
         { BEAN_FAULT_PYRO, "pyros cannot be armed: already fired or not working, restart the device" },
         { BEAN_FAULT_CONFIG, "settings were damaged or repaired, check and save them first" },
         { BEAN_WARN_SPACE, "less than 1.2 MB free, a very long flight may not fit" },
-        { BEAN_WARN_TILT, "more than 20 degrees from vertical" },
+        { BEAN_WARN_TILT, "more than 20 degrees from vertical, the LEDs must point up" },
         { BEAN_WARN_AUTO_PYRO, "automatic arming is not enabled for pyros, arm by hand" },
     };
     size_t n = 0;
@@ -479,7 +479,7 @@ static void start_recording(uint64_t now, uint8_t flags)
         launch_tick = ticks(now) - (uint32_t)((now - fl.launch_us) / FLOG_TICK_US);
     }
     flog_header_t h = {
-        .mounting        = (int8_t)((fl.config.long_axis + 1) * (fl.axis_sign < 0 ? -1 : 1)),
+        .mounting        = (int8_t)((fl.config.long_axis + 1) * (fl.config.up_sign < 0 ? -1 : 1)),
         .flags           = (uint8_t)(flags | (slow_only ? 2 : 0)),
         .accel_lsb       = bean_imu_accel_lsb(),
         .gyro_lsb        = bean_imu_gyro_lsb() * DEG,
@@ -1059,12 +1059,6 @@ static void count_failure(int *failures, int64_t started)
     }
 }
 
-static float pad_tilt_deg(const float a[3])
-{
-    float norm = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    return norm < 1.0f ? 0.0f : acosf(fminf(1.0f, fabsf(a[fl.config.long_axis]) / norm)) / DEG;
-}
-
 static void flight_task(void *arg)
 {
     const float accel_lsb = bean_imu_accel_lsb(), gyro_lsb = bean_imu_gyro_lsb() * DEG;
@@ -1240,7 +1234,7 @@ static void flight_task(void *arg)
             if (fl.state == FLIGHT_STATE_ARMED && pyro_arm_auto && active.auto_arm_pyros && has_pyros(&active) &&
                 bean_pyro_state() == PYRO_STATE_SAFE && s.accel_valid)
             {
-                const bool still_upright = fl.pending_still && pad_tilt_deg(s.accel) <= TILT_WARN_DEG;
+                const bool still_upright = fl.pending_still && flight_logic_pad_tilt_deg(&fl, s.accel) <= TILT_WARN_DEG;
                 if (pyro_auto_arm_sample(&pyro_hold, still_upright, PYRO_HOLD_STEP_US))
                 {
                     if (arm_pyros())
@@ -1267,7 +1261,8 @@ static void flight_task(void *arg)
             if (fl.state == FLIGHT_STATE_ARMED && has_pyros(&active) && bean_pyro_state() == PYRO_STATE_ARMED &&
                 s.accel_valid)
             {
-                const bool tilted_still = fl.pending_still && pad_tilt_deg(s.accel) > PYRO_DISARM_TILT_DEG;
+                const bool tilted_still =
+                  fl.pending_still && flight_logic_pad_tilt_deg(&fl, s.accel) > PYRO_DISARM_TILT_DEG;
                 if (pyro_disarm_hold_sample(&pyro_disarm, tilted_still, PYRO_HOLD_STEP_US))
                 {
                     pyro_disarm_hold_reset(&pyro_disarm);
@@ -1306,7 +1301,7 @@ static void flight_task(void *arg)
                                    : 0) |
                                 (fl.ground_pressure <= 0.0f || !fl.attitude_ok ? BEAN_FAULT_GROUND : 0);
             bool on_pad = fl.state <= FLIGHT_STATE_ARMED;
-            float tilt  = on_pad ? pad_tilt_deg(s.accel) : flight_logic_tilt_deg(&fl);
+            float tilt  = on_pad ? flight_logic_pad_tilt_deg(&fl, s.accel) : flight_logic_tilt_deg(&fl);
             // After every decision of this step, so it can change none of them (TEL-22)
             if (gyro_limited)
             {
@@ -1320,7 +1315,7 @@ static void flight_task(void *arg)
                           fl.gyro_bias,
                           on_pad || fl.state == FLIGHT_STATE_LANDED);
             float turned[4]     = { 1.0f, 0.0f, 0.0f, 0.0f };
-            bool attitude_known = attitude_rocket(&attitude, fl.config.long_axis, fl.axis_sign, turned);
+            bool attitude_known = attitude_rocket(&attitude, fl.config.long_axis, fl.config.up_sign, turned);
             problems |= on_pad && tilt > TILT_WARN_DEG ? BEAN_WARN_TILT : 0;
             taskENTER_CRITICAL(&lock);
             status.state          = fl.state;
@@ -1436,6 +1431,16 @@ static esp_err_t wait_request(request_t r, flight_state_t expected)
     return done && state == expected ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
+static uint32_t refused_for; // under lock
+
+uint32_t bean_flight_refused_for(void)
+{
+    taskENTER_CRITICAL(&lock);
+    uint32_t problems = refused_for;
+    taskEXIT_CRITICAL(&lock);
+    return problems;
+}
+
 static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
 {
     uint32_t disarms = disarms_seen();
@@ -1484,6 +1489,7 @@ static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
     }
     taskENTER_CRITICAL(&lock);
     status.refused = err != ESP_OK;
+    refused_for    = faults | (tilt_refused ? BEAN_WARN_TILT : 0);
     taskEXIT_CRITICAL(&lock);
 
     char text[320];

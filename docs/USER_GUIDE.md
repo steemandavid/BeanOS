@@ -52,7 +52,7 @@ explained in [Settings](CONFIGURATION.md).
 
 ## 4. Mount it
 
-- The **long side of the board** lies along the rocket. Which end points up does not matter: the device finds that out on the pad.
+- The **long side of the board** lies along the rocket, with the **two LEDs towards the nose** and the **USB and battery connectors towards the tail**. The other way round, pyros cannot be armed.
 - Fix it well. It may not move in the rocket.
 - The barometer needs vent holes in the electronics bay, and must be away from ejection gas.
 - Click the antenna on and secure its cable.
@@ -68,7 +68,7 @@ More in [Hardware](HARDWARE.md#mounting).
 5. Press **Arm**.
 
 **A logger** is armed with one press after the login. **A flight with pyros** asks for the login, the confirmation that your mechanical
-switch is in place, and a 4-digit code that is shown to you. The rocket must stand within 20° of vertical.
+switch is in place, and a 4-digit code that is shown to you. The rocket must stand within 20° of vertical, nose up.
 
 Listen: one beep every 2 seconds means armed as a logger. **Three fast beeps mean that the pyros are armed.**
 

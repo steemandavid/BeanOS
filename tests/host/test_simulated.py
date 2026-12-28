@@ -25,7 +25,7 @@ def fly(p, tilt=5., sink=6.):
 
 def run(p, seed=1, tilt=5., axis=1, sign=1, port=.02, drift=0., pad=20, fault=lambda t, tap, st, x: None, roll=0., sink=6., F=None):
     """fault changes x = dict(p, a, g, flags) in place"""
-    r = random.Random(seed); tr, tap = fly(p, tilt, sink); F = F or Flight(axis, imu_stuck=50); T0 = pad
+    r = random.Random(seed); tr, tap = fly(p, tilt, sink); F = F or Flight(axis, imu_stuck=50, sign=sign); T0 = pad
     o1, o2 = (axis+1) % 3, (axis+2) % 3; off = r.gauss(0, .2); gb = [r.gauss(0, .01) for _ in range(3)]; th0 = math.radians(tilt); lag = 0.; phi = 0.
     def sample(h, f, side, rate, M, w):
         nonlocal lag, phi
@@ -59,6 +59,21 @@ class Nominal(unittest.TestCase):
         for axis in range(3):
             for sign in (1, -1):
                 F = run(ROCKETS["H"], 3, 10, axis, sign); s.assertLess(abs(F.at(DESCENT)[0]-F.tap), .5, (axis, sign, F.events)); s.assertLess(F.get()["tilt"], 180)
+    def test_fixed_mounting(s):                                          # FL-15, B40: LEDs up is +x, and nothing on the pad changes that
+        s.assertEqual(build().shim_default_mounting(), 1)
+        for axis in range(3):
+            for sign in (1, -1):
+                F = Flight(axis, sign=sign)
+                for deg in (0, 10, 30, 90, 135, 180):
+                    a = [0.]*3; a[axis] = sign*G*math.cos(math.radians(deg)); a[(axis+1) % 3] = G*math.sin(math.radians(deg))
+                    s.assertAlmostEqual(F.pad_tilt(a), deg, delta=.1)
+                    for i in range(500): F.step(i*DT+deg*10, press(0)+(i % 2), a)
+                    s.assertAlmostEqual(F.get()["tilt"], deg, delta=.1)
+    def test_logger_upside_down(s):                                      # only a warning for a logger: the barometer still finds the flight
+        for n, p in ROCKETS.items():
+            F = run(p, 3, 5, sign=-1, sink=20. if n == "K" else 6., F=Flight(1, imu_stuck=50)); m = (n, F.events, F.tap)
+            s.assertEqual([e[3] for e in F.events if e[1] == STATE], [ARMED, LAUNCH, ASCENT, DESCENT, LANDED], m)
+            s.assertEqual(F.get()["unusable"], 1, m); s.assertTrue(-.5 < F.at(DESCENT)[0]-F.tap < 1.5, m)
     def test_tilt_is_tracked(s):
         for roll in (0., 20.):
             seen = []

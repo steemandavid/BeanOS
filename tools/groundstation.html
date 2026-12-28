@@ -1138,7 +1138,7 @@ function goList(x) {
   else if (!st.ready) add('craft', 'Craft ready', 'no', st.problems || 'The craft is not ready.');
   else add('craft', 'Craft ready', st.problems ? 'warn' : 'ok', st.problems || 'Ready to arm.');
   if (!st || x.tilt === null) add('tilt', 'Upright', 'no', st ? 'The tilt is not known yet.' : unknown);
-  else add('tilt', 'Upright', x.tilt < 20 ? 'ok' : 'no', `${Math.round(x.tilt)}° from vertical, ${x.tilt < 20 ? 'less' : 'must be less'} than 20°.`);
+  else add('tilt', 'Upright', x.tilt < 20 ? 'ok' : 'no', `${Math.round(x.tilt)}° from vertical, ${x.tilt < 20 ? 'less than 20°.' : 'must be less than 20°, with the LEDs up.'}`);
   if (!st || !(st.battery_mv > 0)) add('battery', 'Battery', 'no', st ? 'The voltage is not known yet.' : unknown);
   else if (st.usb_powered) add('battery', 'Battery', 'no', 'On USB power the battery cannot be measured. Unplug USB.');
   else add('battery', 'Battery', st.battery_mv >= 3500 ? 'ok' : 'no', (st.battery_mv / 1000).toFixed(2) + ' V' + (st.battery_mv >= 3500 ? '.' : ', must be 3.5 V or more.'));
@@ -1174,8 +1174,7 @@ const sameClock = (uptimeMs, statusAge, tbootMs, frameAge) => Math.abs((uptimeMs
 
 // Exported for the node test only; the page itself uses the functions above directly.
 /* ---- the orientation of the craft, from the values over WiFi. The world: x to the right, y away from the viewer, z up.
-   The rocket is along the x axis of the sensor (long_axis in flight_logic.c), and which end is the nose follows from how it
-   stands (FL-15). Gravity gives what is up; the gyro gives the turn around it, so that drifts: there is no compass. */
+   The x axis of the sensor points to the nose (flight_logic_default_config()), however the craft stands (FL-15). Gravity gives what is up; the gyro gives the turn around it, so that drifts: there is no compass. */
 
 const qmul = (a, b) => [a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
                         a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]];
@@ -1191,7 +1190,7 @@ function qlevel(v, part) {
   return qturn(axis, Math.acos(c) * part);
 }
 
-const newAttitude = () => ({ q: null, sign: 1, ms: null }); // q: from the sensor to the world
+const newAttitude = () => ({ q: null, ms: null }); // q: from the sensor to the world
 // s: {ms, accel (m/s², up is positive at rest), gyro (rad/s)}
 function attitudeAdd(at, s) {
   if (![s.ms, ...s.accel, ...s.gyro].every(Number.isFinite)) return;
@@ -1199,11 +1198,10 @@ function attitudeAdd(at, s) {
   const dt = at.ms === null ? 0 : (s.ms - at.ms) / 1000;
   if (dt < 0 || dt > 2) at.q = null; // the craft restarted, or a hole
   at.ms = s.ms;
-  if (still && up[0] * at.sign < -0.5) at.sign = -at.sign;
   if (!at.q) {
     if (!still) return;
     at.q = qlevel(up, 1);
-    const nose = qrot(at.q, [at.sign, 0, 0]); // a rocket that lies down starts with the nose to the right
+    const nose = qrot(at.q, [1, 0, 0]); // a rocket that lies down starts with the nose to the right
     if (Math.hypot(nose[0], nose[1]) > 0.2) at.q = qmul(qturn([0, 0, 1], -Math.atan2(nose[1], nose[0])), at.q);
     return;
   }
@@ -1214,7 +1212,7 @@ function attitudeAdd(at, s) {
   at.q = at.q.map((c) => c / n);
 }
 // Two directions in the world: where the nose points, and where the marked fin points
-const attitudePose = (at) => (at.q ? { nose: qrot(at.q, [at.sign, 0, 0]), side: qrot(at.q, [0, 1, 0]) } : null);
+const attitudePose = (at) => (at.q ? { nose: qrot(at.q, [1, 0, 0]), side: qrot(at.q, [0, 1, 0]) } : null);
 // The same from the orientation in a frame: the nose is the z axis of the rocket
 const turnPose = (q) => ({ nose: qrot(q, [0, 0, 1]), side: qrot(q, [1, 0, 0]) });
 // With only the tilt (a version 1 frame): drawn leaning to the right

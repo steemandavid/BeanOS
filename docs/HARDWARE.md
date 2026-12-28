@@ -75,7 +75,7 @@ Our unit now has the PCB antenna: its worst direction was better than that of th
 
 ## Mounting
 
-- **The long side lies along the rocket.** Either end may point up. The pull of the motor must be along that axis.
+- **The LEDs point to the nose, the USB and battery connectors to the tail**, with the long side along the rocket. This is fixed: with the nose down the device reads 180° from vertical and refuses to arm pyros. A logger only warns.
 - Two holes of about 2.1 mm (M2), 10 mm apart on the center line. There is bare metal around them: use nylon screws.
 - The opening of the barometer is on the side with the chips, close to USB. Keep it free, and away from ejection gas.
 - Give the electronics bay vent holes. Without them the measured height is wrong.

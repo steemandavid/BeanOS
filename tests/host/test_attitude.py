@@ -77,7 +77,7 @@ class Calculated(unittest.TestCase):
             want = [true[0] * math.cos(turned) + true[1] * math.sin(turned), -true[0] * math.sin(turned) + true[1] * math.cos(turned)]
             s.assertAlmostEqual(side[0], want[0], delta=.02, msg=w); s.assertAlmostEqual(side[1], want[1], delta=.02, msg=w)
 
-    def test_every_mounting(s):                                              # FL-15: any axis, both ways up
+    def test_every_mounting(s):                                              # any axis, either end to the nose
         for axis in range(3):
             for sign in (1, -1):
                 c = Craft(axis, sign); up = [0, 0, 0]; up[axis] = G * sign
@@ -126,14 +126,13 @@ class RealFlights(unittest.TestCase):
         real, made = test_flights.Flight, []
         s.addCleanup(setattr, test_flights, "Flight", real)
         class Both(flightlib.Flight):
-            def __init__(f, axis, *a):
-                super().__init__(axis, *a); f.a = Attitude(); L.attitude_init(f.a, 1e6); f.axis = axis; f.off = f.top = 0.; f.seen = f.after = 0; made.append(f)
+            def __init__(f, axis, *a, sign=1):
+                super().__init__(axis, *a, sign=sign); f.sign = sign; f.a = Attitude(); L.attitude_init(f.a, 1e6); f.axis = axis; f.off = f.top = 0.; f.seen = f.after = 0; made.append(f)
             def step(f, t, p, a, g=(0, 0, 0), flags=flightlib.ALL):
                 e = super().step(t, p, a, g, flags); st = int(f.get()["state"])
                 L.attitude_step(f.a, round((t + 100) * 1e6), vec(a), vec(g), vec((0, 0, 0)), st <= 1 or st == 7)
-                q = (ctypes.c_float * 4)(); sign = getattr(f, "sign", 1.)
-                if st == 0: f.sign = sign = 1. if a[f.axis] >= 0 else -1.          # standing still, as finish_pad_block()
-                if L.attitude_rocket(f.a, f.axis, sign, q):
+                q = (ctypes.c_float * 4)()
+                if L.attitude_rocket(f.a, f.axis, f.sign, q):
                     if st in (2, 3): f.off = max(f.off, abs(L.attitude_tilt_deg(q) - f.get()["tilt"])); f.seen += 1
                     f.after += st in (4, 5, 6)
                 return e

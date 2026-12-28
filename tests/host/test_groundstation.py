@@ -1498,7 +1498,7 @@ class Attitude(unittest.TestCase):
     def test_mounted_upside_down_lying_and_restart(s):
         down = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
         samples, _ = s.turn(down, (0, 0, 0), 1)
-        s.assertGreater(s.jobs([samples])[0][-1]["nose"][2], .999)            # FL-15: the end that is up is the nose
+        s.assertLess(s.jobs([samples])[0][-1]["nose"][2], -.999)              # FL-15: the nose is fixed, so it points down
         flat, _ = s.turn([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], (0, 0, 0), 1)
         s.assertGreater(s.jobs([flat])[0][0]["nose"][0], .999)                # lying down: to the right
         later, _ = s.turn(s.UP, (0, 0, 0), 1)
@@ -1653,7 +1653,7 @@ class Rules(unittest.TestCase):
         import flightlib, test_flights
         frames = []
         class Recorder(flightlib.Flight):
-            def __init__(f, *a): super().__init__(*a); f.n = 0
+            def __init__(f, *a, **k): super().__init__(*a, **k); f.n = 0
             def step(f, t, p, a, g=(0, 0, 0), flags=flightlib.ALL):
                 e = super().step(t, p, a, g, flags); f.n += 1
                 if f.n % 20 == 0:

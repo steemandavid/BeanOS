@@ -652,6 +652,12 @@ int main(int argc, char **argv)
             bean_flight_status_t s;
             bean_flight_get_status(&s);
             printf("0 refused %d %d\n", (int)s.state, (int)bean_pyro_state());
+            char why[512] = "";
+            if (err == ESP_FAIL)
+            { // as the answer of POST /api/arm
+                bean_flight_problem_text(bean_flight_refused_for(), why, sizeof(why));
+            }
+            printf("0 why %s\n", why);
             return 0;
         }
         advance((uint64_t)(setting("PAD", 5) * 1e6));

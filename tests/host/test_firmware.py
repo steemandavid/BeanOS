@@ -86,6 +86,13 @@ class SafetyRules(unittest.TestCase):                                     # m5 o
     def test_the_landing_disarms(s):                                       # SAF-05: also a parachute that never fired
         f = Flight(act(p0="drogue", p2=("altitude_up", 900)), end=80); at = f.reached(LANDED); s.assertIsNotNone(at); s.assertEqual([c for _, c in f.fires()], [0])
         f = Flight(act(p2=("altitude_up", 900)), end=60); s.assertIsNotNone(f.reached(LANDED)); s.assertEqual([p for _, p in f.pyros], [1, 0]); s.assertAlmostEqual(f.pyros[1][0], f.reached(LANDED), delta=.05)
+    def test_nose_down_is_never_upright(s):                                # FL-15, B40: seen by David on 2026-12-28, it armed upside down
+        for tilt in (90, 165, 180): s.assertEqual(Flight(DUAL, HIGH, stay=1, end=2, tilt=tilt).refused, Flight(DUAL, HIGH, stay=1, end=2, tilt=30).refused, tilt); s.assertTrue(Flight(DUAL, HIGH, stay=1, end=2, tilt=tilt).refused, tilt)
+        f = Flight(DUAL, {**HIGH, "auto_arm_on_boot": True, "auto_arm_pyros": True}, auto=1, stay=1, pad=0, end=60, tilt=180); s.assertEqual([p for _, p in f.pyros if p == 1], [])
+    def test_a_refusal_gives_the_reason(s):                                # the answer of POST /api/arm was empty for the tilt
+        for why, text in (({"tilt": 25}, "20 degrees"), ({"tilt": 180}, "LEDs must point up"), ({"battery": 3450}, "battery"), ({"review": 1}, "settings"), ({"free_kb": 100}, "150 kB")):
+            f = Flight(DUAL, HIGH, stay=1, end=2, **why); s.assertIn(text, f.why, why); s.assertNotIn(";", f.why, why)
+        f = Flight(DUAL, HIGH, stay=1, end=2, tilt=25, battery=3450); s.assertIn("battery", f.why); s.assertIn("20 degrees", f.why)
     def test_laid_down_it_disarms_itself(s):                               # SAF-10
         f = Flight(DUAL, HIGH, stay=1, lay_at=3, end=20); s.assertAlmostEqual(f.reached(PRELAUNCH), 9.5, delta=1.5); s.assertEqual(f.pyros[-1][1], 0)
         s.assertIsNone(Flight(DUAL, HIGH, stay=1, end=20).reached(PRELAUNCH))
