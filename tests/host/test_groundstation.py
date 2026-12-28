@@ -644,7 +644,7 @@ class PageAndCraft(unittest.TestCase):
         s.assertTrue(s.p.locator("#page-arm").is_visible())
         s.p.wait_for_timeout(max(0, fs[up + 9].tboot_ms - s.boot()))          # in real time: a clock that jumps is another craft
         s.dev.state, s.dev.silent = "ASCENT", True                         # ARM-05: WiFi goes off in flight
-        s.p.wait_for_timeout(300)                                            # an answer that was on its way still says ARMED
+        s.p.wait_for_function("statusAge() > 1")                             # an answer that was on its way still says ARMED
         s.feed(fs[up:up + 10])
         s.p.wait_for_selector("#page-flight", state="visible")               # one jump
         s.p.wait_for_function("document.querySelector('#verdict-word').textContent === '✓ NOMINAL'")
@@ -897,7 +897,10 @@ class PageAndCraft(unittest.TestCase):
         s.p.check("[aria-label='select flight_002.bin']")
         s.p.click("#logs-get")
         s.p.wait_for_function("(document.querySelector('#logs-body').textContent.match(/✓ downloaded/g) || []).length === 2")  # a CSV is not the original
-        s.p.wait_for_timeout(300)
+        for _ in range(50):                                                  # the browser reports a download a little later
+            if len(got) >= 2:
+                break
+            s.p.wait_for_timeout(200)
         s.assertEqual(sorted(got), [("flight_001.bin", 200000), ("flight_002.bin", 200000)])
         s.p.check("[aria-label='select flight_003.bin']")
         s.p.click("#logs-delete")
