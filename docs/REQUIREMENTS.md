@@ -107,6 +107,8 @@ reference such as "FSD 13.2" is a chapter of it. This page tells in short what t
 | B43 | The main from 15 m, with a warning below 40 m |
 | B44 | Lights and buzzer can be off. The battery warnings and the sounds after landing stay on |
 | B45, B46 | Tones after saving and sounds in the ground station; without a folder a recording goes to Downloads |
+| B47 | The craft and the ground station play the same sounds at the same moment |
+| B48 | A flight number is never used again |
 
 ## Open questions: O
 

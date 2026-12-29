@@ -77,4 +77,23 @@ class Log(unittest.TestCase):
         L.log_reset(180); s.assertEqual([imu(k, [0]*6) for k in range(13)], [1]*10+[0]*3); s.assertEqual(L.log_lost(), 3); s.assertEqual(len(list(flightlog.records(get(), 0))), 10)
     def test_old_reader_gets_nothing(s): L.log_reset(1000); imu(1, [0]*6); s.assertEqual(get(stale=1), b""); s.assertEqual(len(get()), 18)
 
+class Numbers(unittest.TestCase):                                            # B48: a flight number is never used again
+    @classmethod
+    def setUpClass(c):
+        from firmwarelib import C, HERE
+        c.exe = os.path.join(tempfile.mkdtemp(), "recorder"); inc = [os.path.join(HERE, "firmware", "stub")] + [os.path.join(C, i, "include") for i in ("bean_flight", "bean_storage")] + [os.path.join(C, "bean_flight")]
+        subprocess.check_call(["gcc", "-std=gnu11", "-O1", "-ffunction-sections", "-Wl,--gc-sections", "-w", *("-I" + i for i in inc), os.path.join(HERE, "firmware", "recorder.c"), os.path.join(C, "bean_flight", "flight_log.c"), "-lm", "-o", c.exe])
+    def setUp(s): s.dir = tempfile.mkdtemp(); s.kept = os.path.join(tempfile.mkdtemp(), "nvs")
+    def next(s): return int(subprocess.run([s.exe, s.dir, s.kept], capture_output=True, text=True, check=True).stdout)
+    def put(s, name, text=""):
+        with open(os.path.join(s.dir, name), "w") as f: f.write(text)
+    def test_counts_on_after_everything_is_deleted(s):
+        s.assertEqual(s.next(), 1); s.put("flight_001.bin"); s.assertEqual(s.next(), 2); s.put("flight_002.bin"); s.assertEqual(s.next(), 3)
+        for n in os.listdir(s.dir): os.remove(os.path.join(s.dir, n))
+        s.assertEqual(s.next(), 3); s.put("FLIGHT_003.TMP"); s.assertEqual(s.next(), 4); s.put("flight_1204.bin"); s.assertEqual(s.next(), 1205)
+    def test_first_time_the_deleted_flights_are_found_in_the_events(s):
+        s.put("flight_001.bin"); s.put("events.old", "3.1 flight_009.bin complete, 0 records lost\n"); s.put("events.txt", "12.0 flight_007.bin complete, 0 records lost\n1.0 ready\n"); s.assertEqual(s.next(), 10)
+    def test_a_file_with_a_higher_number_counts(s):                          # the kept number was erased
+        s.put("flight_004.bin"); s.assertEqual(s.next(), 5); os.remove(s.kept); s.assertEqual(s.next(), 5)
+
 if __name__ == "__main__": unittest.main()

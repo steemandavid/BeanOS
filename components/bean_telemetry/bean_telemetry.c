@@ -415,7 +415,7 @@ static void tick(void)
 
     tel_frame_t f = { 0 };
     f.seq         = tel.seq;
-    f.tboot_ms    = (uint32_t)esp_log_timestamp();
+    f.tboot_ms    = (uint32_t)(esp_timer_get_time() / 1000);
     f.state       = state;
     f.flags       = flags;
     int mv        = bean_battery_get_voltage_mv();
@@ -433,8 +433,9 @@ static void tick(void)
         if (state >= FLIGHT_STATE_DESCENT)
             f.tilt_deg = (uint8_t)clamp_u16(attitude_tilt_deg(st.attitude));
     }
-    f.channels = ch;
-    f.events   = tel.latch;
+    f.channels         = ch;
+    bean_sound_t sound = bean_flight_sound();
+    f.events           = tel.latch | tel_sound(sound.id, sound.at_ms, f.tboot_ms);
 
     // Send window: frames flow while the window is open. A disarm closes it after a few more frames: nothing repeats
     // the DISARMED event later, and one frame can get lost. Then nothing goes out until the next arm.

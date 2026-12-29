@@ -11,9 +11,15 @@ As of 2026-12-29.
 | Impact | after 4.6 s | after 5.4 s |
 | Log on the craft | complete, 0 records lost | complete, 0 records lost |
 
-Both came down without an open parachute: the 4 s delay of the motor was too long for this weight. The craft and the radio recording survived. Both flights are now in the PC tests.
+Both came down without an open parachute: the 4 s delay of the motor was too long for this weight. What the logs show:
 
-**After that**, on the PC and the bench: control over the radio (720 of 720 questions answered on the desk, replayed commands refused, a whole simulated flight with only the radio), automatic recording, the settings in the log, and on 2026-12-29 the main from 15 m (fired at 12.0 m in a simulated flight), lights and buzzer that can be switched off, and sounds in the ground station.
+- **Flight 1** hit the ground at about 21 m/s before the ejection charge fired. The nose pointed 31° from straight down.
+- **Flight 2**: the ejection charge fired at 4.65 s, 3.7 s after burnout, at about 16 m. The pressure in the rocket rose by 8 hPa for 0.1 s, which looks like a drop of 66 m. No parachute slowed it down in the 0.7 s that were left: impact at 5.36 s, about 22 m/s, nose 15° from straight down.
+- In both the drogue output came within 0.25 s of the highest point, 2 s before the impact.
+
+ The craft and the radio recording survived. Both flights are now in the PC tests.
+
+**After that**, on the PC and the bench: control over the radio (720 of 720 questions answered on the desk, replayed commands refused, a whole simulated flight with only the radio), automatic recording, the settings in the log, and on 2026-12-29 the main from 15 m (fired at 12.0 m in a simulated flight), lights and buzzer that can be switched off, and sounds in the ground station. The sounds of the craft and the page start at the same moment (measured over WiFi: within 1 ms of the announced time, without the delay of the air and the loudspeaker), and flight numbers go on after the files are deleted (the next one on this craft is 008).
 
 <details><summary>Earlier: the review of 2026-12-27</summary>
 

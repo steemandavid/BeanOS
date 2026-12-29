@@ -106,7 +106,8 @@ class CoreNode(unittest.TestCase):
             self.assertEqual(d["accel_dm_s2"], f.accel_dm_s2)
             self.assertEqual(d["tilt_deg"], f.tilt_deg)
             self.assertEqual(d["channels"], f.channels)
-            self.assertEqual(d["events"], f.events)
+            self.assertEqual(d["events"], f.events & 0xFF)                             # the other 8 bits: the next sound (B47)
+            self.assertEqual(d["sound"] is None, f.events >> 12 == 0)
 
     def test_any_corruption_is_rejected(self):                                                 # TEL-08
         raw = telib.build_frame(telib.Frame(seq=0x0102, tboot_ms=0x03040506, state=4, flags=0x01, batt_mv=4000,
@@ -393,7 +394,61 @@ class PagePlaywright(unittest.TestCase):
         for to in (3, at(gslib.ASCENT) + 1, at(gslib.DROGUE) + 1, at(gslib.MAIN) + 1, len(fs)):
             s.feed(fs[s.p.evaluate("live.store.length") - 1:to])
             s.p.wait_for_timeout(350)
-        s.assertEqual(s.p.evaluate("heard"), ["armed", "launch", "apogee", "chute", "chute", "landed"])
+        s.assertEqual(s.p.evaluate("heard"), ["armedPyro", "launch", "apogee", "chute", "chute", "search"])      # older firmware announces nothing
+
+    def test_the_tunes_are_those_of_the_craft(s):                           # B47
+        import firmwarelib as fw
+        s.p.goto("file://" + PAGE)
+        starts = lambda tune: [(sum(ms for _, ms in tune[:i]), f) for i, (f, _) in enumerate(tune) if f]
+        names, tunes, height = s.p.evaluate("[CRAFT_SOUNDS, TUNES, heightTune(102)]")
+        flown = (fw.ARMED, (fw.LAUNCH, 5000, 0), (fw.ASCENT, 5900, 0), (fw.DROGUE, 9000, 0), (fw.DROGUE, 9100, 1), (fw.LANDED, 15000, 0))
+        checked = set()
+        for a, kw in ((flown, {}), ((fw.ARMED,), dict(pyros=True)), ((fw.PRELAUNCH,), dict(saved=True, battery=1, fault=True)), ((fw.ARMED, (fw.PRELAUNCH, 5000, 0)), {})):
+            heard, said = fw.sounds(*a, **kw)
+            for i, (_, k, at) in enumerate(said[:-1]):
+                if not k or said[i + 1][0] < at:
+                    continue
+                want = starts(height if names[k] == "height" else tunes[names[k]])
+                s.assertEqual([(t - at, f) for t, f in heard if at <= t < said[i + 1][0]], want, names[k])
+                checked.add(names[k])
+        s.assertEqual(checked, set(names[1:]) - {"critical"})
+
+    def test_the_sound_in_a_frame(s):                                       # B47: 8 bits, for every distance
+        s.p.goto("file://" + PAGE)
+        cases = [(k, at, now) for k in (1, 5, 12) for at in range(100000, 104250, 250) for now in range(at - 3200, at + 1300, 90)]
+        want = [[k, at] if -1000 <= at - now <= 2750 else None for k, at, now in cases]
+        got = s.p.evaluate("(l) => l.map(([b, t]) => { const x = soundInFrame(b, t); return x && [x.id, x.at]; })", [(telib.sound(*c) >> 8, c[2]) for c in cases])
+        s.assertEqual(got, want)
+        s.assertEqual(telib.sound(0, 1000, 1000), 0)
+        f = telib.Frame(seq=1, tboot_ms=50000, state=1, flags=1, batt_mv=4000, events=telib.sound(2, 50500, 50000) | 3)
+        s.assertEqual(s.p.evaluate("(h) => { const f = decodeFrame(Uint8Array.from(h)); return [f.events, f.sound]; }", list(telib.build_frame(f))), [3, {"id": 2, "at": 50500}])
+
+    def test_the_sounds_come_at_the_moment_of_the_craft(s):                 # B47: a radio with a delay that changes, and lost frames
+        s.p.goto("file://" + PAGE)
+        s.p.mouse.click(5, 5)
+        got = s.p.evaluate("""async () => {
+          const zero = performance.now() - 100000, clock = () => performance.now() - zero, heard = [], late = (ms) => new Promise((r) => setTimeout(r, ms));
+          sound = (tune, when) => { heard.push([CRAFT_SOUNDS.findIndex((n) => TUNES[n] === tune), clock() + (when - audio.currentTime + (audio.outputLatency || 0)) * 1000]); return []; };
+          const plan = [[1, 100500], [1, 102500], [8, 103750], [9, 105250]];
+          for (let i = 0; clock() < 105800; i++) {
+            const now = clock(), x = plan.find(([, at]) => at > now - 300), sent = { id: x ? x[0] : 0, at: x ? x[1] : 0 };
+            if (i % 4 !== 2) setTimeout(() => hearCraft(sent.id ? sent : null, Math.floor(now), 'ARMED', 'frame'), 5 + (i * 37) % 60);
+            await late(200);
+          }
+          return heard; }""")
+        s.assertEqual([k for k, _ in got], [1, 1, 8, 9])
+        for (_, t), at in zip(got, (100500, 102500, 103750, 105250)):
+            s.assertLess(abs(t - at), 60, got)
+
+    def test_the_tilt_of_a_craft_log_goes_on_after_the_highest_point(s):    # TEL-22
+        import test_skybean_flights as real
+        s.p.goto("file://" + PAGE)
+        for n, rest in ((1, 148.6), (2, 165.2)):                             # from gravity, after the impact: with the nose down in the grass
+            fs = s.p.evaluate("(t) => readCraftLog(Uint8Array.from(atob(t), (c) => c.charCodeAt(0))).frames.map((f) => [f.state, f.tilt_deg, f.tilt_known, Math.acos(qrot(f.turn, [0, 0, 1])[2]) * 180 / Math.PI])", base64.b64encode(real.load(f"flight{n}")).decode())
+            s.assertTrue(all(f[2] for f in fs))
+            s.assertLess(max(abs(f[1] - f[3]) for f in fs if f[0] in (2, 3)), 5)          # as the craft calculated it itself
+            s.assertGreater(len({f[1] for f in fs if f[0] == 5}), 20)
+            s.assertLess(max(abs(f[1] - rest) for f in fs[-300:]), 3)
 
     def test_the_sound_can_be_off(s):
         s.p.goto("file://" + PAGE)
@@ -599,6 +654,18 @@ class PageAndCraft(unittest.TestCase):
         s.p.wait_for_selector("#cfg-form:not(.hidden)", state="attached")
         s.p.wait_for_function("document.querySelector('#conn-state').textContent === 'connected'")
         s.p.click("#conn-close")
+
+    def test_the_sound_over_wifi(s):                                        # B47
+        s.connect()
+        s.p.mouse.click(5, 5)
+        s.p.evaluate("window.heard = []; sound = (tune) => { heard.push(JSON.stringify(tune)); return []; }; 0")
+        s.dev.sensors["snd"] = [4, int((time.time() - s.dev.boot) * 1000) // 250 * 250 + 1000]
+        s.p.wait_for_timeout(2000)
+        s.assertEqual(s.p.evaluate("heard.map((x) => x === JSON.stringify(TUNES.low))"), [True])
+        s.p.evaluate("$('sound-on').checked = false")
+        s.dev.sensors["snd"] = [4, int((time.time() - s.dev.boot) * 1000) // 250 * 250 + 1000]
+        s.p.wait_for_timeout(1500)
+        s.assertEqual(s.p.evaluate("heard.length"), 1)
 
     def main(s, label):
         """The large button, when it says this"""

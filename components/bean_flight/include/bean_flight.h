@@ -73,6 +73,33 @@ bool bean_flight_web_origin_allowed(const char *origin, const char *host);
 // Session: true when the presented token matches the stored one and the session is not expired.
 bool bean_flight_web_session_valid(const char *stored, const char *presented, int64_t now_ms, int64_t expiry_ms);
 
+// B47: the sounds of the buzzer. The numbers go over the radio (4 bits) and are in groundstation.html
+typedef enum
+{
+    SOUND_NONE,
+    SOUND_ARMED,
+    SOUND_ARMED_PYRO,
+    SOUND_FAULT,
+    SOUND_LOW,
+    SOUND_CRITICAL,
+    SOUND_SAVED,
+    SOUND_DISARMED,
+    SOUND_LAUNCH,
+    SOUND_APOGEE,
+    SOUND_CHUTE,
+    SOUND_HEIGHT,
+    SOUND_SEARCH,
+    SOUND_COUNT
+} sound_id_t;
+
+typedef struct
+{
+    sound_id_t id;
+    uint32_t at_ms; // since the start of the device, a multiple of 250
+} bean_sound_t;
+
+bean_sound_t bean_flight_sound(void); // the next sound, or the one that plays now
+
 void bean_flight_beep_saved(void); // a few tones going up: the settings are saved. Returns at once
 void bean_flight_get_status(bean_flight_status_t *status);
 bool bean_flight_in_flight(flight_state_t state); // flight confirmed and not landed

@@ -82,6 +82,10 @@ extern "C"
     // flight got that far: after a landing without a pulse the charge is still live
     uint16_t tel_events(const tel_moment_t *m);
 
+    // B47: the next sound of the buzzer for bits 8 to 15 of the events: its number (4 bits) and its start in steps of 0.25 s
+    // (4 bits, so it repeats every 4 s). 0 when nothing starts between 1 s ago and 2.75 s from now
+    uint16_t tel_sound(uint8_t id, uint32_t at_ms, uint32_t now_ms);
+
     // One frame as the encoder takes it. Every field maps 1:1 onto the FSD 13.2 table;
     // the wrapper fills it from the flight status, the battery and the act layers.
     typedef struct
@@ -96,7 +100,7 @@ extern "C"
         uint16_t accel_dm_s2; // magnitude of the acceleration in dm/s²
         uint8_t tilt_deg; // degrees from vertical
         uint8_t channels; // TEL_CH_* bits
-        uint16_t events; // TEL_EVENT_* bits
+        uint16_t events; // TEL_EVENT_* bits and tel_sound()
         int16_t turn[3]; // orientation of the rocket, from tel_pack_turn()
     } tel_frame_t;
 

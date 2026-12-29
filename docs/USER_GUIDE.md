@@ -104,6 +104,8 @@ still armed, or has disarmed itself when you laid it down.
 | Ground station | Tab *Logs*: several files at once |
 | USB stick | Copy `flight_001.bin`, then `python3 tools/flightlog.py flight_001.bin` makes the CSV, and `flight_001.settings.json` with the settings of that flight |
 
+Every flight gets a new number, also after you delete all flights. `events.txt` shows the number of the next one after each arming.
+
 The memory holds about 14 flights of a small model rocket or 4 of a large rocket with two parachutes. Nothing is deleted by itself.
 
 ## Lights and sounds
@@ -115,8 +117,9 @@ The memory holds about 14 flights of a small model rocket or 4 of a large rocket
 | Blue | none | Waiting, not armed |
 | Yellow, blinking slowly | 1 beep every 2 s | Armed as a logger |
 | Red and yellow in turn | 3 fast beeps every 2 s | **Armed with pyros** |
-| Orange | none | In flight |
+| Orange | A short tune at the launch, the highest point and each parachute | In flight |
 | White flashes | Height, then a search signal | Landed |
+| | Two falling tones | Disarmed |
 | Red | Low tone every 5 s | A fault, or arming was refused. The page says why |
 
 **Light 2** shows the battery: green is good, yellow is below 3.5 V, red is below 3.3 V. Both limits are settings.

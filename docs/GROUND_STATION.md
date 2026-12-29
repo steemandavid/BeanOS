@@ -79,9 +79,9 @@ The verdict is the worst rule that applies:
 
 The verdict informs you. It never sends anything to the craft.
 
-The 3D rocket turns with the craft. Move the mouse over a chart and it shows the orientation at that moment. For a flight opened from the craft's own log only the tilt is known, not to which side. There is no compass, so the direction it points to can drift. After a gap in the measurements the orientation is unknown until landing.
+The 3D rocket turns with the craft. Move the mouse over a chart and it shows the orientation at that moment. For a flight opened from the craft's own log the page calculates it from the gyro, also after the highest point. There is no compass, so the direction it points to can drift. After a gap in the measurements the orientation is unknown until landing.
 
-**Sounds**: the laptop beeps at arming, disarming, launch, highest point, each parachute, landing, a PROBLEM, and when the radio is lost and comes back. Where the craft has a tune for it, the laptop uses the same one. Switch it off or test it on the tab *Configuration*, under *Maintenance*. A browser gives no sound before your first click in the page.
+**Sounds**: the laptop plays the same sounds as the craft, at the same moment: armed, disarmed, launch, highest point, each parachute, the height and the search signal after landing, a fault, a low battery and saved settings. The craft announces each sound about half a second before it starts. At 1 radio packet per second an announcement can come too late: then the laptop plays an event a little later. Only the laptop has sounds for a PROBLEM and for a radio that is lost or comes back. The buzzer setting of the craft does not silence the laptop: each has its own switch. Switch the laptop off or test it on the tab *Configuration*, under *Maintenance*. A browser gives no sound before your first click in the page.
 
 **Last packet**: the craft sends flight data only from arming to disarming. Outside that time the page shows the age of the last answer over the radio, and NOT ARMED instead of NO DATA.
 

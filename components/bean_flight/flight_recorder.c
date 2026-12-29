@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "storage_log.h"
 
 #define RING_SIZE      (64 * 1024) // 7.8 s at full speed
@@ -184,22 +185,80 @@ static void set_active(const char *name)
     taskEXIT_CRITICAL(&lock);
 }
 
+// B48: a number is never used again, also when all files are deleted. The highest one is kept outside the file system
+static int kept_number(void)
+{
+    nvs_handle_t h;
+    int32_t number = 0;
+    if (nvs_open("recorder", NVS_READONLY, &h) == ESP_OK)
+    {
+        nvs_get_i32(h, "number", &number);
+        nvs_close(h);
+    }
+    return number;
+}
+
+static void keep_number(int number)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("recorder", NVS_READWRITE, &h);
+    if (err == ESP_OK)
+    {
+        err = nvs_set_i32(h, "number", number);
+        err = err == ESP_OK ? nvs_commit(h) : err;
+        nvs_close(h);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "The flight number is not kept: %s", esp_err_to_name(err));
+    }
+}
+
+// The first time with this firmware: the flights that were deleted before are still in the list of events
+static int number_in_events(const char *path, int highest)
+{
+    char line[NOTE_SIZE];
+    FILE *f = fopen(path, "r");
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL)
+    {
+        highest = flog_highest_number(line, highest);
+    }
+    if (f != NULL)
+    {
+        fclose(f);
+    }
+    return highest;
+}
+
 static int next_number(void)
 {
-    int highest = 0, number;
-    DIR *dir    = opendir(STORAGE_BASE_PATH);
-    if (dir == NULL)
+    static int kept;
+    if (kept == 0)
     {
-        return 1;
+        kept = kept_number();
     }
-    for (struct dirent *e = readdir(dir); e != NULL; e = readdir(dir))
+    int highest = kept;
+    DIR *dir    = opendir(STORAGE_BASE_PATH);
+    for (struct dirent *e = dir != NULL ? readdir(dir) : NULL; e != NULL; e = readdir(dir))
     {
-        if (strncasecmp(e->d_name, "flight_", 7) == 0 && sscanf(e->d_name + 7, "%d", &number) == 1 && number > highest)
+        if (strncasecmp(e->d_name, "flight_", 7) == 0)
         {
-            highest = number;
+            highest = flog_highest_number(e->d_name, highest);
         }
     }
-    closedir(dir);
+    if (dir != NULL)
+    {
+        closedir(dir);
+    }
+    if (kept == 0)
+    {
+        highest = number_in_events(EVENTS_PATH, number_in_events(EVENTS_OLDPATH, highest));
+    }
+    if (highest != kept)
+    {
+        keep_number(highest);
+        kept = highest;
+    }
     return highest + 1;
 }
 
@@ -346,6 +405,7 @@ static bool reserve_file(int *number)
         snprintf(name, sizeof(name), "flight_%03d.tmp", *number);
         if (storage_log_create(&log_file, name, bytes) == ESP_OK)
         {
+            recorder_note("the next log is flight_%03d", *number);
             return true;
         }
         *number = next_number() + tries;

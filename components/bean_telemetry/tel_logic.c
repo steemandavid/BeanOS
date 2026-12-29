@@ -43,6 +43,14 @@ uint16_t tel_crc16(const uint8_t *data, size_t len)
     return crc;
 }
 
+uint16_t tel_sound(uint8_t id, uint32_t at_ms, uint32_t now_ms)
+{
+    int32_t ahead = (int32_t)(at_ms - now_ms);
+    if (id == 0 || id > 15 || ahead < -1000 || ahead > 2750)
+        return 0;
+    return (uint16_t)((id << 4 | (at_ms / 250 & 15)) << 8);
+}
+
 size_t tel_build_frame(const tel_frame_t *in, uint8_t out[TEL_FRAME_LEN])
 {
     uint8_t *p = out;

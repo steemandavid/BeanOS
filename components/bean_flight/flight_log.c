@@ -1,4 +1,5 @@
 #include "flight_log.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -667,4 +668,28 @@ bool flog_csv_finish(flog_csv_t *c)
 {
     flush(c);
     return c->reader.have_header && !c->failed;
+}
+
+int flog_highest_number(const char *text, int highest)
+{
+    static const char start[] = "flight_";
+    for (; *text != '\0'; text++)
+    {
+        size_t n = 0;
+        while (start[n] != '\0' && tolower((unsigned char)text[n]) == start[n])
+        {
+            n++;
+        }
+        if (start[n] != '\0')
+        {
+            continue;
+        }
+        int number = 0, digits = 0;
+        for (; isdigit((unsigned char)text[n]) && digits < 7; n++, digits++)
+        {
+            number = number * 10 + (text[n] - '0');
+        }
+        highest = number > highest ? number : highest;
+    }
+    return highest;
 }

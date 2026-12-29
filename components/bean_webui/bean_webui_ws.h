@@ -3,7 +3,7 @@
 #include "esp_err.h"
 #include "esp_http_server.h"
 
-#define WEBUI_WS_MAX_MESSAGE 320
+#define WEBUI_WS_MAX_MESSAGE 352
 
 esp_err_t bean_webui_ws_register(httpd_handle_t server);
 bool bean_webui_ws_has_clients(void);

@@ -120,6 +120,9 @@ extern "C"
     bool flog_summary_feed(flog_summarizer_t *s, const uint8_t *data, size_t length); // false = not a log
     bool flog_summary_finish(flog_summarizer_t *s, flog_summary_t *result); // false = no launch in this file
 
+    // The highest N of all "flight_N" in a text, at least highest. For the names of files and for events.txt
+    int flog_highest_number(const char *text, int highest);
+
     // Streaming conversion to CSV, one line per IMU record
     typedef bool (*flog_write_t)(const char *text, size_t length, void *arg);
     typedef struct

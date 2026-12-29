@@ -78,6 +78,8 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "ota_confirm_pending": false,
     "telemetry_problem": "",
     "uptime_ms": 123456,
+    "sound": 2,
+    "sound_at_ms": 123750,
     "fw_version": "6686859",
     "idf_version": "v6.0.1",
     "free_heap": 78000
@@ -254,7 +256,7 @@ One JSON text frame per sample tick (default 5 Hz):
 {"t":123456,"p":101325.20,"tc":24.51,
  "ax":0.12,"ay":-0.03,"az":9.81,
  "gx":0.001,"gy":0.002,"gz":0.000,
- "h":0.2,"tilt":1.5,"vbat":4120,"armed":false,"state":"PRELAUNCH"}
+ "h":0.2,"tilt":1.5,"vbat":4120,"armed":false,"state":"PRELAUNCH","snd":[0,0]}
 ```
 
 * `t` (int): milliseconds since boot (same clock as log timestamps and `uptime_ms`).

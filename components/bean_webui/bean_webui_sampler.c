@@ -4,6 +4,7 @@
 #include "bean_battery.h"
 #include "bean_flight.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -34,13 +35,14 @@ static void vtask_webui_sampler(void *pvParameter)
         // The flight task reads the sensors, this task only shows the last values
         bean_flight_status_t s;
         bean_flight_get_status(&s);
-        int len = snprintf(msg,
+        bean_sound_t sound = bean_flight_sound();
+        int len            = snprintf(msg,
                            sizeof(msg),
                            "{\"t\":%lu,\"p\":%.2f,\"tc\":%.2f,"
-                           "\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,"
-                           "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
-                           "\"h\":%.1f,\"tilt\":%.1f,\"vbat\":%d,\"armed\":%s,\"state\":\"%s\"}",
-                           (unsigned long)esp_log_timestamp(),
+                                      "\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,"
+                                      "\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
+                                      "\"h\":%.1f,\"tilt\":%.1f,\"vbat\":%d,\"armed\":%s,\"state\":\"%s\",\"snd\":[%d,%lu]}",
+                           (unsigned long)(esp_timer_get_time() / 1000),
                            s.pressure,
                            s.temperature,
                            s.accel[0],
@@ -53,7 +55,9 @@ static void vtask_webui_sampler(void *pvParameter)
                            s.tilt_deg,
                            bean_battery_get_voltage_mv(),
                            s.state == FLIGHT_STATE_ARMED ? "true" : "false",
-                           flight_logic_state_name(s.state));
+                           flight_logic_state_name(s.state),
+                           sound.id,
+                           (unsigned long)sound.at_ms);
         if (len > 0 && len < sizeof(msg))
             bean_webui_ws_broadcast(msg, len);
     }

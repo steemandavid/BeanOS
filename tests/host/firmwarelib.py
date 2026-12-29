@@ -14,14 +14,19 @@ def build():
     _exe = exe; return exe
 
 _signals = None
-def tones(state, buzzer=True, battery=0, fault=False, pyros=False, saved=False):
-    """The real bean_signals.c for 40 s on a fake clock: the frequency of every tone. battery: 0 normal, 1 low, 2 critical"""
+def tones(*a, **kw): return [f for _, f in sounds(*a, **kw)[0]]
+
+def sounds(state, *steps, buzzer=True, battery=0, fault=False, pyros=False, saved=False):
+    """The real bean_signals.c for 40 s on a fake clock: [(ms, frequency)] of the tones and [(ms, number, start)] of what it announces.
+    battery: 0 normal, 1 low, 2 critical. steps: (state, ms, channels that fire then)"""
     global _signals
     if not _signals:
         exe = os.path.join(tempfile.mkdtemp(), "signals")
         subprocess.check_call(["gcc", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-parameter", "-I" + os.path.join(HERE, "firmware", "stub"), "-I" + (CJ if os.path.exists(os.path.join(CJ, "cJSON.c")) else "/usr/include/cjson"), "-I" + os.path.join(C, "bean_flight"), *("-I" + os.path.join(C, i, "include") for i in "bean_flight bean_pyro bean_act bean_servo bean_context bean_battery bean_beep bean_LED".split()), os.path.join(HERE, "firmware", "signals.c"), "-o", exe])
         _signals = exe
-    return [int(x) for x in subprocess.run([_signals, *(str(int(x)) for x in (state, buzzer, battery, fault, pyros, saved))], capture_output=True, text=True, check=True).stdout.split()]
+    out = subprocess.run([_signals, *(str(int(x)) for x in (buzzer, battery, fault, pyros, saved, state)), *("%d@%d:%d" % x for x in steps)], capture_output=True, text=True, check=True).stdout
+    rows = [l.split() for l in out.splitlines()]
+    return [(int(r[1]), int(r[2])) for r in rows if r[0] == "T"], [tuple(map(int, r[1:])) for r in rows if r[0] == "A"]
 
 def act(**channels):
     """act(p0="drogue", p2=("altitude_down", 65)): a tuple is a free action (trigger, minimum altitude, delay)"""

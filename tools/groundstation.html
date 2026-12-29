@@ -612,6 +612,14 @@ const le16 = (b, i) => b[i] | (b[i + 1] << 8);
 const le32 = (b, i) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
 const i16 = (v) => (v << 16) >> 16;
 
+// B47: the next sound of the craft: its number and its start on the clock of the craft (4 bits, in steps of 0.25 s, between 1 s
+// ago and 2.75 s from now). Null: nothing soon, or older firmware
+function soundInFrame(b, tboot) {
+  if (!(b >> 4)) return null;
+  const first = Math.ceil((tboot - 1000) / 250);
+  return { id: b >> 4, at: (first + (((b & 15) - first) & 15)) * 250 };
+}
+
 // Decode one frame. Null when it is not a valid frame (TEL-08: throw broken
 // frames away without looking further).
 function decodeFrame(bytes) {
@@ -631,7 +639,8 @@ function decodeFrame(bytes) {
     accel_dm_s2: le16(bytes, 15),
     tilt_deg: bytes[17],
     channels: bytes[18],
-    events: le16(bytes, 19)
+    events: bytes[19],
+    sound: soundInFrame(bytes[20], le32(bytes, 3))
   };
 }
 
@@ -1247,7 +1256,7 @@ function readCraftLog(b) {
   const info = { firmware: text(8, 32), mac: [...b.slice(40, 46)].map((x) => x.toString(16).padStart(2, '0').toUpperCase()).join(':'), damaged: 0, dropped: 0 };
   const lsb = d.getFloat32(48, true), ground = d.getFloat32(56, true), launch = d.getUint32(60, true);
   const height = (p) => 44330.8 * (Math.pow(ground / 101325, 0.190263) - Math.pow(p / 101325, 0.190263));
-  const est = [], accel = [], batt = [], events = [], blocks = new Map(), parts = [];
+  const est = [], accel = [], batt = [], events = [], blocks = new Map(), parts = [], imu = [], gyroLsb = d.getFloat32(52, true);
   let of = 0, state = 1, thrust = true, a2 = 0, limited = false, top = [0, 0], apogee = 0;
   for (let i = 80; i < b.length;) {
     const n = LOG_SIZES[b[i]];
@@ -1256,6 +1265,7 @@ function readCraftLog(b) {
     const tick = (d.getUint32(i + 1, true) - launch) | 0, t = tick / 1e4, up = state === 2 || state === 3;
     if (b[i] === 73) {
       let sum = 0, hit = false;
+      imu.push([t, ...[0, 1, 2, 3, 4, 5].map((k) => d.getInt16(i + 5 + 2 * k, true) * (k < 3 ? lsb : gyroLsb)), state]);
       for (let k = 0; k < 3; k++) { const raw = d.getInt16(i + 5 + 2 * k, true); sum += (raw * lsb) ** 2; hit ||= Math.abs(raw) >= 32100; }
       accel.push([t, Math.sqrt(sum)]);
       if (tick >= 0 && thrust) { a2 = Math.max(a2, sum); limited ||= hit; }
@@ -1286,7 +1296,9 @@ function readCraftLog(b) {
     try { settings = JSON.parse(new TextDecoder().decode(Uint8Array.from(all.slice(0, all.findLastIndex((x) => x) + 1)))); } catch (e) {}
   }
   const summary = state < 2 ? null : { max_height_m: top[0], apogee_s: top[1], max_accel_ms2: Math.sqrt(a2), accel_limited: limited, landed: false, ...logLanding(blocks, apogee) };
-  return { frames: logFrames(est, accel, batt, events), info, settings, summary };
+  const frames = logFrames(est, accel, batt, events);
+  logTurns(frames, imu, gyroLsb, d.getInt8(46));
+  return { frames, info, settings, summary };
 }
 
 // The heights in between two estimates are on the line between them; the acceleration is the highest value of each step
@@ -1321,6 +1333,40 @@ function logFrames(est, accel, batt, events) {
       tilt_deg: Math.round(mix('tilt')), channels: fired, events: seen, log_t: t });
   }
   return out;
+}
+
+// The flight logic stops following the tilt at the highest point, so from there the log only repeats the last one. The gyro goes
+// on: with it the whole orientation follows, as attitude.c does for the radio. On the ground gravity corrects it, in flight nothing can.
+// imu: [t, ax, ay, az, gx, gy, gz, phase]. mounting: the long axis + 1, negative when it points down
+function logTurns(frames, imu, gyroLsb, mounting) {
+  const axis = Math.abs(mounting) - 1, sign = mounting < 0 ? -1 : 1, pad = imu.filter(([t]) => t < -0.5), limit = 32100 * gyroLsb;
+  const unit = (k) => [0, 1, 2].map((i) => (i === k ? 1 : 0));
+  if (axis < 0 || axis > 2 || pad.length < 100) { for (const f of frames) if (f.state > S.ASCENT) f.tilt_known = false; return; }
+  const bias = [4, 5, 6].map((k) => pad.reduce((a, x) => a + x[k], 0) / pad.length);
+  // The turn from the rocket (nose = z, x = the axis after the long one) to the sensor
+  const nose = qturn(axis === 2 ? [1, 0, 0] : axis === 0 ? [0, 1, 0] : [-1, 0, 0], axis === 2 ? (sign < 0 ? Math.PI : 0) : sign * Math.PI / 2);
+  const x = qrot(nose, [1, 0, 0]), to = unit((axis + 1) % 3), z = qrot(nose, [0, 0, 1]);
+  const cross = [x[1] * to[2] - x[2] * to[1], x[2] * to[0] - x[0] * to[2], x[0] * to[1] - x[1] * to[0]];
+  const mount = qmul(qturn(z, Math.atan2(cross.reduce((a, c, i) => a + c * z[i], 0), x.reduce((a, c, i) => a + c * to[i], 0))), nose);
+  let q = null, last = null, k = 0;
+  for (const f of frames) {
+    for (; imu[k] && imu[k][0] <= f.log_t + 1e-6; k++) {
+      const [t, ax, ay, az, gx, gy, gz, phase] = imu[k], g = Math.hypot(ax, ay, az), dt = last === null ? 0 : t - last, w = [gx, gy, gz];
+      last = t;
+      if (dt < 0 || dt > 0.25 || w.some((v) => Math.abs(v) >= limit)) q = null; // better nothing than something wrong
+      if (q) { const turn = w.map((v, i) => v - bias[i]); q = qmul(q, qturn(turn, Math.hypot(...turn) * dt)); }
+      if ((phase <= S.ARMED && t < -0.5 || phase === S.LANDED) && Math.abs(g - 9.80665) < 1.5) {
+        const up = [ax / g, ay / g, az / g];
+        q = q ? qmul(qlevel(qrot(q, up), Math.min(1, dt / 0.5)), q) : qlevel(up, 1);
+      }
+      if (q) { const n = Math.hypot(...q); q = q.map((c) => c / n); }
+    }
+    f.turn = q && qmul(q, mount);
+    if (f.state > S.ASCENT) {
+      f.tilt_known = !!q;
+      if (q) f.tilt_deg = Math.round(Math.acos(Math.max(-1, Math.min(1, qrot(f.turn, [0, 0, 1])[2]))) * 180 / Math.PI);
+    }
+  }
 }
 
 // find_landing() of flight_log.c. blocks: of 0.25 s, [sum of the heights, how many]
@@ -1593,6 +1639,7 @@ function handleDongleLine(line) {
   lastGoodAt = performance.now();
   if (!live.tr.proven || !live.tr.steps.launch) usePlan(f, r.mac);
   addFrame(live, f, gap);
+  hearCraft(f.sound, f.tboot_ms, stateName(f.state), 'frame');
   if (!live.tr.proven) usePlan(f, r.mac); // this frame can start a new session
   if (rec) rec.log.push(f.raw); else unsaved++;
   followRecording(f);
@@ -1610,6 +1657,7 @@ function handleDongleLine(line) {
 
 // Another craft: its frames are another flight. What came in stays in the download
 function forgetLive() {
+  forgetCraftSounds();
   for (const f of live.store) earlier.push(f.raw); // not push(...): that fails above about 100 000 frames
   Object.assign(live, newView(''));
   macs.clear();
@@ -2211,25 +2259,33 @@ function scheduleRender() {
 // Without frames the ages go on (TEL-15). A hidden page gets no animation frames, so not through scheduleRender
 setInterval(() => { renderBar(); probeRadio(); soundCheck(); if (tab === 'arm') renderArm(); if (tab === 'flight') renderFlight(); if (tab === 'post') loadCraftLog(); if (tab === 'logs') renderLogs(); }, 250);
 
-/* ---- sounds on the laptop (B45): the same tones as the craft where it has them. [frequency, ms], frequency 0: silence ---- */
+/* ---- sounds on the laptop (B45, B47): the same as the craft, at the same moment. [frequency, ms], frequency 0: silence ----
+   The craft announces its next sound with the start on its own clock. The last three are only of this page. */
 
+const CRAFT_SOUNDS = [null, 'armed', 'armedPyro', 'fault', 'low', 'critical', 'saved', 'disarmed', 'launch', 'apogee', 'chute', 'height', 'search'];
 const TUNES = {
-  armed: [[2637, 80], [0, 60], [2637, 80], [0, 60], [2637, 80]], disarmed: [[1568, 120], [1047, 180]],
-  launch: [[1047, 70], [1319, 70], [1568, 70], [2093, 300]], apogee: [[2093, 120], [0, 60], [2093, 120]],
-  chute: [[1568, 100], [2093, 200]], landed: [[2093, 150], [3136, 150], [4699, 150]], saved: [[1047, 90], [1319, 90], [1568, 90], [2093, 200]],
-  problem: [[2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100]], lost: [[440, 400]], back: [[880, 100], [1319, 100]]
+  armed: [[2637, 80]], armedPyro: [[2637, 80], [0, 60], [2637, 80], [0, 60], [2637, 80]], fault: [[440, 400]], low: [[440, 120], [0, 150], [440, 120]],
+  critical: [[2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100]],
+  saved: [[1047, 90], [1319, 90], [1568, 90], [2093, 200]], disarmed: [[1568, 120], [1047, 180]],
+  launch: [[1047, 70], [1319, 70], [1568, 70], [2093, 300]], apogee: [[2093, 120], [0, 60], [2093, 120]], chute: [[1568, 100], [2093, 200]],
+  search: [[2093, 150], [3136, 150], [4699, 150]],
+  problem: [[2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100], [0, 100], [2093, 100]], lost: [[1319, 100], [880, 300]], back: [[880, 100], [1319, 100]]
 };
+// 305 m: 3 beeps, one long beep for zero, 5 beeps (beep_height() of the craft)
+const heightTune = (m) => [...String(Math.max(0, Math.round(m)))].flatMap((d) => [...(d === '0' ? [[2637, 700]] : Array.from({ length: +d }, () => [[2637, 120], [0, 180]]).flat()), [0, 900]]);
 const SOUND_KEY = 'skybean_gs_sound_v1';
 let audio = null, soundEnd = 0;
 $('sound-on').checked = store.get(SOUND_KEY, true);
-$('sound-on').addEventListener('change', () => { store.set(SOUND_KEY, $('sound-on').checked); if ($('sound-on').checked) play('saved'); });
+$('sound-on').addEventListener('change', () => { store.set(SOUND_KEY, $('sound-on').checked); if ($('sound-on').checked) play('saved'); else hush(); });
 $('sound-test').addEventListener('click', () => sound(TUNES.saved));
 // A browser gives a page no sound before the first click
 document.addEventListener('pointerdown', () => { audio ??= window.AudioContext ? new AudioContext() : null; if (audio && audio.state === 'suspended') audio.resume(); }, true);
 function play(name) { if ($('sound-on').checked) sound(TUNES[name]); }
-function sound(tune) {
-  if (!audio) return;
-  let at = Math.max(audio.currentTime + 0.02, soundEnd); // one after another
+// when: on the clock of the audio. Without it: as soon as the last one is done. Gives what can be stopped
+function sound(tune, when = null) {
+  if (!audio) return [];
+  let at = when === null ? Math.max(audio.currentTime + 0.02, soundEnd) : Math.max(audio.currentTime, when);
+  const parts = [];
   for (const [f, ms] of tune) {
     if (f) {
       const o = audio.createOscillator(), g = audio.createGain();
@@ -2238,12 +2294,65 @@ function sound(tune) {
       g.gain.setValueAtTime(0.12, at + ms / 1000 - 0.005); g.gain.linearRampToValueAtTime(0.0001, at + ms / 1000);
       o.connect(g).connect(audio.destination);
       o.start(at); o.stop(at + ms / 1000);
+      parts.push(o);
     }
     at += ms / 1000;
   }
-  soundEnd = at + 0.15;
+  soundEnd = Math.max(soundEnd, at + 0.15);
+  return parts;
 }
-const STEP_SOUNDS = { launch: 'launch', apogee: 'apogee', drogue: 'chute', main: 'chute', landed: 'landed' };
+
+// The clock of the craft on that of this page. A message can only come late, so the smallest difference is the best one
+const craftClock = { offset: null, seen: [], sure: -Infinity };
+function setCraftClock(ms, from) {
+  const now = performance.now(), c = craftClock, d = now - ms;
+  if (c.offset !== null && Math.abs(d - c.offset) > 2000) { c.seen = []; c.sure = -Infinity; c.offset = null; next = null; } // restarted, or another one
+  if (from === 'status') { if (now - c.sure > 60e3) c.offset = d; return; } // the age of an answer is only an estimate
+  if (c.sure === -Infinity) c.seen = [];
+  c.sure = now;
+  c.seen = c.seen.filter(([t]) => now - t < 30e3);
+  c.seen.push([now, d]);
+  c.offset = Math.min(...c.seen.map(([, x]) => x));
+}
+
+const AHEAD_MS = 120, HOLD_MS = { frame: 1500, ws: 1500, status: 2500 }, CAN_BE_LATE = ['saved', 'disarmed', 'launch', 'apogee', 'chute'];
+let next = null, played = { name: null, at: -Infinity }, heightParts = [], craftSpoke = -Infinity;
+const tunesAt = {}; // when each one was played, on the clock of the page
+function forgetCraftSounds() { next = null; craftSpoke = -Infinity; Object.assign(craftClock, { offset: null, seen: [], sure: -Infinity }); hush(); }
+function hush() { for (const o of heightParts) try { o.stop(); } catch (e) {} heightParts = []; }
+// x: {id, at} or null. ms: the clock of the craft now
+function hearCraft(x, ms, flightState, from) {
+  setCraftClock(ms, from);
+  const name = x && CRAFT_SOUNDS[x.id];
+  if (x) craftSpoke = performance.now();
+  next = name ? { name, at: x.at, until: performance.now() + HOLD_MS[from] } : null;
+  if (flightState !== 'LANDED' || name === 'critical') hush(); // the craft stops the height too
+  playNext();
+}
+function playNext() {
+  if (!next || craftClock.offset === null || !audio || performance.now() > next.until) return;
+  const { name } = next, now = performance.now();
+  // Without a pause, so faster than it can be announced
+  const at = name === 'critical' ? Math.ceil((now - craftClock.offset - 50) / 1000) * 1000 : next.at, wait = at + craftClock.offset - now;
+  if (wait > AHEAD_MS || (played.name === name && Math.abs(played.at - at) < 200)) return;
+  if (wait < (CAN_BE_LATE.includes(name) ? -1500 : -150)) return;
+  played = { name, at };
+  tunesAt[name] = now;
+  if (!$('sound-on').checked) return;
+  const tune = name === 'height' ? heightTune(craftHeight()) : TUNES[name];
+  const parts = sound(tune, audio.currentTime + wait / 1000 - (audio.outputLatency || 0));
+  if (name === 'height') heightParts = parts;
+}
+const craftHeight = () => (lastStatus && lastStatus.flight_state === 'LANDED' && lastStatus.max_height_m) || Math.max(0, maxHeight(live) / 10);
+setInterval(playNext, 40);
+
+const STEP_SOUNDS = { launch: 'launch', apogee: 'apogee', drogue: 'chute', main: 'chute', landed: 'search' };
+// The craft announces these itself. This page only plays them by itself for older firmware, or when the announcement got lost
+function playEvent(name) {
+  if (performance.now() - craftSpoke > 10e3) { play(name); return; }
+  if (name === 'search') return; // comes again
+  setTimeout(() => { if (!(performance.now() - tunesAt[name] < 5000)) play(name); }, 2500);
+}
 let heardAs = null; // what the last check saw. null: just opened, so nothing is news
 function soundCheck() {
   const p = phaseNow(), fresh = p && p.age <= STALE_WARN_S, tr = live.tr, was = heardAs, air = !!tr.steps.launch && !tr.steps.landed && !!lastFrame(live);
@@ -2251,9 +2360,9 @@ function soundCheck() {
     problem: air && judge(tr, bands(), 0, false).level === 'PROBLEM', lost: air && liveAge() > STALE_BAD_S };
   if (!was) return;
   const same = was.tr === tr && was.start === tr.start, before = same ? was.steps : [];
-  if (now.armed && was.armed === false) play('armed');
-  if (now.armed === false && was.armed && !tr.steps.landed) play('disarmed');
-  for (const k of now.steps.filter((k) => !before.includes(k)).slice(-2)) play(STEP_SOUNDS[k]); // connected in the middle of a flight: not all of them
+  if (now.armed && was.armed === false && performance.now() - craftSpoke > 10e3) play('armedPyro');
+  if (now.armed === false && was.armed && !tr.steps.landed) playEvent('disarmed');
+  for (const k of now.steps.filter((k) => !before.includes(k)).slice(-2)) playEvent(STEP_SOUNDS[k]); // connected in the middle of a flight: not all of them
   if (now.problem && !(same && was.problem)) play('problem');
   if (now.lost && !was.lost) play('lost');
   if (!now.lost && was.lost && air) play('back');
@@ -3149,8 +3258,9 @@ function radioAnswer(r) { // a line of the dongle
   q.end(q.resolve, new Response(all.slice(2), { status: all[0] | all[1] << 8, headers: { 'Content-Type': 'application/json' } }));
 }
 async function statusFrom(radio) {
-  const init = { signal: AbortSignal.timeout(3000) }, st = await (await (radio ? askRadio('/api/status', init) : fetch(api('/api/status'), init))).json();
+  const asked = performance.now(), init = { signal: AbortSignal.timeout(3000) }, st = await (await (radio ? askRadio('/api/status', init) : fetch(api('/api/status'), init))).json();
   if (typeof st.flight_state !== 'string') throw new Error('not a status');
+  st.took = (performance.now() - asked) / 2; // about the age of the answer
   if (radio) radioChecked = { at: seconds(), mac: st.mac };
   return st;
 }
@@ -3298,6 +3408,7 @@ function applyStatus(st) {
   lastStatus = st;
   statusAt = seconds();
   uptime = st.uptime_ms;
+  if (st.sound !== undefined) hearCraft({ id: st.sound, at: st.sound_at_ms }, st.uptime_ms + (st.took || 0), st.flight_state, 'status');
   armed = st.armed;
   state = st.flight_state;
   ready = st.ready;
@@ -3510,6 +3621,7 @@ function connectWs() {
     try { d = JSON.parse(ev.data); } catch (e) { return; }
     wsAt = seconds();
     tilt = d.tilt;
+    if (d.snd) hearCraft({ id: d.snd[0], at: d.snd[1] }, d.t, d.state, 'ws');
     attitudeAdd(attitude, { ms: d.t, accel: [d.ax, d.ay, d.az], gyro: [d.gx, d.gy, d.gz] });
     if (tab === 'flight') renderAttitude();
     $('p-height').textContent = d.h.toFixed(1) + ' m';

@@ -123,6 +123,8 @@ def build():
     L.tel_frame_valid.restype = ctypes.c_bool
     L.tel_pack_turn.argtypes = [ctypes.c_float * 4, ctypes.c_int16 * 3]
     L.tel_pack_turn.restype = None
+    L.tel_sound.argtypes = [ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint32]
+    L.tel_sound.restype = ctypes.c_uint16
     L.tel_sha256.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
     L.tel_sha256.restype = None
     L.tel_mac_parse.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
@@ -182,3 +184,8 @@ def mac_parse(text):
     out = ctypes.create_string_buffer(6)
     ok = build().tel_mac_parse(text.encode() if isinstance(text, str) else text, out)
     return bool(ok), (out.raw if ok else b"")
+
+
+def sound(number, at_ms, now_ms):
+    """B47: bits 8 to 15 of the events."""
+    return build().tel_sound(number, at_ms, now_ms)

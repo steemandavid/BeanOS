@@ -6,7 +6,7 @@ For software that reads the data of the SkyBean. All numbers are little endian. 
 
 | File | Content |
 |---|---|
-| `flight_NNN.bin` | One flight |
+| `flight_NNN.bin` | One flight. A number is never used twice, also not after the files are deleted |
 | `flight_NNN.tmp` | A flight that is not closed yet. It gets its name at landing, or at the next start |
 | `events.txt` | One line per event, with the seconds since the start of the device |
 | `conf.json`, `conf.bak` | [Settings](CONFIGURATION.md), and the ones before the last save |
@@ -99,7 +99,8 @@ ESP-NOW, 1 to 10 times per second, from arming to disarming. `components/bean_te
 | 15 | u16 | Size of the acceleration, 0.1 m/s². About 98 at rest |
 | 17 | u8 | Tilt from vertical, degrees |
 | 18 | u8 | Channels: bits 0 to 3 P0 to P3 fired, bits 4 and 5 S0 and S1 moved |
-| 19 | u16 | Events |
+| 19 | u8 | Events |
+| 20 | u8 | The next sound, or the one that plays now: bits 4 to 7 its number, bits 0 to 3 its start in steps of 0.25 s of the time since the start of the device. So it repeats every 4 s: the start lies between 1 s before and 2.75 s after the time in this frame. 0: no sound soon, or older firmware |
 | 21 | 3 x i16 | Orientation: x, y, z of a quaternion in steps of 1/32767, `w = √(1 - x² - y² - z²)` |
 | 27 | u16 | CRC-16/CCITT-FALSE over the bytes before it |
 
@@ -115,6 +116,8 @@ Version 1 has no orientation: its CRC is at offset 21 and the frame is 23 bytes.
 | 5 | settings warning | false start |
 | 6 | orientation is known | disarmed |
 | 7 | | back-up fired |
+
+Sounds: 1 armed, 2 armed with pyros, 3 fault, 4 battery low, 5 battery critical (starts every whole second), 6 settings saved, 7 disarmed, 8 launch, 9 highest point, 10 parachute, 11 height, 12 search signal.
 
 The orientation turns the axes of the rocket (nose = z) into the world (up = z).
 

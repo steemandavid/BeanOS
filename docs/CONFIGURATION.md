@@ -33,7 +33,7 @@ change the same file.
 | Setting | Values | Default | Meaning |
 |---|---|---|---|
 | `leds` | true, false | true | Off saves the battery. The lights then do not show either that the craft is armed or that something is wrong |
-| `buzzer` | true, false | true | Off: no beeps when armed, for a fault, at the start or after saving. The battery warnings and the sounds after landing always stay on |
+| `buzzer` | true, false | true | Off: no beeps when armed, in flight, for a fault, at the start or after saving. The battery warnings and the sounds after landing always stay on |
 
 The ground station warns before arming when one of them is off. Two lights stay on whatever you choose: a fatal error at the start, and the USB stick.
 

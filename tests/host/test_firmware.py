@@ -108,11 +108,28 @@ class Sounds(unittest.TestCase):                                           # B44
     def test_buzzer_off_keeps_the_battery_and_the_landing(s):
         for kw in (dict(state=PRELAUNCH, battery=1), dict(state=PRELAUNCH, battery=2), dict(state=LANDED), dict(state=LANDED, battery=1), dict(state=LANDED, battery=2)):
             on = tones(**kw); s.assertGreater(len(on), 10, kw); s.assertEqual(tones(buzzer=False, **kw), on, kw)
-        s.assertEqual(tones(LANDED, buzzer=False)[:6], [2637] * 3 + [2093, 3136, 4699])        # 12 m: 1 and 2 beeps, then the search signal
+        s.assertEqual(tones(LANDED, buzzer=False)[:7], [2637] * 4 + [2093, 3136, 4699])        # 102 m: 1 beep, a long one, 2 beeps, then the search signal
     def test_buzzer_off_silences_the_rest(s):
         for kw in (dict(state=ARMED), dict(state=ARMED, pyros=True), dict(state=PRELAUNCH, fault=True), dict(state=PRELAUNCH, saved=True)):
             s.assertTrue(tones(**kw), kw); s.assertEqual(tones(buzzer=False, **kw), [], kw)
         s.assertEqual(tones(PRELAUNCH, saved=True), [1047, 1319, 1568, 2093]); s.assertEqual(tones(ARMED, battery=2), []); s.assertEqual(tones(DROGUE, battery=2), [])
+
+class Announced(unittest.TestCase):                                        # B47
+    FLIGHT = (ARMED, (LAUNCH, 5000, 0), (ASCENT, 5900, 0), (DROGUE, 9000, 0), (DROGUE, 9100, 1), (MAIN, 12000, 4), (LANDED, 15000, 0), (PRELAUNCH, 30000, 0))
+    def test_every_sound_is_announced_and_starts_on_time(s):
+        for a, kw in ((s.FLIGHT, {}), (s.FLIGHT, dict(fault=True)), ((PRELAUNCH,), dict(battery=1, fault=True, saved=True)), ((LANDED,), dict(battery=1)), ((ARMED,), dict(pyros=True)), ((ARMED, (PRELAUNCH, 7300, 0)), {})):
+            heard, said = sounds(*a, **kw); starts = {t for t, _ in heard}; s.assertGreater(len(said), 5)
+            for i, (t, k, at) in enumerate(said):
+                if not k or i == len(said) - 1 or said[i + 1][0] < at: continue             # replaced before it began: another phase
+                s.assertEqual(at % 250, 0); s.assertGreaterEqual(at - t, 400, (a, kw, t, k, at)); s.assertIn(at, starts)
+            first = [t for i, (t, _) in enumerate(heard) if not i or t - heard[i - 1][0] > 1700]                      # nothing sounds that was not announced
+            s.assertLessEqual(set(first), {at for _, _, at in said}, (a, kw))
+    def test_the_events_of_a_flight(s):
+        numbers = [k for _, k, _ in sounds(*s.FLIGHT)[1] if k]; s.assertEqual([k for i, k in enumerate(numbers) if not i or numbers[i - 1] != k], [1, 8, 9, 10, 11, 12])
+        s.assertEqual(numbers.count(10), 2)                                                 # the drogue and the main
+        s.assertEqual([k for _, k, _ in sounds(ARMED, (PRELAUNCH, 5000, 0))[1]][-2:], [7, 0]); s.assertEqual(tones(ARMED, (LAUNCH, 1000, 0), (ASCENT, 2000, 0), (DROGUE, 5000, 1), battery=2), [])
+    def test_critical_is_on_the_clock(s):
+        heard, said = sounds(PRELAUNCH, battery=2); s.assertTrue(all(t % 200 < 100 for t, _ in heard)); s.assertEqual({k for _, k, _ in said}, {5}); s.assertTrue(all(at % 1000 == 0 for _, _, at in said))
 
 class Orientation(unittest.TestCase):                                      # TEL-22
     def test_one_reading_at_the_limit_is_enough(s):                        # m8: the average of a step hides it

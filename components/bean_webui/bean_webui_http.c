@@ -328,6 +328,9 @@ static esp_err_t send_status_json(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "usb_powered", (bits & BEAN_SYSTEM_USB_POWERED) != 0);
     cJSON_AddBoolToObject(root, "charging", (bits & BEAN_SYSTEM_BATTERY_CHARGING) != 0);
     cJSON_AddNumberToObject(root, "uptime_ms", (double)(esp_timer_get_time() / 1000));
+    bean_sound_t sound = bean_flight_sound(); // B47
+    cJSON_AddNumberToObject(root, "sound", sound.id);
+    cJSON_AddNumberToObject(root, "sound_at_ms", sound.at_ms);
     cJSON_AddStringToObject(root, "fw_version", esp_app_get_description()->version);
     cJSON_AddBoolToObject(
       root,
