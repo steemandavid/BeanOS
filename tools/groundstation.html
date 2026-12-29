@@ -628,7 +628,7 @@ function decodeFrame(bytes) {
   return {
     turn,
     version: bytes[0] & 0x0F,
-    tilt_known: !!turn || bytes[7] <= 3, // without the orientation the craft stops following the tilt at the highest point
+    tilt_known: !!turn || bytes[7] <= 3, // up to firmware 4926b96 the tilt stopped at the highest point; without the orientation nothing tells which one this is
     seq: le16(bytes, 1),
     tboot_ms: le32(bytes, 3),
     state: bytes[7],
@@ -1335,7 +1335,7 @@ function logFrames(est, accel, batt, events) {
   return out;
 }
 
-// The flight logic stops following the tilt at the highest point, so from there the log only repeats the last one. The gyro goes
+// Up to firmware 4926b96 the tilt in the log stopped at the highest point and repeated the last one. The gyro goes
 // on: with it the whole orientation follows, as attitude.c does for the radio. On the ground gravity corrects it, in flight nothing can.
 // imu: [t, ax, ay, az, gx, gy, gz, phase]. mounting: the long axis + 1, negative when it points down
 function logTurns(frames, imu, gyroLsb, mounting) {

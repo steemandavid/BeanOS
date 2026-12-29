@@ -87,6 +87,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   ```
   * `flight_state`: `PRELAUNCH`, `ARMED`, `LAUNCH` (not confirmed yet), `ASCENT`, `DESCENT` or `LANDED`; with drogue and main functions the sequence is `ASCENT`, `DROGUE` (under the first parachute), `MAIN` (under the second) and then `LANDED` (FSD 256-265, §2.6). **Clients must tolerate unknown values.**
   * `mac`: the address of the craft, also the sender of its radio frames. `tilt`: degrees from vertical. `height_m`: above the ground.
+  * `sound`, `sound_at_ms`: the next sound of the buzzer, or the one that plays now, and its start on the clock of `uptime_ms`. 0: none. The numbers are under [Radio frame](../../docs/DATA_FORMATS.md#radio-frame).
   * `ready`: arming is possible. `problems`: text with every fault and warning, empty when there are none.
   * `config_warnings`: what the device changed in `conf.json` at the start. Empty again after saving.
   * `config_needs_review`: the settings were repaired or could not be read. Arming is refused until they are checked and saved (`POST /api/config`, also with only `{"config_version":4}`). `problems` then gives the reason.
@@ -265,6 +266,7 @@ One JSON text frame per sample tick (default 5 Hz):
 * `h` (float): height above the ground in m. `tilt` (float): degrees from vertical.
 * `vbat` (int): battery millivolts (`-1` until first sample).
 * `armed` (bool) / `state` (string): same semantics as `/api/status`.
+* `snd`: the next sound, `[number, start]`, as `sound` and `sound_at_ms` in `/api/status`.
 * On sensor read errors the previous (stale) values are re-sent; the device logs the condition.
 
 ---
