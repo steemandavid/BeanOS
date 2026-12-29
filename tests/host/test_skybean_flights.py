@@ -1,6 +1,6 @@
 """The first flights of a real SkyBean Nano (Dragonfly, Klima B4-4, 2026-12-28, firmware 0ee23c9): the log of the craft and the
 radio recording of the ground station. Both came down without an open parachute. Nothing was connected to the pyro outputs."""
-import gzip, os, statistics, struct, unittest
+import gzip, math, os, statistics, struct, unittest
 from flightlib import *
 from test_log import c_csv, flightlog, py_csv
 from test_summary import both
@@ -58,6 +58,12 @@ class SkyBeanFlights(unittest.TestCase):
             s.assertAlmostEqual(F.at(None, BURNOUT)[0], want["burnout"], delta=.15, msg=m); s.assertLess(first[ASCENT], first[DROGUE], m)
             s.assertAlmostEqual(first[DROGUE], want["drogue"], delta=.1, msg=m); s.assertGreater(first[DROGUE], want["top"]-.1, m); s.assertGreater(want["impact"]-first[DROGUE], 2, m)
             s.assertAlmostEqual(F.get()["hmax"], want["height"], delta=1, msg=m); s.assertFalse(F.get()["sat"], m)
+
+    def test_the_tilt_goes_on_until_the_landing(s):
+        """It used to stop at the highest point. After the impact gravity shows the real one: the nose down in the grass"""
+        for n, b in s.logs.items():
+            h = flightlog.header(b); a = [struct.unpack_from("<3h", r, 5) for k, _, r in flightlog.records(b) if k == "I"][-1]; rest = math.degrees(math.acos(a[0]/math.dist((0, 0, 0), a))); s.assertGreater(rest, 145, n)
+            F = replay(b); s.assertGreaterEqual(F.get()["state"], DROGUE, n); s.assertAlmostEqual(F.get()["tilt"], rest, delta=4, msg=n)
 
     def test_summary(s):                                                 # WEB-03
         for n, b in s.logs.items():

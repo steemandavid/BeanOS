@@ -682,8 +682,8 @@ bool flight_logic_step(flight_logic_t *fl, const flight_sample_t *s)
         checked.baro_valid      = baro_now;
         update_pad_reference(fl, &checked);
     }
-    else if (fl->state <= FLIGHT_STATE_ASCENT)
-    {
+    else if (in_flight(fl))
+    { // Until the landing, for the log. No decision uses it after the highest point: from there a is 0 below
         if (gyro_now)
         {
             rotate_up(fl, s->gyro, dt);

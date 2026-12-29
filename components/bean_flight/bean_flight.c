@@ -1309,19 +1309,17 @@ static void flight_task(void *arg)
                                    : 0) |
                                 (fl.ground_pressure <= 0.0f || !fl.attitude_ok ? BEAN_FAULT_GROUND : 0);
             bool on_pad = fl.state <= FLIGHT_STATE_ARMED;
-            float tilt  = on_pad ? flight_logic_pad_tilt_deg(&fl, s.accel) : flight_logic_tilt_deg(&fl);
+            bool at_rest =
+              on_pad || fl.state == FLIGHT_STATE_LANDED; // then gravity gives the tilt, without the drift of the gyro
+            float tilt = at_rest ? flight_logic_pad_tilt_deg(&fl, s.accel) : flight_logic_tilt_deg(&fl);
             // After every decision of this step, so it can change none of them (TEL-22)
             if (gyro_limited)
             {
                 attitude_lost(&attitude);
                 gyro_limited = false;
             }
-            attitude_step(&attitude,
-                          now,
-                          s.accel_valid ? s.accel : NULL,
-                          s.gyro_valid ? s.gyro : NULL,
-                          fl.gyro_bias,
-                          on_pad || fl.state == FLIGHT_STATE_LANDED);
+            attitude_step(
+              &attitude, now, s.accel_valid ? s.accel : NULL, s.gyro_valid ? s.gyro : NULL, fl.gyro_bias, at_rest);
             float turned[4]     = { 1.0f, 0.0f, 0.0f, 0.0f };
             bool attitude_known = attitude_rocket(&attitude, fl.config.long_axis, fl.config.up_sign, turned);
             problems |= on_pad && tilt > TILT_WARN_DEG ? BEAN_WARN_TILT : 0;

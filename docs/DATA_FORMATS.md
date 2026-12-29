@@ -52,6 +52,8 @@ Every record starts with its letter (1 byte) and the time (u32) and ends with th
 | `D` | 10 | u32 number of records lost so far |
 | `C` | 64 | The settings of this flight: u8 part, u8 number of parts, 56 bytes of JSON text (zeros after the end). Without passwords, key, WiFi names and dongle address. Only in logs from 2026-12-28 on |
 
+In `E` and `V`, the speed without barometer stops at the highest point and then repeats its last value: under a parachute it would only drift. The tilt did the same up to firmware `488724b`; now it goes on until the landing. It comes from the gyro alone in flight, so its error grows during a long descent. The height and the two other speeds go on until the landing.
+
 An acceleration of 32100 steps or more is at the limit of the sensor.
 
 ### Event numbers

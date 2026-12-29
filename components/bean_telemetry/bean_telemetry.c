@@ -429,7 +429,7 @@ static void tick(void)
     {
         f.flags |= TEL_FLAG_ATTITUDE;
         tel_pack_turn(st.attitude, f.turn);
-        // The flight logic stops following the tilt at the highest point
+        // The same tilt as that orientation, so the page never shows two
         if (state >= FLIGHT_STATE_DESCENT)
             f.tilt_deg = (uint8_t)clamp_u16(attitude_tilt_deg(st.attitude));
     }
