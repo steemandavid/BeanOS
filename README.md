@@ -11,9 +11,9 @@ phone or laptop. There is no app to install and no cloud.
 *The ground station following a simulated flight. The green band is the prediction imported from OpenRocket.*
 
 > [!WARNING]
-> **This firmware has not flown yet.** It has been tested on the PC, against recorded flights of other rockets, and on
-> the bench. No pyro output has been measured with an igniter. Fly it as a logger first, with a recovery that does not
-> depend on it. Read [Safety](docs/SAFETY.md) before you connect anything to P0 to P3.
+> **This firmware has flown twice, only as a logger.** Two low flights (23 and 31 m) with nothing connected to the pyro
+> outputs. Beyond that it is tested on the PC, against recorded flights of other rockets, and on the bench. No pyro output
+> has been measured with an igniter. Fly it as a logger first, with a recovery that does not depend on it. Read [Safety](docs/SAFETY.md) before you connect anything to P0 to P3.
 
 ## What it does
 
@@ -26,9 +26,12 @@ phone or laptop. There is no app to install and no cloud.
 - **Carries on after a reset in flight**, in the same phase and the same log file, and never fires a channel twice.
 - **Sends live telemetry** over ESP-NOW to an ESP32 board on your laptop, optionally encrypted.
 - **Has a ground station in one HTML file.** Settings, a GO / NO-GO list, live charts, a 3D view of the rocket, a verdict
-  on the flight, and a warning for charges that may still be live. It works offline, on Windows and Linux.
+  on the flight, sounds, and a warning for charges that may still be live. It works offline, on Windows and Linux.
+- **Can be controlled over the radio.** With a key, settings, arming and disarming also work through the dongle, out of
+  reach of WiFi.
 - **Updates over WiFi**, only with signed firmware, and goes back to the old version if the new one does not start.
-- **Tells you what it is doing** with two lights and a buzzer. After landing it beeps the height it reached.
+- **Tells you what it is doing** with two lights and a buzzer. After landing it beeps the height it reached. The lights and
+  most sounds can be switched off.
 
 ## Status
 
@@ -37,9 +40,10 @@ phone or laptop. There is no app to install and no cloud.
 | Logging, flight phases, settings, web page | Works on the device, bench tested |
 | Drogue, main, back-up and free actions | Decisions tested on the PC and in simulated flights on the device. **Outputs not measured, no igniter fired** |
 | Servo outputs S0 and S1 | Settings and decisions only. **The firmware does not drive the pins yet** |
-| Telemetry, dongle and ground station | Works on the device. Range not measured |
+| Telemetry, dongle and ground station | Works on the device and received both flights. Range not measured |
+| Control over the radio | Works on the desk. Range not measured |
 | Firmware updates over WiFi | Works on the device |
-| A real flight | **Not done yet** |
+| Real flights | Two, to 23 and 31 m, on 2026-12-28. Launch, burnout and highest point were found and the logs are complete. **No flight yet with a parachute opened by the SkyBean** |
 
 The details, with what was tested and what was not, are in [Status and test results](docs/STATUS.md).
 
@@ -77,6 +81,8 @@ installation. On the pad it talks to the craft over WiFi. In flight it listens t
 | Before the flight | After the flight |
 |---|---|
 | ![GO / NO-GO list](docs/images/gs-arming.png) | ![Results of the flight](docs/images/gs-postflight.png) |
+
+Move the mouse over a chart and the 3D rocket shows its orientation at that moment. Every flight is recorded by itself.
 
 More in the [Ground station guide](docs/GROUND_STATION.md).
 

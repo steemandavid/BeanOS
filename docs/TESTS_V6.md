@@ -16,4 +16,4 @@ Found and fixed: a frame line is exactly one USB packet (64 bytes), so the lapto
 one, and the last one after a disarm until the next arming. The dongle now ends each transfer. The disarmed frame is
 also sent three times.
 
-Not tested: Web Serial in Chrome with the new dongle firmware, range (O16), the ESP32-C3 dongle (only built).
+Not tested: range (O16), the ESP32-C3 dongle (only built). Web Serial in Chrome is in use since 2026-12-29.

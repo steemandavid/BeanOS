@@ -25,6 +25,7 @@
 #define HEADER_TRIES   5
 #define NOTES_RETRY_US 5000000
 #define NOTE_SIZE      128
+#define SETTINGS_SIZE  ((CHUNK_SIZE - FLOG_HEADER_SIZE) / 64 * FLOG_TEXT_PART + 1) // 1681. The defaults are 1.1 kB
 #define EVENTS_MAX     (64 * 1024)
 #define EVENTS_PATH    STORAGE_BASE_PATH "/events.txt"
 #define EVENTS_OLDPATH STORAGE_BASE_PATH "/events.old"
@@ -43,6 +44,7 @@ static uint32_t last_imu, last_baro; // times of the last kept records while thi
 static TaskHandle_t task;
 static QueueHandle_t notes;
 static char active_name[24]; // written by the recorder task under the lock
+static char settings_text[SETTINGS_SIZE]; // under the lock
 
 // Under the lock. A sample that is left out here is not a loss: it is the slow rate
 static bool too_soon(const uint8_t *record)
@@ -76,6 +78,18 @@ void recorder_put(const uint8_t *record, size_t length)
             stats.highest_fill = ring.used;
         }
     }
+    taskEXIT_CRITICAL(&lock);
+}
+
+void recorder_set_settings(const char *json)
+{
+    if (strlen(json) >= SETTINGS_SIZE)
+    {
+        ESP_LOGE(TAG, "The settings do not fit in the log");
+        json = "";
+    }
+    taskENTER_CRITICAL(&lock);
+    strlcpy(settings_text, json, SETTINGS_SIZE);
     taskEXIT_CRITICAL(&lock);
 }
 
@@ -477,7 +491,16 @@ static void recorder_task(void *arg)
         if (writable && log_file.length == 0)
         {
             flog_encode_header(&header, chunk);
-            if (append(chunk, FLOG_HEADER_SIZE) != ESP_OK)
+            size_t length = FLOG_HEADER_SIZE;
+            // Together with the header, so a failed write starts both again
+            for (size_t part = 0, n = 1; n > 0 && length + FLOG_MAX_RECORD <= CHUNK_SIZE; part++)
+            {
+                taskENTER_CRITICAL(&lock);
+                n = flog_settings(chunk + length, header.launch_time, settings_text, part);
+                taskEXIT_CRITICAL(&lock);
+                length += n;
+            }
+            if (append(chunk, length) != ESP_OK)
             { // the records wait in RAM
                 writable = ++header_tries < HEADER_TRIES && storage_log_restart(&log_file) == ESP_OK;
                 vTaskDelay(pdMS_TO_TICKS(20));

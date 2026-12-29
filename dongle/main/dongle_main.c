@@ -15,7 +15,15 @@
 // job here, and is required for encrypted telemetry (see below).
 //
 // The dongle decides nothing about the flight (TEL-02): it receives, checks
-// and prints. Commands, one per line (see help):
+// and prints. It also carries the questions of the ground station to the craft
+// and the answers back (B41, tel_link.h):
+//
+//     R <number> <hex of "METHOD path\nsession\nbody">       from the laptop
+//     A <number> <part> <1: the last> <hex>                  to the laptop. Part 0 starts with the HTTP status (2 bytes)
+//     A <number> error <text>
+//
+// One at a time: a new question ends the wait for the one before. This needs the
+// key and the address of the craft (key, mac). Commands, one per line (see help):
 //
 //     help
 //     channel <1..13>              listen channel (the craft's telemetry.channel)
@@ -35,10 +43,13 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "esp_err.h"
+#include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_now.h"
 #include "esp_wifi.h"
@@ -49,6 +60,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "tel_link.h"
 #include "tel_logic.h"
 #include "tel_sha256.h"
 
@@ -165,8 +177,248 @@ static void emit_mac(const char *what, const uint8_t *mac)
 
 // ---------------------------------------------------------------- ESP-NOW
 
+// ---- the control of the craft (B41). Everything below runs in control_task, apart from the two callbacks
+
+typedef struct
+{
+    uint8_t len;
+    uint8_t data[LINK_FRAME];
+} control_frame_t;
+
+typedef struct
+{
+    unsigned number; // of the ground station, comes back in the answer
+    size_t len;
+    char text[]; // METHOD path\nsession\nbody
+} question_t;
+
+static QueueHandle_t questions, answers; // question_t *, control_frame_t
+static SemaphoreHandle_t control_sent;
+static volatile bool control_arrived;
+static volatile bool welcome; // the nonce and the counter of the craft are known
+static uint8_t link_secret[32], craft_nonce[LINK_NONCE];
+static uint32_t craft_counter;
+
+static bool control_ready(void)
+{
+    return d.espnow_up && d.have_lmk && d.filter == FILTER_FIXED && d.peer_up;
+}
+
+static void on_sent(const esp_now_send_info_t *info, esp_now_send_status_t status)
+{
+    (void)info;
+    control_arrived = status == ESP_NOW_SEND_SUCCESS;
+    xSemaphoreGive(control_sent);
+}
+
+static bool send_control(const link_msg_t *m)
+{
+    uint8_t frame[LINK_FRAME];
+    size_t n = link_build(link_secret, m, frame);
+    for (int i = 0; i < 6; i++)
+    {
+        xSemaphoreTake(control_sent, 0);
+        if (esp_now_send(d.peer_mac, frame, n) == ESP_OK &&
+            xSemaphoreTake(control_sent, pdMS_TO_TICKS(300)) == pdTRUE && control_arrived)
+            return true;
+        vTaskDelay(pdMS_TO_TICKS(20 * (i + 1)));
+    }
+    return false;
+}
+
+// -> false after ms without a good frame. f keeps the bytes that m points to
+static bool wait_control(control_frame_t *f, link_msg_t *m, int ms)
+{
+    int64_t until = esp_timer_get_time() / 1000 + ms;
+    while (1)
+    {
+        int64_t left = until - esp_timer_get_time() / 1000;
+        if (left <= 0 || xQueueReceive(answers, f, pdMS_TO_TICKS(left) + 1) != pdTRUE)
+            return false;
+        if (link_parse(link_secret, f->data, f->len, m))
+            return true;
+    }
+}
+
+static bool say_hello(void)
+{
+    control_frame_t f;
+    link_msg_t w, hello = { .type = LINK_HELLO };
+    esp_fill_random(hello.nonce, LINK_NONCE);
+    for (int i = 0; i < 3; i++)
+    {
+        if (!send_control(&hello))
+            return false;
+        while (wait_control(&f, &w, 400))
+            if (w.type == LINK_WELCOME && memcmp(w.nonce, hello.nonce, LINK_NONCE) == 0 && w.len == LINK_NONCE)
+            {
+                memcpy(craft_nonce, w.data, LINK_NONCE);
+                craft_counter = w.counter;
+                welcome       = true;
+                return true;
+            }
+    }
+    return false;
+}
+
+static bool send_question(const question_t *q)
+{
+    link_msg_t m = { .type = LINK_REQUEST };
+    memcpy(m.nonce, craft_nonce, LINK_NONCE);
+    size_t at = 0;
+    do
+    {
+        m.data    = (const uint8_t *)q->text + at;
+        m.len     = q->len - at < LINK_DATA ? q->len - at : LINK_DATA;
+        m.counter = ++craft_counter;
+        at += m.len;
+        m.flags = at == q->len ? LINK_LAST : 0;
+        if (!send_control(&m))
+            return false;
+        m.part++;
+    } while (at < q->len);
+    return true;
+}
+
+static void emit_answer(unsigned number, const link_msg_t *m)
+{
+    static char line[2 * LINK_DATA + 40];
+    char *p = line + sprintf(line, "A %u %u %u ", number, m->part, m->flags & LINK_LAST);
+    put_hex(p, m->data, m->len);
+    p += 2 * m->len;
+    *p++ = '\n';
+    xSemaphoreTake(out_mutex, portMAX_DELAY);
+    fwrite(line, 1, (size_t)(p - line), stdout);
+    flush_line();
+    xSemaphoreGive(out_mutex);
+}
+
+// -> why it did not work, NULL: done
+static const char *ask(const question_t *q)
+{
+    if (!control_ready())
+        return "the dongle needs the key and the address of the craft (key, mac)";
+    static control_frame_t f;
+    link_msg_t m;
+    for (int tries = 0; tries < 3; tries++)
+    {
+        xQueueReset(answers);
+        if (!welcome && !say_hello())
+            return "no answer from the craft";
+        if (!send_question(q))
+        {
+            welcome = false;
+            return "no answer from the craft";
+        }
+        bool stale     = false;
+        int next       = 0;
+        int64_t before = esp_timer_get_time() / 1000 + 26000;
+        while (!stale)
+        {
+            if (uxQueueMessagesWaiting(questions) > 0)
+                return "replaced by a newer question";
+            if (!wait_control(&f, &m, 100))
+            {
+                if (esp_timer_get_time() / 1000 > before)
+                    return "no answer from the craft";
+                continue;
+            }
+            if (memcmp(m.nonce, craft_nonce, LINK_NONCE) != 0 || m.counter != craft_counter)
+            {
+                // A part in the middle that the craft did not take: its answer has the number of that part
+                stale = m.type == LINK_STALE && memcmp(m.nonce, craft_nonce, LINK_NONCE) == 0;
+                continue;
+            }
+            stale = m.type == LINK_STALE;
+            if (m.type != LINK_ANSWER || m.part < next)
+                continue;
+            if (m.part > next)
+                return "a part of the answer is missing";
+            next++;
+            before = esp_timer_get_time() / 1000 + 3000;
+            emit_answer(q->number, &m);
+            if (m.flags & LINK_LAST)
+                return NULL;
+        }
+        welcome = false; // the craft carried out nothing: it was restarted, or missed a part
+    }
+    return "the craft does not accept the question";
+}
+
+static void control_task(void *arg)
+{
+    question_t *q;
+    while (1)
+    {
+        if (xQueueReceive(questions, &q, portMAX_DELAY) != pdTRUE)
+            continue;
+        const char *why = ask(q);
+        if (why != NULL)
+            emit_info("A %u error %s\n", q->number, why);
+        memset(q->text, 0, q->len); // it can hold a password
+        free(q);
+    }
+}
+
+static int hex_value(char c)
+{
+    return c >= '0' && c <= '9'   ? c - '0'
+           : c >= 'a' && c <= 'f' ? c - 'a' + 10
+           : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                  : -1;
+}
+
+// "R <number> <hex>". Replaces a question that still waits
+static void cmd_question(const char *arg)
+{
+    char *hex;
+    unsigned number = (unsigned)strtoul(arg, &hex, 10);
+    while (*hex == ' ')
+        hex++;
+    size_t len    = strlen(hex) / 2;
+    question_t *q = len > 0 && len <= LINK_REQUEST_MAX ? malloc(sizeof(question_t) + len) : NULL;
+    bool ok       = q != NULL && strlen(hex) == 2 * len;
+    for (size_t i = 0; ok && i < len; i++)
+    {
+        int hi = hex_value(hex[2 * i]), lo = hex_value(hex[2 * i + 1]);
+        ok         = hi >= 0 && lo >= 0;
+        q->text[i] = (char)(hi << 4 | lo);
+    }
+    if (!ok)
+    {
+        free(q);
+        emit_info("A %u error the question was damaged on the way to the dongle, or too long\n", number);
+        return;
+    }
+    q->number = number;
+    q->len    = len;
+    question_t *old;
+    if (xQueueReceive(questions, &old, 0) == pdTRUE)
+        free(old);
+    xQueueSend(questions, &q, portMAX_DELAY);
+}
+
+static void print_control(void)
+{
+    emit_info("# control %s\n",
+              control_ready() ? "ready" : "off, it needs a key and the address of the craft (key, mac)");
+}
+
+// ---------------------------------------------------------------- receiving
+
 static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
+    if (len > 0 && len <= LINK_FRAME && data[0] == LINK_MAGIC)
+    {
+        if (control_ready() && memcmp(info->src_addr, d.peer_mac, 6) == 0)
+        {
+            static control_frame_t f; // only this callback uses it
+            f.len = (uint8_t)len;
+            memcpy(f.data, data, (size_t)len);
+            xQueueSend(answers, &f, 0);
+        }
+        return;
+    }
     if (len != TEL_FRAME_LEN && len != TEL_FRAME_LEN_V1)
     {
         d.rx_badlen++;
@@ -257,6 +509,8 @@ static void print_task(void *arg)
 // at all, so in none/auto mode the list stays empty.
 static void refresh_peer(void)
 {
+    welcome = false; // it can be another craft or another key now
+    link_key(d.key, link_secret);
     if (!d.espnow_up)
         return;
     if (d.peer_up)
@@ -353,6 +607,7 @@ static void print_help(void)
     emit_info("#   mac auto                      lock onto the first sender seen\n");
     emit_info("#   mac none                       accept any sender (default)\n");
     emit_info("#   stats                          rx counters and settings\n");
+    emit_info("#   R <number> <hex>               a question for the craft, for the ground station\n");
     emit_info("# frames: T <mac12> <payload54> <crc4>, one line per good frame\n");
 }
 
@@ -453,6 +708,7 @@ static void cmd_mac(const char *arg)
 
 static void cmd_stats(void)
 {
+    print_control();
     emit_info("# rx ok %lu, bad length %lu, bad crc %lu, filtered %lu, dropped %lu, open refused %lu\n",
               (unsigned long)d.rx_ok,
               (unsigned long)d.rx_badlen,
@@ -494,7 +750,9 @@ static void handle_line(char *line)
         arg = "";
     }
 
-    if (strcmp(cmd, "help") == 0)
+    if (strcmp(cmd, "R") == 0)
+        cmd_question(arg);
+    else if (strcmp(cmd, "help") == 0)
         print_help();
     else if (strcmp(cmd, "channel") == 0)
         cmd_channel(arg);
@@ -550,11 +808,21 @@ void app_main(void)
         ESP_ERROR_CHECK(ESP_ERR_NO_MEM); // useless without it: restart
 
     ESP_ERROR_CHECK(esp_now_init());
+    questions = xQueueCreate(1, sizeof(question_t *));
+    answers =
+      xQueueCreate(40, sizeof(control_frame_t)); // the longest answer: the craft sends faster than USB sometimes reads
+    control_sent = xSemaphoreCreateBinary();
+    if (questions == NULL || answers == NULL || control_sent == NULL ||
+        xTaskCreate(control_task, "control", 5120, NULL, 5, NULL) != pdPASS)
+        ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_now_register_send_cb(on_sent));
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_recv));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); // always listening
     d.espnow_up = true;
     refresh_peer();
 
     emit_info("# BeanOS telemetry dongle, frame v%d\n", TEL_FRAME_VERSION);
+    print_control();
     emit_info("# channel %d, key %s, sender filter %s\n",
               d.channel,
               d.key[0] ? "set" : "none",
@@ -564,7 +832,7 @@ void app_main(void)
     emit_info("# type help for commands\n");
 
     // Character by character: the console returns what has been typed so far, which can be half a command
-    char line[128];
+    static char line[2 * LINK_REQUEST_MAX + 64]; // a question with a whole set of settings
     size_t used   = 0;
     bool too_long = false;
     for (;;)
@@ -573,7 +841,7 @@ void app_main(void)
         if (c == EOF)
         {
             clearerr(stdin);
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(1); // the buffer of the USB port holds only 64 bytes
             continue;
         }
         if (c != '\n' && c != '\r')

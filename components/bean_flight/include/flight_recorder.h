@@ -7,6 +7,7 @@
 esp_err_t recorder_init(bool in_flight); // in_flight: leave unfinished files alone for now
 // When the reserved file is nearly full it keeps only samples at the slow rate, whatever rate they come in (LOG-07)
 void recorder_put(const uint8_t *record, size_t length);
+void recorder_set_settings(const char *json); // for the next flights. They only change before arming
 void recorder_prepare(void); // ARMED: start with an empty buffer and reserve a file. Also after a false launch
 void recorder_discard(void); // PRELAUNCH: no file needed, remove what is there
 // Launch. With flag 1 in the header (restart in flight) it continues in the file of the same flight

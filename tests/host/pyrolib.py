@@ -22,7 +22,7 @@ ARM_CODE_TTL_MS = 60000  # SAF-12: a displayed arm code is valid for 60 s (FSD 4
 ARM_CODE_MIN = 1000  # SAF-12: 4-digit codes are 1000..9999
 ARM_CODE_RANGE = 9000
 AP_PASSWORD_DEFAULT = "skybean123"  # SAF-07: the factory AP password that must be changed (FSD 481)
-DUAL_MAIN_ALT_MIN = 50.0  # FSD 461: main parachute altitude range
+DUAL_MAIN_ALT_MIN = 15.0  # B43: main parachute altitude range
 DUAL_MAIN_ALT_MAX = 500.0
 DUAL_MAIN_ALT_DEFAULT = 150.0
 DUAL_MAIN_DELAY_MS = 2000  # FL-09 (FSD 257): the main follows >= 2 s after the drogue
@@ -135,8 +135,6 @@ def pyro_prototypes(L):
     L.pyro_arm_code_ok.restype = ctypes.c_bool
     L.pyro_web_arm_refused_password.argtypes = [ctypes.c_char_p]
     L.pyro_web_arm_refused_password.restype = ctypes.c_bool
-    L.pyro_web_arm_refused_switch.argtypes = [ctypes.c_bool, ctypes.c_bool]
-    L.pyro_web_arm_refused_switch.restype = ctypes.c_bool
     L.pyro_web_origin_allowed.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
     L.pyro_web_origin_allowed.restype = ctypes.c_bool
     L.pyro_web_session_valid.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
@@ -374,13 +372,6 @@ def web_arm_refused_password(ap_password):
     L = build()
     c_bytes = None if ap_password is None else ap_password.encode("utf-8")
     return bool(L.pyro_web_arm_refused_password(c_bytes))
-
-
-def web_arm_refused_switch(recovery_single, switch_confirmed):
-    """SAF-09 (FSD 483): is a web arm refused for a missing switch confirmation? A pyro flight
-    (recovery_single=True) without switch_confirmed is refused; a logger flight (False) never is."""
-    L = build()
-    return bool(L.pyro_web_arm_refused_switch(bool(recovery_single), bool(switch_confirmed)))
 
 
 def web_origin_allowed(origin, host):

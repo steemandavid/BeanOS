@@ -25,6 +25,8 @@
 // peers, so with a key set the frames go to telemetry.dongle_mac as an encrypted unicast
 // peer. An empty key means unencrypted open broadcast; a key without a valid dongle MAC
 // falls back to open broadcast and sets the CONFIG_WARNING flag, never a silently dead link.
+//
+// Control (B41): with a key and a dongle MAC the dongle can also ask something. Those frames go to tel_control.c.
 
 #include "bean_telemetry.h"
 
@@ -42,7 +44,10 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "tel_control.h"
+#include "tel_link.h"
 #include "tel_logic.h"
 #include "tel_sha256.h"
 #include <math.h>
@@ -105,9 +110,75 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     wifi_driver_up = true;
 }
 
+// Two tasks send: the telemetry, which never waits, and the control, which wants to know if a part arrived. The callback
+// does not say for which frame it is, but it comes in the order of sending: this list remembers whose turn it is
+#define ON_THE_WAY 16
+static SemaphoreHandle_t send_lock, control_sent;
+static portMUX_TYPE way_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool way_control[ON_THE_WAY];
+static unsigned way_first, way_count;
+static volatile bool control_ok;
+
+static esp_err_t send_frame(const uint8_t *to, const uint8_t *data, size_t len, bool control)
+{
+    if (xSemaphoreTake(send_lock, pdMS_TO_TICKS(50)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    taskENTER_CRITICAL(&way_lock);
+    if (way_count == ON_THE_WAY)
+        way_count = 0; // callbacks were lost, at a restart of the radio
+    way_control[(way_first + way_count++) % ON_THE_WAY] = control;
+    taskEXIT_CRITICAL(&way_lock);
+    esp_err_t err = esp_now_send(to, data, len);
+    if (err != ESP_OK)
+    {
+        taskENTER_CRITICAL(&way_lock);
+        if (way_count > 0)
+            way_count--;
+        taskEXIT_CRITICAL(&way_lock);
+    }
+    xSemaphoreGive(send_lock);
+    return err;
+}
+
+bool tel_send_confirmed(const uint8_t *data, size_t len)
+{
+    if (!tel.peer_applied || !tel.encrypt)
+        return false;
+    xSemaphoreTake(control_sent, 0);
+    if (send_frame(tel.peer_addr, data, len, true) != ESP_OK)
+        return false;
+    if (xSemaphoreTake(control_sent, pdMS_TO_TICKS(300)) == pdTRUE)
+        return control_ok;
+    taskENTER_CRITICAL(&way_lock);
+    way_count = 0;
+    taskEXIT_CRITICAL(&way_lock);
+    return false;
+}
+
+// Only of the dongle, and only when the link has a key
+static void on_receive(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+{
+    if (len > 0 && tel.encrypt && memcmp(info->src_addr, tel.peer_addr, sizeof(tel.peer_addr)) == 0)
+        tel_control_received(data, (size_t)len);
+}
+
 static void on_send(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
     (void)info;
+    bool control = false;
+    taskENTER_CRITICAL(&way_lock);
+    if (way_count > 0)
+    {
+        control   = way_control[way_first];
+        way_first = (way_first + 1) % ON_THE_WAY;
+        way_count--;
+    }
+    taskEXIT_CRITICAL(&way_lock);
+    if (control)
+    {
+        control_ok = status == ESP_NOW_SEND_SUCCESS;
+        xSemaphoreGive(control_sent);
+    }
     // Only an addressed frame is confirmed, so this says something about the dongle, not about a broadcast
     if (status == ESP_NOW_SEND_SUCCESS || !sending)
         unanswered = 0;
@@ -268,7 +339,10 @@ static void keep_channel(void)
     int64_t now = esp_timer_get_time() / 1000;
     if (now - tel.channel_check_ms < 1000)
         return;
-    tel.channel_check_ms      = now;
+    tel.channel_check_ms = now;
+    wifi_ps_type_t saving;
+    if (tel.encrypt && esp_wifi_get_ps(&saving) == ESP_OK && saving != WIFI_PS_NONE)
+        esp_wifi_set_ps(WIFI_PS_NONE); // a radio that sleeps in between misses what the dongle asks (B41)
     uint8_t primary           = 0;
     wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
     if (esp_wifi_get_channel(&primary, &second) != ESP_OK)
@@ -370,7 +444,7 @@ static void tick(void)
     {
         uint8_t frame[TEL_FRAME_LEN];
         tel_build_frame(&f, frame);
-        esp_err_t err = esp_now_send(tel.peer_addr, frame, TEL_FRAME_LEN);
+        esp_err_t err = send_frame(tel.peer_addr, frame, TEL_FRAME_LEN, false);
         tel.seq++; // only frames that are sent: a hole is a lost frame (TEL-03)
         tel.rejected = err == ESP_OK ? 0 : tel.rejected + 1;
         send_failing = tel.rejected >= 3;
@@ -435,6 +509,8 @@ static void tel_task(void *arg)
                 esp_now_register_send_cb(on_send);
                 check_peer();
                 ESP_LOGI(TAG, "ESP-NOW up, broadcasting on channel %d", tel.channel);
+                if (tel.encrypt && tel_control_start(tel.key) == ESP_OK)
+                    esp_now_register_recv_cb(on_receive);
             }
             else if ((++failures % 100) == 1)
                 ESP_LOGW(TAG, "ESP-NOW not up yet: %s", esp_err_to_name(err));
@@ -505,6 +581,13 @@ esp_err_t bean_telemetry_init(bean_context_t *ctx)
         ESP_LOGE(TAG, "could not register the WiFi event handler");
         tel.enabled = false; // the radio follows the flight as without telemetry
         return ESP_FAIL;
+    }
+    send_lock    = xSemaphoreCreateMutex();
+    control_sent = xSemaphoreCreateBinary();
+    if (send_lock == NULL || control_sent == NULL)
+    {
+        tel.enabled = false;
+        return ESP_ERR_NO_MEM;
     }
     if (xTaskCreatePinnedToCore(tel_task, "telemetry", 4096, NULL, TEL_PRIORITY, NULL, 0) != pdPASS)
     {

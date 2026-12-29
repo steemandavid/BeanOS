@@ -218,6 +218,17 @@ int log_csv(const uint8_t *data, int n, int chunk, char *out, int max)
     return flog_csv_finish(&c) ? (int)s.n : -1;
 }
 
+int log_settings(uint8_t *out, uint32_t time, const char *text)
+{
+    int n = 0;
+    for (size_t part = 0, k = 1; k > 0; part++)
+    {
+        k = flog_settings(out + n, time, text, part);
+        n += (int)k;
+    }
+    return n;
+}
+
 int log_summary(const uint8_t *data, int n, int chunk, double *out)
 {
     static flog_summarizer_t s;

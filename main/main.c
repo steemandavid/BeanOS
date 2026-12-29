@@ -236,11 +236,14 @@ void app_main()
         bean_ota_boot_check(imu_ok, baro_ok, bean_storage_ok() && !config_store_needs_review());
         bean_storage_keep_settings(); // not after a restart in flight: the next start does it
 
-        bean_beep_sound(NOTE_C6, 100);
-        bean_beep_sound(NOTE_E4, 100);
-        bean_beep_sound(NOTE_G4, 100);
-        bean_beep_sound(NOTE_C5, 100);
-        bean_beep_sound(NOTE_E5, 100);
+        if (config_store_live().buzzer) // B44
+        {
+            bean_beep_sound(NOTE_C6, 100);
+            bean_beep_sound(NOTE_E4, 100);
+            bean_beep_sound(NOTE_G4, 100);
+            bean_beep_sound(NOTE_C5, 100);
+            bean_beep_sound(NOTE_E5, 100);
+        }
     }
 
     // If powered by USB and not in development mode

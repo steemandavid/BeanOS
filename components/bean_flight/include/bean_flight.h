@@ -65,11 +65,6 @@ bool bean_flight_arm_code_ok(uint16_t code);
 // default. Returns true when the arm is allowed. A logger flight has no pyros, so it always passes.
 bool bean_flight_web_arm_allowed(const char *ap_password);
 
-// SAF-09 (FSD 483): a web arm of the pyros needs the operator to confirm the mechanical safety
-// switch is in place. Returns true when the arm is allowed. A logger flight has no pyros, so it
-// always passes.
-bool bean_flight_web_arm_allowed_switch(bool switch_confirmed);
-
 // SAF-11 (FSD 485): web commands that mutate the craft (arm, configure, update) need a login and
 // may not come from a foreign page. Origin checks the Origin header against the request's own
 // Host header; true when the command may proceed (no Origin = curl/ground station = allowed).
@@ -78,6 +73,7 @@ bool bean_flight_web_origin_allowed(const char *origin, const char *host);
 // Session: true when the presented token matches the stored one and the session is not expired.
 bool bean_flight_web_session_valid(const char *stored, const char *presented, int64_t now_ms, int64_t expiry_ms);
 
+void bean_flight_beep_saved(void); // a few tones going up: the settings are saved. Returns at once
 void bean_flight_get_status(bean_flight_status_t *status);
 bool bean_flight_in_flight(flight_state_t state); // flight confirmed and not landed
 void bean_flight_problem_text(uint32_t problems, char *text, size_t size);

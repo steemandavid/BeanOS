@@ -7,8 +7,8 @@
 | Chrome, Edge (Windows, Linux) | yes | yes |
 | Firefox | yes | no, it has no Web Serial |
 
-It uses two links. **WiFi** works on the ground: settings, arming, downloads. The **dongle** receives the radio in flight. The craft sends only from
-arming to disarming, so before arming the dongle shows nothing.
+It uses two links. **WiFi** works on the ground, for everything. The **dongle** receives the radio in flight. With a key it also controls the craft:
+settings, arming, disarming and the results of a flight. The page uses WiFi when it is there and changes to the radio by itself. Whole logs and new firmware need WiFi or USB.
 
 ![Configuration](images/gs-config.png)
 
@@ -17,25 +17,29 @@ arming to disarming, so before arming the dongle shows nothing.
 ## Set it up once
 
 1. Flash an ESP32-S3 or ESP32-C3 board with the [dongle firmware](../dongle/README.md).
-2. Join the WiFi of the craft. Open the page, click **WiFi to the craft** in the bar, enter `192.168.4.1` and connect.
+2. Join the WiFi of the craft. Open the page, click **link to the craft** in the bar, enter `192.168.4.1` and connect.
 3. *Configuration*, *Radio*: switch telemetry on and choose a channel. Save and restart the craft.
 4. Set the dongle to the same channel, with the button on the *Arming* tab, or with the command `channel <number>` in a serial monitor. It remembers the channel.
 5. Click **Radio** in the bar, *Connect dongle*, and choose the port. Only one program at a time can use that port.
 
-For encrypted frames, set a key and the address of the dongle on the craft, and the key and the address of the craft on the dongle. See the
+For control over the radio and encrypted frames, set a key and the address of the dongle on the craft, and the key and the address of the craft on the dongle. See the
 [dongle guide](../dongle/README.md#encryption).
 
 ## The bar
 
-Always visible: phase, armed or not, WiFi, age of the radio data, battery, recording, and **Disarm**. Old data turns grey and shows its age. When the
+Always visible: phase, armed or not, the link to the craft (WiFi or radio), age of the radio data, battery, recording, and **Disarm**. Old data turns grey and shows its age. When the
 craft does not answer, it says *may be ARMED* rather than the last known state.
+
+## The large button
+
+Top right, on every tab in the same place: the next step. *Save and continue*, *Arm…*, *Next: Flight*, *Disarm…*, *I found the rocket*, *Ready for next flight*. After every change it waits a moment, so a double click never does two steps.
 
 ## The tabs
 
 ### 1. Configuration
 
 Left: the rocket class with the normal descent speeds, what will happen in this flight in plain words, and warnings. Right: all [settings](CONFIGURATION.md)
-in groups. *Maintenance* has the restart, the firmware update and the screen: dark, or black on white for a field in the sun.
+in groups. *Maintenance* has the restart, the firmware update, the screen (dark, or black on white for a field in the sun) and the sounds. *Signals* has the lights and the buzzer of the craft.
 
 The rocket class and its speeds stay on the laptop. They are estimates and only matter for the verdict in flight. Change them to fit your rocket.
 
@@ -46,26 +50,42 @@ The rocket class and its speeds stay on the laptop. They are estimates and only 
 A list of eight points gives **GO** or **NO-GO**: craft ready, upright, battery, memory, settings, telemetry, dongle and recording. The list only warns. The
 craft itself decides about arming.
 
-After arming, wait for *Radio frames arriving, safe to walk away*. The radio cannot be tested before that.
+After arming, wait for *Radio frames arriving, safe to walk away*. With a radio key the page also checks before arming that the craft answers.
 
-**Record to a file** before the flight. All frames stay in memory anyway, but a file also survives a closed browser.
+**`! WARN`** does not stop you: read it and decide. For example when the lights or the buzzer are off in the settings.
+
+**Recording starts by itself at the arming**, one file for each flight, such as `skybean_2026-12-28_14-05-33.bin`. The settings of the flight are in the file, without passwords or keys.
+
+- **Choose a folder once.** Until then the panel is yellow. Choose or make a folder *inside* Documents, for example `Documents/SkyBean`. Chrome refuses your home folder, Desktop, Documents and Downloads themselves, with the message "it contains system files".
+- The page remembers the folder. Chrome can ask once per visit if the page may write there, when you click *Arm…*.
+- **Without a folder**, and in Firefox, each flight goes to your Downloads folder by itself, 5 s after the landing, or when the radio is lost for a minute.
+- When the page is closed or crashes before that, it offers to save the flight the next time you open it.
 
 ### 3. Flight
 
 ![Flight](images/gs-flight.png)
 
-The page jumps here once, at launch. The verdict is the worst rule that applies:
+The page jumps here once, at launch. The arrows show the order of the flight: Arm, Launch, Burnout, Apogee, Drogue, Main, Landed. A step that is late or missing turns red.
+
+The verdict is the worst rule that applies:
 
 | Verdict | When |
 |---|---|
 | **NOMINAL** | Nothing below applies |
 | **CHECK** | Descent speed outside the normal range, outside the band of the simulation for more than 1 s, tilt above 30° in the climb, a storage fault or settings warning, a restart in flight, more than 20 % lost packets, or the last packet is older than 3 s |
 | **PROBLEM** | A sensor fault, a parachute that did not fire when it should or had not fired at the landing, falling more than 1.5 times too fast, or falling faster than 10 m/s for 2 s before the craft saw the highest point |
-| **NO DATA** | No packet for 10 s |
+| **NO DATA** | No packet for 10 s while the craft is armed or flying |
+| **NOT ARMED** | The craft sends flight data only from arming to disarming |
 
 The verdict informs you. It never sends anything to the craft.
 
-The 3D rocket turns with the craft. There is no compass, so the direction it points to can drift. After a gap in the measurements the orientation is unknown until landing.
+The 3D rocket turns with the craft. Move the mouse over a chart and it shows the orientation at that moment. For a flight opened from the craft's own log only the tilt is known, not to which side. There is no compass, so the direction it points to can drift. After a gap in the measurements the orientation is unknown until landing.
+
+**Sounds**: the laptop beeps at arming, disarming, launch, highest point, each parachute, landing, a PROBLEM, and when the radio is lost and comes back. Where the craft has a tune for it, the laptop uses the same one. Switch it off or test it on the tab *Configuration*, under *Maintenance*. A browser gives no sound before your first click in the page.
+
+**Last packet**: the craft sends flight data only from arming to disarming. Outside that time the page shows the age of the last answer over the radio, and NOT ARMED instead of NO DATA.
+
+**Zoom**: drag over a part of a chart, or use the wheel. All charts follow. Double click shows the whole flight again.
 
 **Compare with** draws a height, an earlier recording, or an OpenRocket simulation in the charts.
 
@@ -75,12 +95,14 @@ The 3D rocket turns with the craft. There is no compass, so the direction it poi
 
 **Charges first.** Every pyro channel of which it is not certain that it fired shows *charge may be LIVE*, also when data is missing. *Not used* appears only when the page read the settings while this craft was armed or after its landing; otherwise the settings are not proven, and the verdict says so with CHECK. *Pulse sent* only means that there was a pulse.
 
-Then the results of the radio, next to those from the log of the craft and of the simulation. Here you also download the data and play a recording.
+Then the results of the radio, next to those from the log of the craft and of the simulation. Here you also download the data and open a flight: a recording of this page or a log of the craft (`flight_001.bin`), from disk or over WiFi. *Its settings* shows what it flew with, when the file has it.
 
 ### 5. Logs
 
+![Logs](images/gs-logs.png)
+
 All files on the craft. Select several to download or delete. The list shows which files this browser has already downloaded. A file counts as downloaded only when it
-arrived completely, but the page cannot see whether the browser really kept it. Look in the download folder before you delete a flight from the craft.
+arrived completely, but the page cannot see whether the browser really kept it. Look in your Downloads folder before you delete a flight from the craft.
 
 ## OpenRocket
 

@@ -39,7 +39,7 @@ reference such as "FSD 13.2" is a chapter of it. This page tells in short what t
 | LOG-01, LOG-02, LOG-03 | What is logged; the rates; 3 s before launch |
 | LOG-04, LOG-05, LOG-06 | No loss in the fast phase; at most the last second at a power loss; never delete flights |
 | LOG-07, LOG-08 | Limits of 1.2 MB and 150 kB; fast logging for at most 60 s |
-| LOG-09, LOG-10, LOG-11 | Mark values at the sensor limit; no file after a false start; the same CSV everywhere |
+| LOG-09, LOG-10, LOG-11, LOG-12 | Mark values at the sensor limit; no file after a false start; the same CSV everywhere; the settings in the log |
 
 ## Arming, battery, settings, web page: ARM, BAT, CFG, WEB
 
@@ -63,7 +63,7 @@ reference such as "FSD 13.2" is a chapter of it. This page tells in short what t
 | SAF-03 | Fire only when set, armed, confirmed and in the right phase |
 | SAF-04, SAF-05 | One channel at a time, the pulse always ends; disarm works at once |
 | SAF-06 | Automatic arming of pyros: own setting, 30 s still and upright |
-| SAF-07, SAF-09, SAF-12 | Own password; mechanical switch; 4-digit code |
+| SAF-07, SAF-09, SAF-12 | Own password; mechanical switch (in the guide, no question on the page since 2026-12-28); 4-digit code |
 | SAF-08 | Survive the voltage drop of a pulse |
 | SAF-10 | Disarm when laid down |
 | SAF-11 | Login, and no commands from another web page |
@@ -81,6 +81,7 @@ reference such as "FSD 13.2" is a chapter of it. This page tells in short what t
 | TEL-06, TEL-07, TEL-08, TEL-09 | Settings; arming; protection; no commands in flight |
 | TEL-10, TEL-11 | No internet or installation; European radio rules |
 | TEL-12 to TEL-18 | Tabs; no scrolling; the bar; age of the last packet; verdict; GO list; live charges |
+| TEL-23 to TEL-27 | Control over the radio; one button for the next step; zoom; opening a log of the craft; sounds at events |
 | TEL-19 to TEL-22 | OpenRocket; sunlight screen; list of logs; orientation in 3D |
 | OTA-01 to OTA-04 | Two slots; upload by the user; only before arming; only signed and complete |
 | OTA-05 to OTA-08 | Go back when it fails; survive a power loss; keep flights and settings; USB always works |
@@ -101,6 +102,11 @@ reference such as "FSD 13.2" is a chapter of it. This page tells in short what t
 | B34 | No two-stage version |
 | B35, B36 | A launch seen only by the barometer needs a push too; no free action of a pyro below 15 m on the way down |
 | B37, B38, B39 | Tabs of the ground station; descent speeds per rocket class; OpenRocket |
+| B40 | Fixed mounting: LEDs to the nose, connectors to the tail |
+| B41, B42 | Control over the radio, no question about the mechanical switch; automatic recording and one button for the next step |
+| B43 | The main from 15 m, with a warning below 40 m |
+| B44 | Lights and buzzer can be off. The battery warnings and the sounds after landing stay on |
+| B45, B46 | Tones after saving and sounds in the ground station; without a folder a recording goes to Downloads |
 
 ## Open questions: O
 

@@ -20,7 +20,7 @@ class Device:
     def __init__(s):
         s.dir = tempfile.mkdtemp(); s.config = cfg.DEFAULTS; cfg.save(s.dir, s.config); s.state = "PRELAUNCH"; s.restart = False; s.warnings = ""; s.posts = []; s.boot = time.time(); s.files = {}; s.reboots = 0
         s.session = None; s.expiry = 0; s.wrong = 0; s.closed = 0; s.running = s.password(); s.code = None; s.code_until = 0; s.attempts = 0; s.review = False
-        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0; s.battery = 3950; s.telemetry_problem = ""; s.silent = False; s.sensors = {}; s.sizes = {}; s.active = set()                 # V7 OTA (B31/B32)
+        s.ota_pending = False; s.ota_pub = None; s.ota_accepted = 0; s.battery = 3950; s.telemetry_problem = ""; s.silent = False; s.sensors = {}; s.sizes = {}; s.active = set(); s.data = {}; s.mac = "D0:CF:13:09:B5:C0"                 # V7 OTA (B31/B32)
     def password(s): return s.config["bean_webui"]["wifi"]["ap"]["password"]
     def recovery(s): return any(v.get("function") != "off" for k, v in s.config.get("act", {}).items() if k[0] == "p")      # B25: any pyro function
     def ground(s): return s.state in ("PRELAUNCH", "LANDED")
@@ -48,13 +48,12 @@ class Device:
             if s.password() in ("", "skybean123"): return no("change the public WiFi password before arming the pyros")
             if s.running in ("", "skybean123"): return no("restart the device first, the WiFi still uses the old password")
             if code is None: return no("arm code required")
-            if b.get("switch_confirmed") is not True: return no("confirm the mechanical safety switch is in place before arming the pyros")
             if not s.code_ok(code): return no("arm code wrong or expired")
         if s.state != "PRELAUNCH": return no("not possible in this flight state")
         if s.review: return no("settings were damaged or repaired, check and save them first")
         s.state = "ARMED"; return 200, s.status()
     def status(s):
-        return dict(armed=s.state == "ARMED", flight_state=s.state, ready=not s.review, problems="settings were damaged or repaired, check and save them first" if s.review else "", config_warnings=s.warnings, config_needs_review=s.review, restart_needed=s.restart, slow_only=False, free_kb=1936, max_height_m=0, longest_gap_us=3000,
+        return dict(mac=s.mac, tilt=1, height_m=0.2, armed=s.state == "ARMED", flight_state=s.state, ready=not s.review, problems="settings were damaged or repaired, check and save them first" if s.review else "", config_warnings=s.warnings, config_needs_review=s.review, restart_needed=s.restart, slow_only=False, free_kb=1936, max_height_m=0, longest_gap_us=3000,
                     missed_samples=0, dropped_records=0, battery_mv=s.battery, usb_powered=False, charging=False, uptime_ms=int((time.time()-s.boot)*1000), fw_version="fake", idf_version="-", free_heap=90000,
                     ota_confirm_pending=s.ota_pending, telemetry_problem=s.telemetry_problem)
     def disarm(s):                                                       # bean_flight_disarm: not in flight; LAUNCH is not confirmed yet
@@ -86,7 +85,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send(s, code, body, typ="application/json", extra={}, private=False):
         """private: set_cors_private, for the login, the arm code and a refused command. Otherwise set_cors"""
         cors = ({"Access-Control-Allow-Origin": "null"} if s.headers.get("Origin") == "null" else {}) if private else {"Access-Control-Allow-Origin": "*"}
-        b = body.encode() if isinstance(body, str) else json.dumps(body).encode(); s.send_response(code)
+        b = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body).encode(); s.send_response(code)
         for k, v in {"Content-Type": typ, "Content-Length": len(b), **cors, **extra}.items(): s.send_header(k, str(v))
         s.end_headers(); s.wfile.write(b)
     def error(s, code, text): s.send(code, text, "text/html")
@@ -107,7 +106,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif u.path == "/api/armcode":
             if s.allowed(): s.send(200, d.new_code(), private=True)
         elif u.path in ("/api/logs/summary", "/api/logs/download") and not d.ground(): s.send(409, {"error": "logs can be read before arming or after landing"})
-        elif u.path == "/api/logs/download": s.send(200, "log" if "format" in q else "x" * d.sizes.get(name, 200000), "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'}) if name in d.files else s.error(404, "no such log")
+        elif u.path == "/api/logs/download": s.send(200, "log" if "format" in q else d.data.get(name) or "x" * d.sizes.get(name, 200000), "application/octet-stream", {"Content-Disposition": f'attachment; filename="{name}"'}) if name in d.files else s.error(404, "no such log")
         elif u.path == "/api/logs": s.send(200, {"files": [dict(name=n, size=d.sizes.get(n, 200000), active=n in d.active) for n in d.files]})
         elif u.path == "/api/logs/summary": r = d.files.get(name); s.send(200, r) if r else s.error(500, "no flight in this file")
         elif u.path == "/api/config": s.send(200, json.dumps(cfg.public(d.config), indent=1), extra={"Content-Disposition": 'attachment; filename="skybean-settings.json"'} if "download" in q else {})

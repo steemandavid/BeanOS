@@ -90,7 +90,7 @@ class SafetyRules(unittest.TestCase):                                     # m5 o
         for tilt in (90, 165, 180): s.assertEqual(Flight(DUAL, HIGH, stay=1, end=2, tilt=tilt).refused, Flight(DUAL, HIGH, stay=1, end=2, tilt=30).refused, tilt); s.assertTrue(Flight(DUAL, HIGH, stay=1, end=2, tilt=tilt).refused, tilt)
         f = Flight(DUAL, {**HIGH, "auto_arm_on_boot": True, "auto_arm_pyros": True}, auto=1, stay=1, pad=0, end=60, tilt=180); s.assertEqual([p for _, p in f.pyros if p == 1], [])
     def test_a_refusal_gives_the_reason(s):                                # the answer of POST /api/arm was empty for the tilt
-        for why, text in (({"tilt": 25}, "20 degrees"), ({"tilt": 180}, "LEDs must point up"), ({"battery": 3450}, "battery"), ({"review": 1}, "settings"), ({"free_kb": 100}, "150 kB")):
+        for why, text in (({"tilt": 25}, "20 degrees"), ({"tilt": 180}, "LEDs pointing up and connectors down"), ({"battery": 3450}, "battery"), ({"review": 1}, "settings"), ({"free_kb": 100}, "150 kB")):
             f = Flight(DUAL, HIGH, stay=1, end=2, **why); s.assertIn(text, f.why, why); s.assertNotIn(";", f.why, why)
         f = Flight(DUAL, HIGH, stay=1, end=2, tilt=25, battery=3450); s.assertIn("battery", f.why); s.assertIn("20 degrees", f.why)
     def test_laid_down_it_disarms_itself(s):                               # SAF-10
@@ -103,6 +103,16 @@ class SafetyRules(unittest.TestCase):                                     # m5 o
         auto = lambda **k: {**HIGH, "auto_arm_on_boot": True, "auto_arm_pyros": True, **k}
         f = Flight(DUAL, auto(), auto=1, stay=1, pad=0, end=60); s.assertIsNotNone(f.reached(ARMED)); on = next(t for t, p in f.pyros if p == 1); s.assertAlmostEqual(on, 22, delta=.3)       # armed 8 s before t = 0
         f = Flight(DUAL, auto(auto_arm_pyros=False), auto=1, stay=1, pad=0, end=60); s.assertIsNone(f.reached(ARMED)); s.assertEqual([p for _, p in f.pyros], [0])
+
+class Sounds(unittest.TestCase):                                           # B44
+    def test_buzzer_off_keeps_the_battery_and_the_landing(s):
+        for kw in (dict(state=PRELAUNCH, battery=1), dict(state=PRELAUNCH, battery=2), dict(state=LANDED), dict(state=LANDED, battery=1), dict(state=LANDED, battery=2)):
+            on = tones(**kw); s.assertGreater(len(on), 10, kw); s.assertEqual(tones(buzzer=False, **kw), on, kw)
+        s.assertEqual(tones(LANDED, buzzer=False)[:6], [2637] * 3 + [2093, 3136, 4699])        # 12 m: 1 and 2 beeps, then the search signal
+    def test_buzzer_off_silences_the_rest(s):
+        for kw in (dict(state=ARMED), dict(state=ARMED, pyros=True), dict(state=PRELAUNCH, fault=True), dict(state=PRELAUNCH, saved=True)):
+            s.assertTrue(tones(**kw), kw); s.assertEqual(tones(buzzer=False, **kw), [], kw)
+        s.assertEqual(tones(PRELAUNCH, saved=True), [1047, 1319, 1568, 2093]); s.assertEqual(tones(ARMED, battery=2), []); s.assertEqual(tones(DROGUE, battery=2), [])
 
 class Orientation(unittest.TestCase):                                      # TEL-22
     def test_one_reading_at_the_limit_is_enough(s):                        # m8: the average of a step hides it

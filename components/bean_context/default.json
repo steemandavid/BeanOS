@@ -50,5 +50,9 @@
         "channel": 1,
         "key": "",
         "dongle_mac": ""
+    },
+    "signals": {
+        "leds": true,
+        "buzzer": true
     }
 }

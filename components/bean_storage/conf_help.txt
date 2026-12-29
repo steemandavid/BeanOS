@@ -16,7 +16,8 @@ flight
   launch_accel_g      Net acceleration that counts as a launch, in g. 1.5 to 5. Default 2
   imu_fast_hz         Samples per second from launch to 3 s after apogee. 100, 200 or 400. Default 400
   imu_slow_hz         Samples per second during the descent. 10, 25, 50 or 100. Default 25
-  main_altitude_m     The main parachute opens below this altitude, in m. 50 to 500. Default 150
+  main_altitude_m     The main parachute opens below this altitude, in m. 15 to 500. Default 150.
+                      Below 40 m it may not open in time
   fl17                With a main parachute function: true or false. Fallback for a main
                       parachute that does not open: fire it when falling faster than 50 m/s,
                       3 s after the drogue. Default false
@@ -80,3 +81,8 @@ telemetry
                       aa:bb:cc:dd:ee:ff, unicast only. ESP-NOW cannot encrypt
                       broadcast, so with a key set the frames go to this address as
                       a unicast peer. Empty: open broadcast, no encryption. Needs a restart
+
+signals
+  leds                true or false. False keeps both lights off, to save the battery. Default true
+  buzzer              true or false. False: no sound when armed, for a fault, at the start or after saving.
+                      The battery warnings and the sounds after landing always stay on. Default true

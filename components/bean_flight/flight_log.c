@@ -88,6 +88,8 @@ size_t flog_record_size(uint8_t type)
         return 8;
     case FLOG_DROPPED:
         return 10;
+    case FLOG_SETTINGS:
+        return 64;
     default:
         return 0;
     }
@@ -161,6 +163,22 @@ size_t flog_battery(uint8_t *out, uint32_t time, int millivolt)
 size_t flog_dropped(uint8_t *out, uint32_t time, uint32_t total)
 {
     return finish(out, put32(begin(out, FLOG_DROPPED, time), total));
+}
+
+size_t flog_settings(uint8_t *out, uint32_t time, const char *text, size_t part)
+{
+    size_t length = strlen(text), parts = (length + FLOG_TEXT_PART - 1) / FLOG_TEXT_PART;
+    if (part >= parts || parts > 255)
+    {
+        return 0;
+    }
+    uint8_t *p  = begin(out, FLOG_SETTINGS, time);
+    size_t left = length - part * FLOG_TEXT_PART;
+    *p++        = (uint8_t)part;
+    *p++        = (uint8_t)parts;
+    memset(p, 0, FLOG_TEXT_PART);
+    memcpy(p, text + part * FLOG_TEXT_PART, left < FLOG_TEXT_PART ? left : FLOG_TEXT_PART);
+    return finish(out, p + FLOG_TEXT_PART);
 }
 
 void flog_encode_header(const flog_header_t *h, uint8_t out[FLOG_HEADER_SIZE])
@@ -328,6 +346,7 @@ bool flog_reader_feed(flog_reader_t *r, const uint8_t *data, size_t length)
 #define END_BLOCKS  32 // 8 s at rest after the landing
 #define LAND_BAND   2.0f // m around the final height
 #define SPEED_TIME  16 // blocks, 4 s
+#define SHORT_FALL  24 // blocks, 6 s: not certain that the speed is steady
 
 static void next_block(flog_summarizer_t *s)
 {
@@ -431,6 +450,42 @@ bool flog_summary_feed(flog_summarizer_t *s, const uint8_t *data, size_t length)
     return flog_reader_feed(&s->reader, data, length);
 }
 
+static bool in_air(float height, float ground)
+{
+    return !isnan(height) && height > ground + LAND_BAND;
+}
+
+static double det3(const double a[3], const double b[3], const double c[3])
+{
+    return a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+}
+
+// Speed at the touchdown from the sums of x^k and of height * x^k, x = seconds before the last block. left: height of
+// that block above the ground, *more: the time it still needs. A short fall can still go faster and faster: then it
+// counts with its acceleration. 0 = not known
+static double touchdown(const double sx[5], const double sh[3], bool is_short, double left, double *more)
+{
+    double n = sx[0];
+    if (is_short && n >= 6)
+    {
+        double d = det3(sx, sx + 1, sx + 2);
+        if (d > 0)
+        {
+            double v = -det3(sx, sh, sx + 2) / d, a = -2 * det3(sx, sx + 1, sh) / d;
+            if (v > 0.5 && a > 1)
+            {
+                double at_end = sqrt(v * v + 2 * a * left);
+                *more         = 2 * left / (v + at_end);
+                return at_end;
+            }
+        }
+    }
+    double d = n * sx[2] - sx[1] * sx[1];
+    double v = n < 4 || d <= 0 ? 0 : -(n * sh[1] - sx[1] * sh[0]) / d;
+    *more    = v > 0.5 ? left / v : 0;
+    return v > 0.5 ? v : 0;
+}
+
 static void find_landing(flog_summarizer_t *s)
 {
     const float *h = s->heights;
@@ -455,8 +510,9 @@ static void find_landing(flog_summarizer_t *s)
         return;
     }
     float ground = (float)(sum / n);
-    size_t last  = end; // last block above the band
-    while (last > s->apogee && (isnan(h[last - 1]) || fabsf(h[last - 1] - ground) <= LAND_BAND))
+    // Nothing flies below the place where it lands: that is the pressure of a charge or of the impact
+    size_t last = end; // last block in the air
+    while (last > s->apogee && !in_air(h[last - 1], ground))
     {
         last--;
     }
@@ -464,36 +520,32 @@ static void find_landing(flog_summarizer_t *s)
     {
         return;
     }
-    // Straight line through the last 4 s in the air
-    size_t first = last > s->apogee + SPEED_TIME ? last - SPEED_TIME : s->apogee;
-    double st = 0, sh = 0, stt = 0, sth = 0;
-    n = 0;
-    for (size_t i = first; i < last; i++)
+    float left   = h[last - 1] - ground;
+    double sx[5] = { 0 }, sh[3] = { 0 };
+    for (size_t i = last > s->apogee + SPEED_TIME ? last - SPEED_TIME : s->apogee; i < last; i++)
     {
-        if (!isnan(h[i]))
+        if (in_air(h[i], ground))
         {
-            double x = (double)(i - first) * 0.25;
-            st += x;
-            sh += h[i];
-            stt += x * x;
-            sth += x * h[i];
-            n++;
+            double x = -0.25 * (double)(last - 1 - i), power = 1;
+            for (int k = 0; k < 5; k++, power *= x)
+            {
+                sx[k] += power;
+                if (k < 3)
+                {
+                    sh[k] += power * h[i];
+                }
+            }
         }
     }
-    double d = n * stt - st * st;
-    if (n < 4 || d <= 0)
-    {
-        return;
-    }
-    double speed = -(n * sth - st * sh) / d;
-    if (speed <= 0.5)
+    double more, speed = touchdown(sx, sh, last - s->apogee <= SHORT_FALL, left, &more);
+    if (speed <= 0)
     {
         return;
     }
     s->result.landed        = true;
     s->result.landing_speed = (float)speed;
     // Middle of the last block, plus the time for the rest of the way down
-    s->result.duration_s = (float)(((double)last - 0.5) * 0.25 + fmax(0, h[last - 1] - ground) / speed);
+    s->result.duration_s = (float)(((double)last - 0.5) * 0.25 + more);
 }
 
 bool flog_summary_finish(flog_summarizer_t *s, flog_summary_t *result)

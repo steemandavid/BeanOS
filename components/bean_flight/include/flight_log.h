@@ -14,7 +14,8 @@ extern "C"
 
 #define FLOG_VERSION     1
 #define FLOG_HEADER_SIZE 80
-#define FLOG_MAX_RECORD  32
+#define FLOG_MAX_RECORD  64
+#define FLOG_TEXT_PART   56 // bytes of the settings in one record
 #define FLOG_TICK_US     100 // time step in the records
 #define FLOG_SATURATED   32100 // raw value that counts as "at the limit" (98 % of the range)
 
@@ -27,6 +28,8 @@ extern "C"
           'V', // 25: time4 type1 from1 to1 reason1 height4 velocity2 inertial2 baro2 tilt2 timer2 (0.1 s) flags1
         FLOG_BATTERY = 'P', // 8: time4 millivolt2
         FLOG_DROPPED = 'D', // 10: time4 total4, records lost so far
+        FLOG_SETTINGS =
+          'C', // 64: time4 part1 parts1 text56. The settings of this flight as JSON, without secrets, after the header
     } flog_type_t;
 
     typedef struct
@@ -53,6 +56,8 @@ extern "C"
     size_t flog_event(uint8_t *out, uint32_t time, const flight_event_t *event);
     size_t flog_battery(uint8_t *out, uint32_t time, int millivolt);
     size_t flog_dropped(uint8_t *out, uint32_t time, uint32_t total);
+    // Part number part of the settings. 0 = no such part. The rest of the last part is zero
+    size_t flog_settings(uint8_t *out, uint32_t time, const char *text, size_t part);
 
     // Ring buffer of whole records. The caller provides locking.
     typedef struct
@@ -94,7 +99,7 @@ extern "C"
         bool accel_limited; // the sensor was at its limit: the real value is higher
         bool landed; // the next two are valid
         float duration_s; // launch to touchdown
-        float landing_speed; // m/s, over the last 4 s before touchdown
+        float landing_speed; // m/s, over the last 4 s before touchdown. At the touchdown itself when the fall is short
     } flog_summary_t;
 
     typedef struct

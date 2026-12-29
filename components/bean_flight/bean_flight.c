@@ -2,6 +2,7 @@
 #include "attitude.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "bean_altimeter.h"
 #include "bean_battery.h"
@@ -12,6 +13,7 @@
 #include "bean_servo.h"
 #include "bean_signals.h"
 #include "bean_storage.h"
+#include "config_rules.h"
 #include "act_logic.h"
 #include "act_run.h"
 #include "driver/gptimer.h"
@@ -71,7 +73,7 @@ typedef struct
     int apogee_channel; // 0..3, the configured apogee channel
     // pyro / recovery (V4): the dual deploy
     bool recovery_dual; // true when flight.recovery is "dual" (drogue + main)
-    float main_altitude_m; // 50..500, the main parachute altitude (FL-08)
+    float main_altitude_m; // 15..500, the main parachute altitude (FL-08)
     int main_channel; // 0..3, the configured main parachute channel
     bool fl17; // FL-17 (FSD 265): fire the main on fast descent 3 s after the drogue; default off
     int pulse_ms; // 100..2000, the configured pulse
@@ -397,6 +399,10 @@ void bean_flight_load_settings(void)
     taskENTER_CRITICAL(&lock);
     settings = s;
     taskEXIT_CRITICAL(&lock);
+
+    char *text = config_for_log(config_store_get());
+    recorder_set_settings(text != NULL ? text : "");
+    free(text);
 }
 
 void bean_flight_get_status(bean_flight_status_t *out)
@@ -429,7 +435,9 @@ void bean_flight_problem_text(uint32_t problems, char *text, size_t size)
         { BEAN_FAULT_PYRO, "pyros cannot be armed: already fired or not working, restart the device" },
         { BEAN_FAULT_CONFIG, "settings were damaged or repaired, check and save them first" },
         { BEAN_WARN_SPACE, "less than 1.2 MB free, a very long flight may not fit" },
-        { BEAN_WARN_TILT, "more than 20 degrees from vertical, the LEDs must point up" },
+        { BEAN_WARN_TILT,
+          "more than 20 degrees from vertical, flight computer orientated with the LEDs pointing up and "
+          "connectors down" },
         { BEAN_WARN_AUTO_PYRO, "automatic arming is not enabled for pyros, arm by hand" },
     };
     size_t n = 0;
@@ -1492,7 +1500,7 @@ static esp_err_t arm(const char *who, uint32_t accepted, bool auto_arm_path)
     refused_for    = faults | (tilt_refused ? BEAN_WARN_TILT : 0);
     taskEXIT_CRITICAL(&lock);
 
-    char text[320];
+    char text[512];
     bean_flight_problem_text(faults != 0 ? faults : s.problems, text, sizeof(text));
     if (err == ESP_OK)
     {
@@ -1578,17 +1586,6 @@ bool bean_flight_web_arm_allowed(const char *ap_password)
 {
     taskENTER_CRITICAL(&lock);
     bool ok = !has_pyros(&settings) || !pyro_web_arm_refused_password(ap_password);
-    taskEXIT_CRITICAL(&lock);
-    return ok;
-}
-
-// SAF-09 (FSD 483): a web arm of a pyro flight is refused without the operator's confirmation that
-// the mechanical safety switch is in place. "Wapenen zonder bevestiging wordt geweigerd". A logger
-// flight has no pyros, so it always passes.
-bool bean_flight_web_arm_allowed_switch(bool switch_confirmed)
-{
-    taskENTER_CRITICAL(&lock);
-    bool ok = !pyro_web_arm_refused_switch(has_pyros(&settings), switch_confirmed);
     taskEXIT_CRITICAL(&lock);
     return ok;
 }

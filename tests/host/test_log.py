@@ -1,5 +1,5 @@
 """Ring buffer, record format and CSV (LOG-03, LOG-04, LOG-05, LOG-09, LOG-11)"""
-import ctypes, io, os, random, struct, subprocess, sys, tempfile, unittest
+import ctypes, io, json, os, random, struct, subprocess, sys, tempfile, unittest
 from flightlib import *
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import flightlog
@@ -12,6 +12,8 @@ def head(ground=100800., launch=50000): b = ctypes.create_string_buffer(80); L.l
 def c_csv(b, chunk=2048): o = ctypes.create_string_buffer(1 << 24); n = L.log_csv(b, len(b), chunk, o, 1 << 24); return None if n < 0 else o.raw[:n].decode()
 def py_csv(b): o = io.StringIO(); s = flightlog.convert(b, o); return o.getvalue(), s
 
+def settings(cfg, launch=50000): o = ctypes.create_string_buffer(8192); n = L.log_settings(o, u32(launch), json.dumps(cfg, separators=(",", ":")).encode()); return o.raw[:n]
+
 class Log(unittest.TestCase):
     def flight(s, n=3000, launch=50000, seed=1):
         r = random.Random(seed); F = Flight(0); F.step(0, 100800, (9.8, 0, 0)); F.arm(); b = head(launch=launch); L.log_reset(4096)
@@ -23,6 +25,16 @@ class Log(unittest.TestCase):
             if k % 40 == 0: L.log_put_flight(t % 2**32, F.p, k % 80 == 0, 0)
             b += get()
         s.assertEqual(L.log_lost(), 0); return b
+    def test_the_settings_are_in_the_log(s):                             # LOG-12
+        import configlib
+        cfg = json.loads(json.dumps(configlib.DEFAULTS)); cfg["telemetry"].update(key="radio-secret", dongle_mac="aa:bb:cc:dd:ee:ff")
+        cfg["bean_webui"]["wifi"]["ap"]["password"] = "pad-secret"; cfg["bean_webui"]["wifi"]["sta"].update(ssid="my-home", password="home-secret")
+        kept = configlib.for_log(cfg); t = json.dumps(kept)
+        for word in ("secret", "my-home", "\"wifi\"", "dd:ee"): s.assertNotIn(word, t)
+        s.assertEqual((kept["flight"], kept["act"]), (cfg["flight"], cfg["act"])); s.assertLess(len(json.dumps(kept, separators=(",", ":"))), 1500)     # 1680 fit
+        b = s.flight(); c = b[:80]+settings(kept)+b[80:]; s.assertIsNone(flightlog.settings(b)); s.assertEqual(flightlog.settings(c), kept)
+        s.assertEqual(py_csv(c), py_csv(b)); s.assertEqual(c_csv(c), c_csv(b)); bad = bytearray(c); bad[300] ^= 1; s.assertIsNone(flightlog.settings(bytes(bad)))
+        for n in (1, 55, 56, 57, 112): s.assertEqual(len(settings("x"*(n-2) if n > 1 else 1)), 64*((n+55)//56), n)
     def test_csv_same_on_device_and_pc(s):                               # LOG-11
         for seed in range(5):
             b = s.flight(seed=seed); p, info = py_csv(b)

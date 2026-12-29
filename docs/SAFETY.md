@@ -5,7 +5,9 @@ projectile. Read this page completely before you connect anything to P0 to P3.
 
 ## What has not been proven
 
-- **No real flight.** The flight logic ran on recorded flights of other rockets and on simulated ones.
+- **No parachute opened by the SkyBean in a real flight.** There were two real flights (2026-12-28, 23 and 31 m) with nothing
+  connected to the outputs. The decision for the drogue came 0.1 to 0.2 s after the highest point. Both rockets came down
+  without an open parachute, because the delay of the motor was too long for them.
 - **No measured pyro pulse.** The outputs have not been measured with an instrument, a load or an igniter.
 - **No measured start-up behaviour of the pins.** The firmware drives the four outputs low as its first action. What the
   pins do in the short time before that is not measured, and it is not known if the board has pull-down resistors.
@@ -43,7 +45,7 @@ consider an igniter, and keep an independent back-up.
 | Lock | Rule |
 |---|---|
 | A flight must be confirmed | Nothing fires before the rocket has passed 15 m, or gave a long enough push when the barometer fails |
-| Arm code | Arming a pyro flight from a page needs a login, a confirmation of the mechanical switch, and a 4-digit code that expires after 60 seconds |
+| Arm code | Arming a pyro flight from a page needs a login and a 4-digit code that expires after 60 seconds. The page does not ask about the mechanical switch: checking it is up to you |
 | Factory password | A pyro flight cannot be armed from a page while the WiFi password is still `skybean123` |
 | Upright | A pyro flight cannot be armed more than 20° from vertical |
 | Laid down | The device disarms itself when an armed rocket lies more than 45° from vertical, still, for 5 seconds |
@@ -51,6 +53,7 @@ consider an igniter, and keep an independent back-up.
 | One at a time | Two channels never fire together, and each channel fires once per flight |
 | On the ground | No pyro fires after landing |
 | Restart in flight | The pyros stay armed and the flight goes on. After a full power loss, or more than 10 seconds off, they stay disarmed |
+| Control over the radio | Only with a telemetry key and the address of the dongle. The same login and code as over WiFi; a recorded command never works again |
 | Commands in flight | The device accepts none, also no disarm, from the confirmation of the flight until landing |
 | Damaged settings | No pyro can be armed until you have checked and saved them |
 
@@ -63,6 +66,10 @@ Any function on P0 to P3 makes it a pyro flight with all these locks, also a fre
 
 - **A back-up always fires**, one second after the parachute it backs up, also when that parachute opened well. The device
   cannot see if a parachute opened.
+- **A low main leaves little time.** The main can be set down to 15 m. In a simulated flight with 15 m it fired at 12 m, falling
+  at 10 m/s: about a second before the ground. Below 40 m the settings warn, but nothing stops you.
+- **With the lights and the buzzer off, nothing on the device shows that it is armed.** Only the battery warnings and the
+  sounds after landing always stay on. The ground station warns before arming.
 - **A main without a drogue never fires**, because the main waits for the drogue. The settings warn about it.
 - **If the barometer fails under the drogue for 3 seconds, the main fires at any height.** Drifting far is better than
   landing at the speed of the drogue.

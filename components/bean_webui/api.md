@@ -49,6 +49,8 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 **Foreign pages are refused:** a request that carries an `Origin` header must point at the same host and port it arrives on (its own `Host` header), case-insensitive; otherwise the command is refused with `403 {"error":"commands from another page are refused"}`. An `Origin` that is too long (127 characters or more) is refused too. A request without an `Origin` header (curl, a ground station, a native app) is allowed and only needs the login. `Origin: null` (a `file://` page, such as `tools/groundstation.html`) is accepted as a local tool (B27), and still needs the login. The web UI served from the device matches its own host, so its `Origin` is accepted automatically.
 
+**Over the radio (B41):** with `telemetry.key` and `telemetry.dongle_mac` set, every endpoint below also works through the dongle, with the same login and rules. Not possible there: `/api/ota`, `/api/logs/download` (`403`) and the WebSocket. In a confirmed flight the craft does not answer.
+
 ### 2.1 Get device status
 * **Endpoint:** `GET /api/status`
 * **Success Response (200 OK):**
@@ -57,6 +59,9 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
     "armed": false,
     "flight_state": "PRELAUNCH",
     "ready": true,
+    "mac": "D0:CF:13:09:B5:C0",
+    "tilt": 2,
+    "height_m": 0.3,
     "problems": "",
     "config_warnings": "",
     "config_needs_review": false,
@@ -79,6 +84,7 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
   }
   ```
   * `flight_state`: `PRELAUNCH`, `ARMED`, `LAUNCH` (not confirmed yet), `ASCENT`, `DESCENT` or `LANDED`; with drogue and main functions the sequence is `ASCENT`, `DROGUE` (under the first parachute), `MAIN` (under the second) and then `LANDED` (FSD 256-265, §2.6). **Clients must tolerate unknown values.**
+  * `mac`: the address of the craft, also the sender of its radio frames. `tilt`: degrees from vertical. `height_m`: above the ground.
   * `ready`: arming is possible. `problems`: text with every fault and warning, empty when there are none.
   * `config_warnings`: what the device changed in `conf.json` at the start. Empty again after saving.
   * `config_needs_review`: the settings were repaired or could not be read. Arming is refused until they are checked and saved (`POST /api/config`, also with only `{"config_version":4}`). `problems` then gives the reason.
@@ -91,17 +97,15 @@ The flight task reads the IMU at 400 Hz and the barometer at 100 Hz. The WebSock
 
 ### 2.2 Arm / disarm the logger
 * **Endpoints:** `POST /api/arm`, `POST /api/disarm`
-* **Body:** none, or `{"code": N, "switch_confirmed": true}` for a pyro arm (see SAF-12 and SAF-09 below).
+* **Body:** none, or `{"code": N}` for a pyro arm (see SAF-12 below).
 * **Success Response (200 OK):** the full status object (§2.1) reflecting the new state.
 * **Errors:** `409` `{"error":"reason"}` when arming is refused or not possible in this state.
 * `disarm` also works after a launch that is not confirmed yet. After a landing it makes the device ready for the next flight. In a confirmed flight, including under the parachutes (`DROGUE`, `MAIN`), it is refused.
-* **Recovery flights:** one `POST /api/arm` arms all the pyro channels (the drogue, the main and any back-ups); the SAF-07, SAF-09 and SAF-12 gates above apply once, for the arm as a whole.
+* **Recovery flights:** one `POST /api/arm` arms all the pyro channels (the drogue, the main and any back-ups); the SAF-07 and SAF-12 gates apply once, for the arm as a whole.
 
-**SAF-11 (FSD 485) is checked first:** every `POST /api/arm` needs a login (§2.0) and must come from the device's own page, so a `401`/`403` refusal precedes the SAF-07, SAF-12 and SAF-09 checks below. Disarm stays open.
+**SAF-11 (FSD 485) is checked first:** every `POST /api/arm` needs a login (§2.0) and must come from the device's own page, so a `401`/`403` refusal precedes the SAF-07 and SAF-12 checks below. Disarm stays open.
 
 **SAF-07 — public WiFi password must be changed (FSD 481):** arming the pyros over the web is refused while the public SoftAP password is still the factory default `skybean123`, so anyone on the network cannot arm them. A `POST /api/arm` in that state is refused with `409 {"error":"change the public WiFi password before arming the pyros"}` — the SAF-12 arm-code step is not even reached. Change `bean_webui.wifi.ap.password` in the settings first (it must be 8 to 63 characters) and restart: until then the access point still uses the old password, and the arm is refused with `409 {"error":"restart the device first, the WiFi still uses the old password"}`. This gate is checked before SAF-12.
-
-**SAF-09 — mechanical safety switch must be confirmed (FSD 483):** arming the pyros over the web needs the operator to confirm the mechanical safety switch (fire cut-off or battery disconnect) is in place; software or WiFi alone is not enough. A `POST /api/arm` for a pyro flight must include `{"switch_confirmed": true}` (alongside the SAF-12 `{"code": N}`); without it the arm is refused with `409 {"error":"confirm the mechanical safety switch is in place before arming the pyros"}`. A logger flight has no pyros, so the arm stays one-click. A request with a code but without the confirmation is refused before the code is used.
 
 **SAF-12 — 4-digit arm code for pyros (FSD 486):** arming the pyros is a two-step action. A `POST /api/arm` with no code is refused with `409 {"error":"arm code required"}`. The operator then fetches a fresh code, reads it on the craft, and posts it back:
 
@@ -187,13 +191,14 @@ A mode requiring STA with an empty `sta.ssid` falls back to `"ap"` with a warnin
 | `"backup"` | A back-up of the drogue or the main parachute (ACT-10). It always fires: 1 s after that parachute fired or should have fired, also when that parachute opened. `act.<channel>.backup_of` says which one: `"drogue"` (default) or `"main"`. The trigger, delay and minimum altitude of the channel are not used. |
 | `"free"` | A free action: it starts at its trigger moment, after its delay, only in a confirmed flight and at most once (ACT-02, ACT-03). S0 and S1 take `"off"` or `"free"` only. |
 
-* `flight.main_altitude_m`: the height below which the main opens, 50 to 500 m, default 150 (FL-08, FSD 256).
+* `flight.main_altitude_m`: the height below which the main opens, 15 to 500 m, default 150 (FL-08, B43). Below 40 m the answer has a warning.
+* `signals.leds`, `signals.buzzer`: lights and buzzer on or off, default on. With the buzzer off, the battery warnings and the sounds after landing stay on (B44).
 * The main follows the drogue at least 2 s later, even if the highest point is below the set altitude (FL-09, FSD 257). Parachutes fire in sequence, never at the same time (SAF-04).
 * `act.<channel>.trigger`: `start`, `burnout`, `apogee`, `altitude_up`, `altitude_down`, and on S0 and S1 also `landing` (default `apogee`, `landing` on S0 and S1). `act.<channel>.delay_s`: 0 to 60 s after that moment. `act.<channel>.min_altitude_m`: 0 to 1000 m, the action does not start below it.
 * On S0 and S1 (ACT-05): `act.<channel>.rest_us` and `act.<channel>.active_us` are the rest and active pulse widths, 500 to 2500 µs; `act.<channel>.motion_ms` is 50 to 10000, how long a move takes. Before start the servo rests; after a restart in flight a servo that already moved does not return (ACT-06).
 * Conflicting but allowed combinations give a warning, not an error (ACT-08): two or more drogues without a back-up function, two or more mains without a back-up function, a back-up without a drogue or a main, or a main without a drogue (it never fires).
 * A back-up of the main needs a channel with the `"main"` function; without one the setting is refused with an error. After landing no back-up fires either.
-* A pyro flight is any flight in which a pyro channel has a function, a free action alone included (SAF-03, David 2026-12-24). Then arming needs the arm code and the switch confirmation, is refused more than 20 degrees from vertical, and the device disarms itself when it is laid down. A main still follows the drogue (FL-08): a main without a drogue is armed but never fires, and the settings warn about it.
+* A pyro flight is any flight in which a pyro channel has a function, a free action alone included (SAF-03, David 2026-12-24). Then arming needs the arm code, is refused more than 20 degrees from vertical, and the device disarms itself when it is laid down. A main still follows the drogue (FL-08): a main without a drogue is armed but never fires, and the settings warn about it.
 * No pyro fires after landing: the landing disarms every pyro. The trigger `landing` is therefore only accepted on S0 and S1; on P0 to P3 it is an error.
 * Recovery has the right of way over a free action (ACT-04): a free action waits while the drogue, the main or a back-up fire is pending. The drogue, the main, a back-up and the free actions fire one after another, never two at once (SAF-04).
 * The device cannot see whether a charge opened a parachute. That is why a back-up always fires (David, 2026-12-24): a second charge in an open bay does no harm, a missing back-up when the parachute did not open does. FL-17 stays as it is: a drogue that did not open makes the main fire on speed.

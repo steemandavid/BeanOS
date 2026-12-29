@@ -7,7 +7,8 @@ magic and CRC (the same `tel_logic.c` the craft compiles), applies the sender
 filter, and bridges every good frame to the laptop as one line over USB-CDC.
 
 The dongle decides nothing about the flight (TEL-02): the craft's flight logic
-runs independently; the dongle only receives, checks and prints.
+runs independently; the dongle receives, checks and prints. It also carries
+questions of the ground station to the craft (see *Control* below).
 
 ## Line format
 
@@ -40,7 +41,8 @@ One per line over the USB serial console:
 | `mac <aa:bb:cc:dd:ee:ff>` | accept only this sender |
 | `mac auto` | lock onto the first sender seen |
 | `mac none` | accept any sender (default) |
-| `stats` | rx counters and current settings |
+| `stats` | rx counters, current settings and if control is ready |
+| `R <number> <hex>` | a question for the craft, sent by the ground station |
 
 channel, key and the sender filter live in NVS and survive a power cycle.
 
@@ -60,6 +62,22 @@ with the craft's MAC. A message says so. If the craft has a key but no valid
 
 The craft refuses keys shorter than 8 or longer than 63 characters
 (`telemetry.key` rule); the dongle warns but does not enforce.
+
+## Control
+
+With a key and the address of the craft set here, and the same key and the address of this dongle on
+the craft, the ground station can do over the radio what it does over WiFi, except whole files
+(B41). `stats` then says `# control ready`.
+
+```
+R <number> <hex of "METHOD path\nsession\nbody">
+A <number> <part> <1: the last> <hex>        part 0 starts with the HTTP status, 2 bytes, low byte first
+A <number> error <text>
+```
+
+One question at a time: a new one ends the wait for the one before. The messages over the air are in
+`components/bean_telemetry/include/tel_link.h`. The dongle never repeats a command by itself after it
+arrived. In a confirmed flight the craft does not answer.
 
 ## Build
 
@@ -82,9 +100,9 @@ idf.py -B build_s3 -p /dev/serial/by-id/<by-id> flash monitor
 
 - `main/dongle_main.c` — the app: NVS settings, Wi-Fi/ESP-NOW init, the recv
   callback with the sender filter, the serial command loop
-- `main/CMakeLists.txt` — compiles `dongle_main.c` together with the two pure
-  frame files from `../components/bean_telemetry/` (`tel_logic.c`,
-  `tel_sha256.c`) by path, instead of depending on the `bean_telemetry`
+- `main/CMakeLists.txt` — compiles `dongle_main.c` together with the three pure
+  files from `../components/bean_telemetry/` (`tel_logic.c`,
+  `tel_sha256.c`, `tel_link.c`) by path, instead of depending on the `bean_telemetry`
   component, which would drag in the whole configuration stack (TEL-02)
 - `sdkconfig.defaults` — the console is the chip's USB-Serial-JTAG on both
   targets, so the dongle is a pure USB device

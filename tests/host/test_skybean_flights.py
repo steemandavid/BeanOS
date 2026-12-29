@@ -7,7 +7,7 @@ from test_summary import both
 import gslib, test_groundstation
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "skybean")
 # Seconds after the launch: from the raw samples, not from the decisions of the firmware
-FLIGHTS = {1: dict(burnout=.96, top=2.3, height=23.3, impact=4.63, drogue=2.51), 2: dict(burnout=.90, top=2.7, height=31.2, impact=5.36, drogue=2.84)}
+FLIGHTS = {1: dict(burnout=.96, top=2.3, height=23.3, impact=4.63, drogue=2.51, speed=20), 2: dict(burnout=.90, top=2.7, height=31.2, impact=5.36, drogue=2.84, speed=22)}
 EJECTION = (4.665, 4.73)             # flight 2: the charge fired in the air, 0.7 s before the impact
 PULSE = (797, 810, 733, 586, 516, 302, 218, 185)      # Pa per 10 ms, about what the barometer saw of it
 
@@ -59,10 +59,11 @@ class SkyBeanFlights(unittest.TestCase):
             s.assertAlmostEqual(first[DROGUE], want["drogue"], delta=.1, msg=m); s.assertGreater(first[DROGUE], want["top"]-.1, m); s.assertGreater(want["impact"]-first[DROGUE], 2, m)
             s.assertAlmostEqual(F.get()["hmax"], want["height"], delta=1, msg=m); s.assertFalse(F.get()["sat"], m)
 
-    def test_summary(s):                                                 # WEB-03. Not the landing speed: it is wrong for a fall this short
+    def test_summary(s):                                                 # WEB-03
         for n, b in s.logs.items():
             r, want = both(s, b), FLIGHTS[n]; s.assertAlmostEqual(r["max_height_m"], want["height"], delta=1, msg=(n, r)); s.assertAlmostEqual(r["apogee_s"], want["top"], delta=.2, msg=(n, r))
             s.assertFalse(r["accel_limited"], n); s.assertAlmostEqual(r["duration_s"], want["impact"], delta=.5, msg=(n, r))       # the shock of the impact is no thrust
+            s.assertAlmostEqual(r["landing_speed_ms"], want["speed"], delta=4.5, msg=(n, r))     # still going faster at the impact, and in flight 2 the charge disturbs the last heights
 
     def test_the_ejection_charge_is_in_the_log(s):
         """About 800 Pa, for less than 0.1 s. It must not count as a height"""

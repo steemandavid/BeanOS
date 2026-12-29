@@ -16,6 +16,7 @@
 #include "esp_check.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "lwip/sockets.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -294,7 +295,7 @@ static esp_err_t send_status_json(httpd_req_t *req)
     EventBits_t bits = xEventGroupGetBits(bean_ctx->system_event_group);
     bean_flight_status_t s;
     bean_flight_get_status(&s);
-    char problems[512];
+    char problems[640];
     bean_flight_problem_text(s.problems, problems, sizeof(problems));
 
     cJSON *root = cJSON_CreateObject();
@@ -303,6 +304,16 @@ static esp_err_t send_status_json(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "armed", s.state == FLIGHT_STATE_ARMED);
     cJSON_AddStringToObject(root, "flight_state", flight_logic_state_name(s.state));
     cJSON_AddBoolToObject(root, "ready", (s.problems & BEAN_FAULT_MASK) == 0);
+    uint8_t mac[6] = { 0 };
+    char mac_text[18];
+    esp_read_mac(
+      mac,
+      ESP_MAC_WIFI_STA); // the sender of the telemetry: with this the ground station knows that it is the same craft
+    snprintf(
+      mac_text, sizeof(mac_text), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    cJSON_AddStringToObject(root, "mac", mac_text);
+    cJSON_AddNumberToObject(root, "tilt", (int)(s.tilt_deg + 0.5f));
+    cJSON_AddNumberToObject(root, "height_m", (int)(s.height * 10) / 10.0);
     cJSON_AddStringToObject(root, "problems", problems);
     cJSON_AddStringToObject(root, "config_warnings", config_store_warnings());
     cJSON_AddBoolToObject(root, "config_needs_review", config_store_needs_review());
@@ -472,14 +483,11 @@ static esp_err_t h_login(httpd_req_t *req)
     return send_json_private(req, out);
 }
 
-// SAF-12 / SAF-09: read the optional {"code": N, "switch_confirmed": true} body once. The body
-// stream can only be read once, so both fields are pulled from the same parse. *have_code is set
-// when a numeric code was present; *switch_confirmed is set to the boolean value (false by default).
-static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, bool *switch_confirmed)
+// SAF-12: the optional {"code": N} body. *have_code is set when a number was present
+static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code)
 {
-    *code             = 0;
-    *have_code        = false;
-    *switch_confirmed = false;
+    *code      = 0;
+    *have_code = false;
     if (req->content_len == 0 || req->content_len > 255)
     {
         return;
@@ -502,11 +510,6 @@ static void read_arm_body(httpd_req_t *req, uint16_t *code, bool *have_code, boo
         *code      = c->valueint > 0 && c->valueint <= UINT16_MAX ? (uint16_t)c->valueint : 0;
         *have_code = true;
     }
-    cJSON *s = cJSON_GetObjectItemCaseSensitive(root, "switch_confirmed");
-    if (cJSON_IsBool(s))
-    {
-        *switch_confirmed = cJSON_IsTrue(s);
-    }
     cJSON_Delete(root);
 }
 
@@ -528,20 +531,16 @@ static esp_err_t h_arm(httpd_req_t *req)
 
     // SAF-12 (FSD 486): a pyro arm needs the displayed, unexpired code. A logger flight has no
     // pyros, so bean_flight_arm_code_ok passes with no code and this stays one-click.
-    // SAF-09 (FSD 483): the same body also carries the operator's switch confirmation. It is checked
-    // before a given code, because a code works only once.
-    uint16_t code         = 0;
-    bool have_code        = false;
-    bool switch_confirmed = false;
-    read_arm_body(req, &code, &have_code, &switch_confirmed);
-    if (have_code && !bean_flight_web_arm_allowed_switch(switch_confirmed))
-        return send_conflict(req, "confirm the mechanical safety switch is in place before arming the pyros");
+    // No question about the mechanical switch any more (B41)
+    uint16_t code  = 0;
+    bool have_code = false;
+    read_arm_body(req, &code, &have_code);
     if (!bean_flight_arm_code_ok(code))
         return send_conflict(req, have_code ? "arm code wrong or expired" : "arm code required");
     esp_err_t err = bean_flight_arm("web");
     if (err == ESP_OK)
         return send_status_json(req);
-    char text[512] = "not possible in this flight state";
+    char text[640] = "not possible in this flight state";
     if (err == ESP_FAIL)
         bean_flight_problem_text(bean_flight_refused_for(), text, sizeof(text));
     return send_conflict(req, text);
@@ -662,6 +661,7 @@ static esp_err_t save_and_use(config_update_t *update)
     // before the settings are loaded, so the load sees no pending confirmation.
     bean_ota_confirm_clear();
     bean_flight_load_settings();
+    bean_flight_beep_saved();
     return ESP_OK;
 }
 

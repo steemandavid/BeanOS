@@ -105,12 +105,6 @@ bool pyro_arm_tilt_refused(bool recovery_single, float tilt_deg);
 #define PYRO_AP_PASSWORD_DEFAULT "skybean123"
 bool pyro_web_arm_refused_password(const char *ap_password);
 
-// SAF-09 (FSD 483): arming the pyros over the web needs the operator to confirm the mechanical
-// safety switch (fire cut-off or battery disconnect) is in place; software or WiFi alone is not
-// enough. "Wapenen zonder bevestiging wordt geweigerd." Returns true when the web arm must be
-// refused because the confirmation is missing on a pyro flight.
-bool pyro_web_arm_refused_switch(bool recovery_single, bool switch_confirmed);
-
 // SAF-12 (FSD 486): arming the pyros from the ground needs a 4-digit code the craft displays,
 // valid for 60 s. "Foute en vervallen code worden geweigerd." Disarm stays one-click (SAF-05).
 #define PYRO_ARM_CODE_TTL_MS 60000
@@ -158,8 +152,8 @@ bool pyro_web_session_valid(const char *stored, const char *presented, int64_t n
 // the drogue, and a failed drogue (FL-17) is the fallback. The drogue itself fires at apogee
 // exactly like the single deploy; this state tracks only the main parachute.
 //
-// FSD 461: main parachute altitude 50..500 m, 150 m default.
-#define PYRO_DUAL_MAIN_ALT_MIN_M     50.0f
+// FSD 461: main parachute altitude 15..500 m (B43), 150 m default.
+#define PYRO_DUAL_MAIN_ALT_MIN_M     15.0f
 #define PYRO_DUAL_MAIN_ALT_MAX_M     500.0f
 #define PYRO_DUAL_MAIN_ALT_DEFAULT_M 150.0f
 
@@ -205,7 +199,7 @@ typedef struct
     bool fl17; // FL-17 fallback enabled (FSD 265: default off)
 } pyro_dual_t;
 
-// Set the altitude (clamped to 50..500 m) and the FL-17 flag; resets the latches.
+// Set the altitude (clamped to 15..500 m) and the FL-17 flag; resets the latches.
 void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17);
 
 // Mark the drogue charge as fired. now_us is the moment of the pulse, not of the request (FL-09), and may

@@ -19,7 +19,7 @@ change the same file.
 | `auto_arm_on_boot` | true, false | false | Arm by itself after switching on, when the ground level is stable for 3 s |
 | `auto_arm_pyros` | true, false | false | Arm the pyros too, after 30 s still and upright. Without it, automatic arming is refused for a flight with pyros |
 | `launch_accel_g` | 1.5 to 5 | 2 | Net acceleration that counts as a launch, in g |
-| `main_altitude_m` | 50 to 500 | 150 | The main opens below this height, in m |
+| `main_altitude_m` | 15 to 500 | 150 | The main opens below this height, in m. Below 40 m you get a warning: it may not open in time |
 | `apogee_delay_s` | 0 to 5 | 0 | Wait this long after the highest point, in s |
 | `apogee_lock_s` | 0 to 30 | 0 | Do not fire the drogue earlier than this after launch, in s |
 | `pulse_ms` | 100 to 2000 | 1000 | How long a pyro channel stays on, in ms |
@@ -27,6 +27,15 @@ change the same file.
 | `imu_fast_hz` | 100, 200, 400 | 400 | Logging from launch to 3 s after the highest point |
 | `imu_slow_hz` | 10, 25, 50, 100 | 25 | Logging during the descent |
 | `wifi_off_in_flight` | true, false | true | WiFi off in a confirmed flight. With telemetry on, it always goes off |
+
+## Lights and sound: `signals`
+
+| Setting | Values | Default | Meaning |
+|---|---|---|---|
+| `leds` | true, false | true | Off saves the battery. The lights then do not show either that the craft is armed or that something is wrong |
+| `buzzer` | true, false | true | Off: no beeps when armed, for a fault, at the start or after saving. The battery warnings and the sounds after landing always stay on |
+
+The ground station warns before arming when one of them is off. Two lights stay on whatever you choose: a fatal error at the start, and the USB stick.
 
 ## Channels: `act`
 

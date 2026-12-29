@@ -43,7 +43,7 @@ class Page(unittest.TestCase):
                "bean_webui.enabled": False, "bean_webui.mdns_hostname": "falcon", "bean_webui.sensor_update_hz": 8,
                "bean_webui.wifi.mode": "sta", "bean_webui.wifi.ap.ssid": "Pad", "bean_webui.wifi.ap.password": "pad-password", "bean_webui.wifi.ap.channel": 11, "bean_webui.wifi.ap.max_connections": 3, "bean_webui.wifi.sta.ssid": "Home é", "bean_webui.wifi.sta.password": "home-password",
                "bean_battery.low_voltage_v": 3.7, "bean_battery.critical_voltage_v": 3.6, "bean_battery.shutdown_delay_s": 20,
-               "telemetry.enabled": False, "telemetry.hz": 5, "telemetry.channel": 3, "telemetry.key": "tel-secret", "telemetry.dongle_mac": "d0:cf:13:09:b5:c0"}
+               "telemetry.enabled": False, "telemetry.hz": 5, "telemetry.channel": 3, "telemetry.key": "tel-secret", "telemetry.dongle_mac": "d0:cf:13:09:b5:c0", "signals.leds": False, "signals.buzzer": False}
         s.assertEqual(set(new), {r["path"] for r in cfg.describe()}); s.more()
         for p, v in new.items():
             q = s.p.locator(I(p)); tag = q.evaluate("e => e.tagName")
@@ -52,6 +52,9 @@ class Page(unittest.TestCase):
             else: q.fill(str(v).replace(".", ",") if isinstance(v, float) else str(v))     # comma as on a Dutch phone
         s.p.click("#cfg-save"); s.p.click("#dlg-yes"); expect(s.p.locator("#restart-note")).to_be_visible(); got = cfg.leaves(s.dev.config); got.pop("config_version"); s.assertEqual(got, new)
         s.open(); s.more(); s.assertEqual(s.p.locator(I("bean_webui.wifi.sta.password")).input_value(), ""); s.assertEqual(s.p.locator(I("flight.launch_accel_g")).input_value(), "2.5")
+    def test_a_low_main_is_red(s):                                       # B43
+        s.open(); q = s.p.locator(I("flight.main_altitude_m")); w = s.p.get_by_text("Lower than 40 m")
+        for v, low in (("40", False), ("39", True), ("150", False)): q.fill(v); s.assertEqual(w.is_visible(), low, v)
     def test_only_changes_are_sent(s):
         expect(s.p.locator("#cfg-save")).to_be_disabled(); s.p.check(I("flight.auto_arm_on_boot")); s.save(); s.assertEqual([(a, json.loads(b)) for a, b in s.dev.posts], [("/api/config", {"config_version": 4, "flight": {"auto_arm_on_boot": True}})]); expect(s.p.locator("#restart-note")).to_be_hidden()
     def test_password_stays_or_is_removed(s):

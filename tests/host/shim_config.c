@@ -95,6 +95,14 @@ char *cfg_public(const char *config)
     return t;
 }
 
+char *cfg_for_log(const char *config)
+{
+    cJSON *c = cJSON_Parse(config);
+    char *t  = config_for_log(c);
+    cJSON_Delete(c);
+    return t;
+}
+
 char *cfg_describe(const char *config, const char *defaults)
 {
     cJSON *c = cJSON_Parse(config), *d = cJSON_Parse(defaults);

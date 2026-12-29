@@ -20,6 +20,7 @@ typedef struct bean_context
 typedef struct
 {
     bool wifi_off_in_flight;
+    bool leds, buzzer; // B44: false switches them off, to save the battery or for silence
     int low_mv, critical_mv;
     int64_t shutdown_ms;
     int live_hz;

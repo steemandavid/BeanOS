@@ -50,6 +50,7 @@ Every record starts with its letter (1 byte) and the time (u32) and ends with th
 | `V` | 25 | Event: u8 kind, u8 from, u8 to, u8 reason, then the height, three speeds and tilt as in `E`, i16 backup timer in 0.1 s, u8 flags |
 | `P` | 8 | Battery: u16 in mV |
 | `D` | 10 | u32 number of records lost so far |
+| `C` | 64 | The settings of this flight: u8 part, u8 number of parts, 56 bytes of JSON text (zeros after the end). Without passwords, key, WiFi names and dongle address. Only in logs from 2026-12-28 on |
 
 An acceleration of 32100 steps or more is at the limit of the sensor.
 
@@ -117,4 +118,4 @@ Version 1 has no orientation: its CRC is at offset 21 and the frame is 23 bytes.
 
 The orientation turns the axes of the rocket (nose = z) into the world (up = z).
 
-The dongle prints each frame as one line of text, see the [dongle guide](../dongle/README.md#line-format). A binary recording of the ground station is these frames one after another, without anything in between.
+The dongle prints each frame as one line of text, see the [dongle guide](../dongle/README.md#line-format). A binary recording of the ground station is these frames one after another. The settings of the flight can be in between: `SKYC`, a u16 length, JSON text `{"proven", "settings"}` and a CRC-16 over all of it. Skip what you do not know up to the next good frame.

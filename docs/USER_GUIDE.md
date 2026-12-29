@@ -41,7 +41,7 @@ You can do everything on this page from a phone. On a laptop the [ground station
 | Function | Fires |
 |---|---|
 | Drogue | At the highest point. Also use this for a single parachute |
-| Main | Below the set height, 150 m by default, and at least 2 s after the drogue |
+| Main | Below the set height, 150 m by default (15 to 500 m, with a warning below 40 m), and at least 2 s after the drogue |
 | Back-up | Always, 1 s after the parachute it backs up |
 | Free action | At the moment you choose: launch, burnout, highest point, or a height on the way up or down. With an optional delay |
 
@@ -67,8 +67,8 @@ More in [Hardware](HARDWARE.md#mounting).
 4. Check the status: `PRELAUNCH`, ready, no problems, and the plan in plain words.
 5. Press **Arm**.
 
-**A logger** is armed with one press after the login. **A flight with pyros** asks for the login, the confirmation that your mechanical
-switch is in place, and a 4-digit code that is shown to you. The rocket must stand within 20° of vertical, nose up.
+**A logger** is armed with one press after the login. **A flight with pyros** asks for the login and a 4-digit code that is
+shown to you. Nobody asks about your mechanical switch any more: check it yourself. The rocket must stand within 20° of vertical, nose up.
 
 Listen: one beep every 2 seconds means armed as a logger. **Three fast beeps mean that the pyros are armed.**
 
@@ -102,7 +102,7 @@ still armed, or has disarmed itself when you laid it down.
 |---|---|
 | Web page | *Flight logs*: download as CSV or as the original file |
 | Ground station | Tab *Logs*: several files at once |
-| USB stick | Copy `flight_001.bin`, then `python3 tools/flightlog.py flight_001.bin` makes the CSV |
+| USB stick | Copy `flight_001.bin`, then `python3 tools/flightlog.py flight_001.bin` makes the CSV, and `flight_001.settings.json` with the settings of that flight |
 
 The memory holds about 14 flights of a small model rocket or 4 of a large rocket with two parachutes. Nothing is deleted by itself.
 
@@ -128,6 +128,10 @@ The memory holds about 14 flights of a small model rocket or 4 of a large rocket
 
 The battery makes no sound while armed or in flight, and the device never switches itself off then. With USB connected there are no battery signals.
 
+Saving the settings gives four rising tones.
+
+You can switch off the lights (to save the battery) and the buzzer in the [settings](CONFIGURATION.md#lights-and-sound-signals). The battery warnings and the sounds after landing always stay on, so you can still find the rocket.
+
 Both lights blinking soft white: USB stick. Both lights red at the start: something could not start.
 
 After switching itself off the device wakes up when you connect USB, or when you take the battery off and on again.
@@ -148,7 +152,7 @@ Flights and settings stay as they are. An update is only possible before arming.
 |---|---|
 | No WiFi network | It is a USB stick now: unplug USB. Or it is in flight. Or the web page is off in the settings: set `bean_webui.enabled` to `true` in `conf.json` on the stick |
 | "ground level not ready" | Keep the rocket still for a few seconds |
-| "more than 20 degrees from vertical" | A warning for a logger, a refusal for a flight with pyros. Put the rocket upright |
+| "more than 20 degrees from vertical" | A warning for a logger, a refusal for a flight with pyros. Put the rocket upright: the LEDs up, the connectors down |
 | "battery below 3.5 V" | Charge it |
 | "less than 1.2 MB free" | A warning: only a very long flight may not fit. Below 150 kB arming is refused |
 | "pyros cannot be armed: already fired or not working" | Restart the device |

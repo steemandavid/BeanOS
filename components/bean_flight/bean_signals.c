@@ -15,6 +15,36 @@
 static const led_color_rgb_t OFF = { 0, 0, 0 }, RED = { 255, 0, 0 }, GREEN = { 0, 255, 0 }, BLUE = { 0, 0, 255 },
                              YELLOW = { 255, 255, 0 }, ORANGE = { 255, 165, 0 }, WHITE = { 255, 255, 255 };
 
+static volatile bool saved; // the settings: play the tones
+
+// B44: the settings can switch the lights off
+static void light(led_select_t led, led_color_rgb_t color)
+{
+    bean_led_set_color(led, config_store_live().leds ? color : OFF);
+}
+
+// Always sounds, also with the buzzer off in the settings: the battery warnings and finding the rocket after landing (B44)
+static void sound(uint32_t frequency, uint32_t ms)
+{
+    bean_beep_tone(frequency, true);
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    bean_beep_tone(frequency, false);
+}
+
+// The other sounds follow the setting
+static void optional_sound(uint32_t frequency, uint32_t ms)
+{
+    if (config_store_live().buzzer)
+    {
+        sound(frequency, ms);
+    }
+}
+
+void bean_flight_beep_saved(void)
+{
+    saved = true;
+}
+
 static void pause_ms(int ms)
 {
     vTaskDelay(pdMS_TO_TICKS(ms));
@@ -133,7 +163,7 @@ static void signals_task(void *arg)
             quiet = true;
             break;
         }
-        bean_led_set_color(LED_L1, l1);
+        light(LED_L1, l1);
 
         led_color_rgb_t l2;
         if (critical)
@@ -142,12 +172,20 @@ static void signals_task(void *arg)
             l2 = slow_blink ? YELLOW : OFF; // BAT-01: yellow, slow
         else
             l2 = battery_color(); // normal
-        bean_led_set_color(LED_L2, l2);
+        light(LED_L2, l2);
 
         // O18: while armed or in flight (ARMED, LAUNCH, ASCENT, DESCENT) the battery buzzer stays silent;
         // LED L2 still signals above. Only PRELAUNCH and LANDED may beep the battery.
         bool in_flight = s.state != FLIGHT_STATE_PRELAUNCH && s.state != FLIGHT_STATE_LANDED;
         bool can_low   = !in_flight; // BAT-01 low beeps only before launch and after landing
+
+        if (saved)
+        {
+            saved                      = false;
+            static const uint32_t up[] = { NOTE_C6, NOTE_E6, NOTE_G6, NOTE_C7 };
+            for (int i = 0; i < 4 && s.state == FLIGHT_STATE_PRELAUNCH; i++) // only then settings can change
+                optional_sound(up[i], i == 3 ? 200 : 90);
+        }
 
         // BAT-08 priority: battery critical > fault > battery low > phase signals
         if (critical)
@@ -161,14 +199,14 @@ static void signals_task(void *arg)
             if (error && !quiet && s.state != FLIGHT_STATE_LANDED && (int32_t)(ms - error_at) >= 0)
             {
                 error_at = ms + 5000;
-                bean_beep_sound(NOTE_A4, 400);
+                optional_sound(NOTE_A4, 400);
             }
             else if (low && can_low && (int32_t)(ms - low_at) >= 0)
             {
                 low_at = ms + 5000; // BAT-01: two short low beeps every 5 s
-                bean_beep_sound(NOTE_A4, 120);
+                sound(NOTE_A4, 120);
                 pause_ms(150);
-                bean_beep_sound(NOTE_A4, 120);
+                sound(NOTE_A4, 120);
             }
             else if (phase)
             {
@@ -179,13 +217,13 @@ static void signals_task(void *arg)
                     {
                         for (int i = 0; i < 3; i++) // FSD-387: 3 fast beeps
                         {
-                            bean_beep_sound(NOTE_E7, 80);
+                            optional_sound(NOTE_E7, 80);
                             pause_ms(60);
                         }
                     }
                     else
                     {
-                        bean_beep_sound(NOTE_E7, 80);
+                        optional_sound(NOTE_E7, 80);
                     }
                 }
                 else if (s.state == FLIGHT_STATE_LANDED)
@@ -198,9 +236,9 @@ static void signals_task(void *arg)
                     else if ((int32_t)(ms - beep_at) >= 0)
                     {
                         beep_at = ms + 3000; // search signal
-                        bean_beep_sound(NOTE_C7, 150);
-                        bean_beep_sound(NOTE_G7, 150);
-                        bean_beep_sound(NOTE_D8, 150);
+                        sound(NOTE_C7, 150);
+                        sound(NOTE_G7, 150);
+                        sound(NOTE_D8, 150);
                     }
                 }
             }

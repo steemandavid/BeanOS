@@ -84,7 +84,7 @@ device must stand within 20 degrees of vertical to arm a pyro flight.
 
 1. Set the act group through the page or the API. For a two-parachute flight give one pyro channel the
    `drogue` function and another the `main` function (for example `p0 = drogue`, `p1 = main`), and set
-   `flight.main_altitude_m` (50 to 500 m) and `flight.fl17` as wanted.
+   `flight.main_altitude_m` (15 to 500 m) and `flight.fl17` as wanted.
 2. Arm with `a`. Start a flight with `s 75 1.6`. In the log, the drogue fires at the top and the main
    fires about 10 m around the set altitude, at least 2 s after the drogue. **Done 2026-12-24** with the
    part 4 build: 439 m, main at about 139.5 m of 150 (`flight_002.bin`).

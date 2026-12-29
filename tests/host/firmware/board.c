@@ -528,6 +528,7 @@ void recorder_put(const uint8_t *r, size_t n)
 }
 void recorder_prepare(void) {}
 void recorder_discard(void) {}
+void recorder_set_settings(const char *text) {}
 void recorder_start(const flog_header_t *header, uint32_t oldest_time)
 {
     (void)header;

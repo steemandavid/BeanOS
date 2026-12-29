@@ -36,7 +36,7 @@ static const rule_t rules[] = {
     { "flight.launch_accel_g", RULE_NUMBER, .min = 1.5, .max = 5 },
     { "flight.imu_fast_hz", RULE_NUMBER, .whole = true, .min = 100, .max = 400, .list = { 100, 200, 400 } },
     { "flight.imu_slow_hz", RULE_NUMBER, .whole = true, .min = 10, .max = 100, .list = { 10, 25, 50, 100 } },
-    { "flight.main_altitude_m", RULE_NUMBER, .whole = true, .min = 50, .max = 500 }, // FL-08, FSD 256-265
+    { "flight.main_altitude_m", RULE_NUMBER, .whole = true, .min = 15, .max = 500 }, // FL-08, FSD 256-265
     { "flight.fl17", RULE_BOOL, .restart = false }, // FL-17 (FSD 265): fire the main on fast descent; default off
     { "flight.pulse_ms", RULE_NUMBER, .whole = true, .min = 100, .max = 2000 },
     { "flight.auto_arm_pyros", RULE_BOOL, .restart = false },
@@ -113,6 +113,8 @@ static const rule_t rules[] = {
     { "telemetry.channel", RULE_NUMBER, .whole = true, .restart = true, .min = 1, .max = 13 },
     { "telemetry.key", RULE_PASSWORD, .restart = true, .min = 8, .max = 63 },
     { "telemetry.dongle_mac", RULE_MAC, .restart = true },
+    { "signals.leds", RULE_BOOL, .restart = false }, // B44
+    { "signals.buzzer", RULE_BOOL, .restart = false },
 };
 #define RULES (sizeof(rules) / sizeof(rules[0]))
 
@@ -703,6 +705,12 @@ static void check_together(work_t *w)
     {
         add_warning(w, "a main parachute without a drogue never fires");
     }
+    // B43: allowed down to 15 m, but then a parachute has little time to open
+    const cJSON *main_alt = config_find(w->out->config, "flight.main_altitude_m");
+    if (main_par > 0 && cJSON_IsNumber(main_alt) && main_alt->valuedouble < 40)
+    {
+        add_warning(w, "the main parachute opens below 40 m: it may not open in time");
+    }
     // ACT-08: a back-up of the drogue with no drogue never fires either. The warning above only
     // covers a back-up with nothing at all to back up; this one is the targeted case.
     if (drogue == 0 && main_par > 0)
@@ -946,6 +954,16 @@ cJSON *config_without_passwords(const cJSON *config)
         }
     }
     return copy;
+}
+
+char *config_for_log(const cJSON *config)
+{
+    cJSON *copy = config_without_passwords(config);
+    cJSON_DeleteItemFromObjectCaseSensitive((cJSON *)config_find(copy, "bean_webui"), "wifi");
+    cJSON_DeleteItemFromObjectCaseSensitive((cJSON *)config_find(copy, "telemetry"), "dongle_mac");
+    char *text = copy != NULL ? cJSON_PrintUnformatted(copy) : NULL;
+    cJSON_Delete(copy);
+    return text;
 }
 
 static bool describe(cJSON *o, const rule_t *r, const cJSON *config, const cJSON *defaults)

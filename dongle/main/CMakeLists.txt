@@ -8,6 +8,7 @@ idf_component_register(
     SRCS "dongle_main.c"
          "../../components/bean_telemetry/tel_logic.c"
          "../../components/bean_telemetry/tel_sha256.c"
+         "../../components/bean_telemetry/tel_link.c"
     INCLUDE_DIRS "." "../../components/bean_telemetry/include"
-    REQUIRES esp_wifi esp_netif nvs_flash freertos
+    REQUIRES esp_wifi esp_netif nvs_flash esp_timer freertos
 )

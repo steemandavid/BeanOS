@@ -31,6 +31,8 @@ bool config_update(const cJSON *current, const cJSON *defaults, const cJSON *inc
 void config_update_free(config_update_t *update);
 
 cJSON *config_without_passwords(const cJSON *config); // CFG-08, CFG-09
+// Text for the flight log, NULL without memory. Logs get shared, so without the WiFi settings and the radio key
+char *config_for_log(const cJSON *config);
 // [{path, type, default, min, max, whole, options, restart, set}] for the web page. set: a password is present
 cJSON *config_describe(const cJSON *config, const cJSON *defaults);
 const cJSON *config_find(const cJSON *config, const char *path); // "flight.launch_accel_g"

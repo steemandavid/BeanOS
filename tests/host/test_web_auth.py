@@ -24,8 +24,8 @@ class Commands(unittest.TestCase):
         s.assertEqual(s.login(), 429); s.dev.closed = 0; s.assertEqual(s.login(), 200); s.dev.update({"config_version": 4, "bean_webui": {"wifi": {"ap": {"password": ""}}}}, False); s.assertEqual(s.login(""), 401)
     def test_pyro_arm(s):                                                # N1, SAF-09, SAF-12
         s.pyros(); s.login(); arm = lambda **b: s.call("POST", "/api/arm", b)[1].get("error"); s.assertIn("restart", arm()); s.dev.running = "pad-password"; s.assertEqual(arm(), "arm code required")
-        code = s.call("GET", "/api/armcode")[1]["code"]; s.assertIn("switch", arm(code=code)); s.assertEqual(arm(code=1, switch_confirmed=True), "arm code wrong or expired"); s.assertIsNone(arm(code=code, switch_confirmed=True)); s.assertEqual(s.dev.state, "ARMED")
-        s.call("POST", "/api/disarm"); s.assertEqual(arm(code=code, switch_confirmed=True), "arm code wrong or expired")
+        code = s.call("GET", "/api/armcode")[1]["code"]; s.assertEqual(arm(code=1), "arm code wrong or expired"); s.assertIsNone(arm(code=code)); s.assertEqual(s.dev.state, "ARMED")
+        s.call("POST", "/api/disarm"); s.assertEqual(arm(code=code), "arm code wrong or expired")
     def test_no_log_reading_while_armed(s):                              # F10
         for path in ("/api/logs/summary", "/api/logs/download"): s.dev.state = "ARMED"; s.assertEqual(s.call("GET", path + "?name=flight_001.bin")[0], 409); s.dev.state = "LANDED"; s.assertEqual(s.call("GET", path + "?name=flight_001.bin")[0], 200)
 

@@ -7,7 +7,7 @@ ground station decodes here is a frame built by the device's own encoder. The sa
 the judgement of the flight, the GO list and the charges that can be live (TEL-16 to TEL-18).
 The playwright tests open the page itself from file://, some with the fake device behind it.
 """
-import gzip, json, math, os, random, re, shutil, subprocess, tempfile, time, unittest
+import base64, gzip, json, math, os, random, re, shutil, struct, subprocess, tempfile, time, unittest
 import gslib, telib
 from gslib import P0, P1, P2, P3, flight, settings
 
@@ -209,7 +209,7 @@ class PagePlaywright(unittest.TestCase):
         s.addCleanup(ctx.close)
         s.p = ctx.new_page()
         s.errors = []
-        s.p.on("pageerror", lambda e: s.errors.append(str(e)))
+        s.p.on("pageerror", lambda e: s.errors.append(str(e.stack)))
 
     def tearDown(s):
         s.assertEqual(s.errors, [])
@@ -261,29 +261,34 @@ class PagePlaywright(unittest.TestCase):
         base = dict(state=3, flags=1, batt_mv=4000, height_dm=100, vz_dm_s=0, accel_dm_s2=98, tilt_deg=0, channels=0, events=0)
         return [telib.Frame(seq=start + i, tboot_ms=boot + i * 200, **{**base, **kw}) for i in range(n)]
 
+    # A folder whose files, like the real ones, only have the data after the writer was closed. disk.fail: the disk is full
+    FOLDER = """() => {
+      window.disk = { files: {}, fail: false, last: () => Object.values(disk.files).at(-1) || [] };
+      folder = { name: 'Flights', getFileHandle: async (name, o) => {
+        if (!(name in disk.files)) { if (!o || !o.create) throw Object.assign(new Error('none'), { name: 'NotFoundError' }); disk.files[name] = []; }
+        return { name, createWritable: async (o) => {
+          const copy = o && o.keepExistingData ? [...disk.files[name]] : [];
+          return { write: async (w) => { if (disk.fail) throw new Error('disk full.'); w.data.forEach((b, i) => { copy[w.position + i] = b; }); },
+                   close: async () => { disk.files[name] = copy; }, abort: async () => {} }; } };
+      } };
+      folderOk = true;
+    }"""
+
     def record_file(s):
-        """A file that, like the real one, only has the data after the writer was closed. fail: the disk is full."""
-        s.p.evaluate("""() => {
-          window.disk = { data: [], fail: false };
-          window.showSaveFilePicker = async () => ({ name: 'flight.bin', createWritable: async (o) => {
-            let copy = o && o.keepExistingData ? [...disk.data] : [];
-            return { write: async (w) => { if (disk.fail) throw new Error('disk full.'); w.data.forEach((b, i) => { copy[w.position + i] = b; }); },
-                     close: async () => { disk.data = copy; }, abort: async () => {} };
-          } });
-        }""")
+        s.p.evaluate(s.FOLDER)
         s.p.click("#b-rec")
         s.p.click("#rec-start")
-        s.p.wait_for_selector("#rec-stop:enabled")
+        s.p.wait_for_function("rec && rec.handle")
 
     def test_recording_is_in_the_file_without_a_stop(s):                    # TEL-05
         s.p.goto("file://" + PAGE)
         s.record_file()
         s.feed(s.level(10))
-        s.p.wait_for_function("disk.data.length === 290", timeout=8000)
+        s.p.wait_for_function("disk.last().length === 290", timeout=8000)
         s.feed(s.level(5, start=10, boot=3000))
-        s.p.wait_for_function("disk.data.length === 435", timeout=8000)
+        s.p.wait_for_function("disk.last().length === 435", timeout=8000)
         want = b"".join(telib.build_frame(f) for f in s.level(10) + s.level(5, start=10, boot=3000))
-        s.assertEqual(bytes(s.p.evaluate("disk.data")), want)
+        s.assertEqual(bytes(s.p.evaluate("disk.last()")), want)
 
     def test_write_errors_show_and_lose_nothing(s):
         s.p.goto("file://" + PAGE)
@@ -293,12 +298,113 @@ class PagePlaywright(unittest.TestCase):
         s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('NOT SAVED')", timeout=8000)
         s.p.evaluate("disk.fail = false")
         s.p.evaluate("feedText('T D0CF1309B5C0 ' + '00'.repeat(27) + ' 0000\\n')")
-        s.p.click("#b-rec")                                                  # the launch closed the panel
+        s.p.click("#b-rec")                                                  # the launch opened the Flight tab
         s.p.click("#rec-stop")
         s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('Recorded 10')")
-        s.assertEqual(s.p.evaluate("[disk.data.length, recBad]"), [290, 1])
-        s.feed(s.level(5, start=10, boot=3000))                             # after the stop nothing is recorded
-        s.assertEqual(s.p.evaluate("memLog.length"), 10)
+        s.assertEqual(s.p.evaluate("[disk.last().length, lastRec.bad]"), [290, 1])
+        s.feed(s.level(5, start=10, boot=3000))                             # stopped by hand: it does not start again in this flight
+        s.assertEqual(s.p.evaluate("[rec, lastRec.log.length]"), [None, 10])
+
+    def test_every_flight_has_its_own_file(s):                              # B42
+        s.p.goto("file://" + PAGE)
+        s.p.evaluate(s.FOLDER)
+        one, two = flight(), flight(seq=2000, boot=900_000)
+        off = [telib.Frame(seq=1900, tboot_ms=800_000, state=0, flags=0, batt_mv=3950, accel_dm_s2=98)]
+        s.feed(one)                                                          # nobody pressed a button
+        s.p.wait_for_function("rec && rec.handle")
+        s.feed(off)                                                          # "Ready for next flight"
+        s.p.wait_for_function("!rec && document.querySelector('#rec-status').textContent.startsWith('Recorded')")
+        s.feed(two)
+        s.p.wait_for_function("rec && rec.handle")
+        s.feed(flight(seq=5000, boot=2_000_000)[:20])                        # armed again without that frame
+        s.p.wait_for_function("Object.values(disk.files).filter((f) => f.length).length === 3", timeout=9000)
+        raw = lambda fs: b"".join(telib.build_frame(f) for f in fs)
+        s.assertEqual([bytes(f) for f in s.p.evaluate("Object.values(disk.files)")], [raw(one + off), raw(two), raw(flight(seq=5000, boot=2_000_000)[:20])])
+        s.assertRegex(s.p.evaluate("Object.keys(disk.files)[0]"), r"^skybean_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.bin$")
+
+    def test_without_a_folder_the_flight_is_downloaded(s):
+        s.p.goto("file://" + PAGE)
+        fs = flight()
+        with s.p.expect_download() as d:
+            s.feed(fs + [telib.Frame(seq=len(fs), tboot_ms=fs[-1].tboot_ms + 200, state=0, flags=0, batt_mv=3950, accel_dm_s2=98)])
+        with open(d.value.path(), "rb") as f:
+            s.assertEqual(len(f.read()), 29 * (len(fs) + 1))
+        s.p.wait_for_function("document.querySelector('#rec-status').textContent.includes('Downloads folder')")
+
+    def test_the_flight_goes_to_the_downloads_after_the_landing(s):         # B42: nobody has to press anything
+        s.p.goto("file://" + PAGE)
+        fs = flight(after=9)
+        with s.p.expect_download(timeout=9000) as d:
+            s.feed(fs)
+        with open(d.value.path(), "rb") as f:
+            s.assertEqual(f.read(), b"".join(telib.build_frame(x) for x in fs))
+        s.assertRegex(d.value.suggested_filename, r"^skybean_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.bin$")
+        got = []
+        s.p.on("download", got.append)
+        s.feed([telib.Frame(seq=len(fs), tboot_ms=fs[-1].tboot_ms + 200, state=0, flags=0, batt_mv=3950, accel_dm_s2=98)])
+        s.p.wait_for_function("!rec")
+        s.p.wait_for_timeout(500)
+        s.assertEqual(got, [])                                               # not twice
+        s.assertFalse(s.p.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))"))
+
+    def test_a_flight_survives_a_closed_page(s):                            # B42
+        s.p.goto("file://" + PAGE)
+        fs = flight()[:120]
+        s.feed(fs)
+        s.p.wait_for_function("rec && rec.backedUp === 120", timeout=9000)
+        two = s.p.context.new_page()
+        two.goto("file://" + PAGE)
+        two.wait_for_timeout(700)
+        s.assertFalse(two.evaluate("dlg.open"))                              # the first page still records it
+        s.p.close(run_before_unload=False)
+        two.reload()
+        two.wait_for_function("dlg.open && document.querySelector('#dlg-title').textContent === 'A flight was not saved'")
+        with two.expect_download() as d:
+            two.click("#dlg-yes")
+        with open(d.value.path(), "rb") as f:
+            s.assertEqual(f.read(), b"".join(telib.build_frame(x) for x in fs))
+        two.wait_for_timeout(300)
+        two.reload()
+        two.wait_for_timeout(700)
+        s.assertFalse(two.evaluate("dlg.open"))
+
+    def test_choosing_a_folder(s):                                          # Chrome refuses Documents itself: seen by David on 2026-12-29
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-arm")
+        s.p.evaluate("window.picked = 0; window.showDirectoryPicker = async () => { picked++; throw new DOMException('', 'AbortError'); }; recStatus()")
+        yellow = lambda: s.p.evaluate("$('rec-card').classList.contains('todo')")
+        s.assertTrue(yellow())
+        s.p.click("#rec-folder")
+        s.assertIn("INSIDE your Documents", s.p.locator("#dlg-text").inner_text())
+        s.p.click("#dlg-yes")
+        s.p.wait_for_function("picked === 1")
+        s.p.evaluate(s.FOLDER)
+        s.p.evaluate("recStatus()")
+        s.assertFalse(yellow())
+
+    def test_sounds(s):                                                     # B45
+        s.p.goto("file://" + PAGE)
+        s.p.evaluate("window.heard = []; play = (name) => heard.push(name); 0")
+        fs = flight()
+        at = lambda state: next(i for i, f in enumerate(fs) if f.state == state)
+        s.p.wait_for_timeout(350)
+        s.feed([telib.Frame(seq=0, tboot_ms=1000, state=0, flags=0, batt_mv=3950, accel_dm_s2=98)])
+        s.p.wait_for_timeout(350)
+        for to in (3, at(gslib.ASCENT) + 1, at(gslib.DROGUE) + 1, at(gslib.MAIN) + 1, len(fs)):
+            s.feed(fs[s.p.evaluate("live.store.length") - 1:to])
+            s.p.wait_for_timeout(350)
+        s.assertEqual(s.p.evaluate("heard"), ["armed", "launch", "apogee", "chute", "chute", "landed"])
+
+    def test_the_sound_can_be_off(s):
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-config")
+        s.p.evaluate("window.heard = 0; sound = () => heard++; 0")
+        s.p.evaluate("play('armed')")
+        s.p.uncheck("#sound-on")
+        s.p.evaluate("play('armed')")
+        s.assertEqual(s.p.evaluate("heard"), 1)
+        s.p.reload()
+        s.assertFalse(s.p.is_checked("#sound-on"))
 
     def test_time_continues_after_a_restart_in_flight(s):
         s.p.goto("file://" + PAGE)
@@ -323,17 +429,130 @@ class PagePlaywright(unittest.TestCase):
     def test_a_recording_in_memory_is_not_lost(s):                         # m17
         s.p.goto("file://" + PAGE)
         asks = lambda: s.p.evaluate("!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))")
-        s.p.evaluate("delete window.showSaveFilePicker; window.showSaveFilePicker = undefined")
-        s.p.evaluate("startRecording()")
-        s.p.wait_for_function("recording")
-        s.feed(s.level(5))
-        s.assertTrue(asks())
-        s.p.evaluate("document.querySelector('#rec-stop').click()")
-        s.p.wait_for_function("document.querySelector('#rec-status').textContent.startsWith('5 frames in memory')")
+        s.feed(s.level(5, state=1))
+        s.p.wait_for_function("rec")
+        s.assertFalse(asks())                                                # nothing flew yet
+        s.feed(s.level(5, start=5, boot=2000))
         s.assertTrue(asks())
         with s.p.expect_download():
             s.p.evaluate("document.querySelector('#rec-bin').click()")
         s.assertFalse(asks())
+        s.feed(s.level(5, start=10, boot=3000))
+        s.assertTrue(asks())
+        with s.p.expect_download():                                          # a flight in memory goes to the disk by itself
+            s.p.evaluate("document.querySelector('#rec-stop').click()")
+        s.p.wait_for_function("document.querySelector('#rec-status').textContent.includes('is in your Downloads folder')")
+        s.assertFalse(asks())
+
+    # ---- the log of the craft in the page
+    def open_file(s, data, name="flight_007.bin"):
+        s.p.set_input_files("#rec-file", dict(name=name, mimeType="application/octet-stream", buffer=data))
+
+    def test_the_page_reads_a_craft_log_like_the_others(s):                 # B42: the real flights of 2026-12-28
+        import test_skybean_flights as real
+        from test_log import flightlog, py_csv
+        s.p.goto("file://" + PAGE)
+        for n in real.FLIGHTS:
+            b = real.load(f"flight{n}")
+            want, info, damaged = flightlog.summary(b), py_csv(b)[1], bytearray(b)
+            got = s.p.evaluate("""(t) => { const { frames, info, summary, settings } = readCraftLog(Uint8Array.from(atob(t), (c) => c.charCodeAt(0)));
+              return { info, summary, settings, frames: frames.map((f) => [f.log_t, f.height_dm / 10, f.state, f.accel_dm_s2 / 10]) }; }""", base64.b64encode(b).decode())
+            s.assertEqual((got["info"]["firmware"], got["info"]["damaged"], got["info"]["dropped"], got["settings"]), (info["firmware"], 0, info["dropped"], None))
+            s.assertEqual(set(got["summary"]), set(want))
+            for k, v in want.items():
+                s.assertAlmostEqual(got["summary"][k], v, 3, (n, k))
+            est = [((t - info["launch"]) / 1e4, struct.unpack_from("<i", r, 5)[0] / 100) for typ, t, r in flightlog.records(b) if typ == "E"]
+            for t, h, _, _ in [f for f in got["frames"] if f[0] <= est[-1][0]][::37]:                        # on the line between the two estimates around it
+                (t0, h0), (t1, h1) = max((e for e in est if e[0] <= t + 1e-6), key=lambda e: e[0]), min((e for e in est if e[0] >= t - 1e-6), key=lambda e: e[0])
+                s.assertAlmostEqual(h, h0 + (h1 - h0) * ((t - t0) / (t1 - t0) if t1 > t0 else 0), 1)
+            raw = [((t - info["launch"]) / 1e4, math.dist((0, 0, 0), struct.unpack_from("<3h", r, 5)) * info["accel_lsb"]) for typ, t, r in flightlog.records(b) if typ == "I"]
+            top = max(raw, key=lambda x: x[1])                                # the impact lasts a few milliseconds: no peak gets lost
+            s.assertAlmostEqual(max(f[3] for f in got["frames"]), top[1], 1)
+            s.assertTrue(any(abs(f[3] - top[1]) < .1 and 0 <= f[0] - top[0] <= .021 for f in got["frames"]))
+            for e in info["events"]:                                          # every change of the phase, within one step
+                if e["type"] == "state":
+                    s.assertTrue(any(flightlog.STATES[f[2]] == e["to"] and abs(f[0] - e["t"]) < .03 for f in got["frames"]) or e["t"] < got["frames"][0][0], e)
+            damaged[2000] ^= 1
+            s.assertGreater(s.p.evaluate("(t) => readCraftLog(Uint8Array.from(atob(t), (c) => c.charCodeAt(0))).info.damaged", base64.b64encode(damaged).decode()), 0)
+
+    def test_open_a_craft_log_with_its_settings(s):                         # LOG-12
+        import configlib, test_log
+        import test_skybean_flights as real
+        cfg = settings(p0="drogue", p1="main")
+        cfg["flight"]["main_altitude_m"] = 123
+        b = real.load("flight2")
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-post")
+        s.open_file(b)
+        s.p.wait_for_function("document.querySelector('#play-note').textContent.includes('needs newer firmware')")
+        s.assertTrue(s.p.locator("#flown-with").is_disabled())
+        s.open_file(b[:80] + test_log.settings(configlib.for_log(cfg)) + b[80:])
+        s.p.wait_for_function("view.settings")
+        s.p.wait_for_function("!document.querySelector('#flown-with').disabled")
+        s.p.click("#flown-with")
+        words = s.p.locator("#dlg-list").inner_text()
+        s.assertIn("P0", words)
+        s.assertIn("Main parachute height: 123 m", words)
+        s.p.click("#dlg-yes, #dlg-no >> visible=true")
+        s.assertIn("31.", s.p.locator("#results").inner_text())
+        s.p.click("#tab-flight")
+        s.p.wait_for_function("document.querySelector('#hero-max').textContent.startsWith('31.')")
+
+    def test_a_wrong_file_says_so(s):
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-post")
+        import test_skybean_flights as real
+        broken = bytearray(real.load("flight1"))
+        broken[10] ^= 1
+        for data, words in ((b"\x89PNG" + bytes(500), "no flight in it"), (b"", "no flight in it"), (bytes(broken), "not a flight log")):
+            s.open_file(data, "holiday.bin")
+            s.p.wait_for_function("dlg.open")
+            s.assertEqual(s.p.locator("#dlg-title").inner_text(), "This file cannot be opened")
+            s.assertIn(words, s.p.locator("#dlg-text").inner_text())
+            s.p.click("#dlg-no")
+            s.assertTrue(s.p.evaluate("view === live"))
+
+    # ---- zoom
+    def spans(s):
+        return s.p.evaluate("['chart-h', 'chart-v', 'chart-a', 'chart-t'].map((id) => { const c = document.getElementById(id).span; return [c.x0, c.x1]; })")
+
+    def test_zoom(s):                                                       # B42: all charts together
+        s.p.goto("file://" + PAGE)
+        s.p.evaluate("(b) => openFlight(readFlight(Uint8Array.from(atob(b), (c) => c.charCodeAt(0)), 'a.bin'))", base64.b64encode(b"".join(map(telib.build_frame, flight()))).decode())
+        s.p.click("#tab-flight")
+        s.p.wait_for_function("document.querySelector('#chart-h').span")
+        whole = s.spans()
+        s.assertEqual(len(set(map(tuple, whole))), 1)
+        box = s.p.locator("#chart-v").bounding_box()
+        y = box["y"] + box["height"] / 2
+        s.p.mouse.move(box["x"] + box["width"] * .3, y)
+        s.p.mouse.down()
+        s.p.mouse.move(box["x"] + box["width"] * .5, y, steps=4)
+        s.p.mouse.up()
+        s.p.wait_for_selector(".zoom-reset >> visible=true")
+        s.p.wait_for_timeout(100)
+        part = s.spans()
+        s.assertEqual(len(set(map(tuple, part))), 1)
+        width = whole[0][1] - whole[0][0]
+        s.assertTrue(.15 * width < part[0][1] - part[0][0] < .3 * width, (whole, part))
+        s.p.mouse.wheel(0, -100)
+        s.p.wait_for_timeout(100)
+        s.assertAlmostEqual(s.spans()[0][1] - s.spans()[0][0], .8 * (part[0][1] - part[0][0]), 3)
+        for _ in range(30):
+            s.p.mouse.wheel(0, 100)
+        s.p.wait_for_timeout(100)
+        s.assertGreaterEqual(s.spans()[0][0], 0)                              # never past the ends
+        s.p.locator("#chart-h").dblclick()
+        s.p.wait_for_selector(".zoom-reset >> visible=true", state="detached")
+        s.assertEqual(s.spans(), whole)
+
+    def test_the_graphs_end_after_the_touchdown(s):                         # the real flight: LANDED came minutes later
+        import test_skybean_flights as real
+        s.p.goto("file://" + PAGE)
+        s.p.evaluate("(b) => openFlight(readFlight(Uint8Array.from(atob(b), (c) => c.charCodeAt(0)), 'a.bin'))", base64.b64encode(real.load("radio1")).decode())
+        got = s.p.evaluate("[span(view, true).x1 - view.tr.steps.launch.t, lastFrame(view).t - view.tr.steps.launch.t]")
+        s.assertLess(got[0], 20)
+        s.assertGreater(got[1], got[0])
 
     def test_playback_never_mixes_with_live(s):
         s.p.goto("file://" + PAGE)
@@ -381,6 +600,11 @@ class PageAndCraft(unittest.TestCase):
         s.p.wait_for_function("document.querySelector('#conn-state').textContent === 'connected'")
         s.p.click("#conn-close")
 
+    def main(s, label):
+        """The large button, when it says this"""
+        s.p.wait_for_function("(t) => { const b = document.querySelector('#main-btn'); return b.textContent === t && !b.disabled; }", arg=label, timeout=8000)
+        s.p.click("#main-btn")
+
     def dialog(s, title, answer=None, button="yes"):
         """Waits for the question with this title and answers it"""
         s.p.wait_for_function("(t) => dlg.open && document.querySelector('#dlg-title').textContent === t", arg=title)
@@ -392,9 +616,8 @@ class PageAndCraft(unittest.TestCase):
 
     def arm(s):
         s.p.click("#tab-arm")
-        s.p.click("#arm-btn")
+        s.main("Arm…")
         s.dialog("Log in to the craft", s.password)
-        s.dialog("Arm the pyros?")
         s.dialog("Arm code", lambda words: words.split()[-1])
         s.state("ARMED")
 
@@ -422,14 +645,275 @@ class PageAndCraft(unittest.TestCase):
         s.pyros(p0="drogue")
         s.connect()
         s.arm()
-        s.p.click("#arm-btn")
+        s.main("Next: Flight")
+        s.main("Disarm…")
         s.dialog("Disarm the craft?")
         s.state("PRELAUNCH")
+
+    def test_one_button_through_the_whole_flight(s):                        # B42
+        s.p.goto("file://" + PAGE)
+        s.main("Connect…")
+        s.pyros(p0="drogue", p1="main")
+        s.connect()
+        place = lambda: s.p.evaluate("(() => { const r = document.querySelector('#main-btn').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; })()")
+        places = [place()]
+        s.p.evaluate("""() => { const f = fields.get('flight.main_altitude_m').box.querySelector('input'); f.value = '140'; f.dispatchEvent(new Event('input', { bubbles: true })); f.dispatchEvent(new Event('change', { bubbles: true })); }""")
+        s.main("Save and continue")
+        s.dialog("Log in to the craft", s.password)
+        s.p.wait_for_function("dlg.open || tab === 'arm'")
+        if s.p.evaluate("dlg.open"):
+            s.p.click("#dlg-yes")
+        s.p.wait_for_function("tab === 'arm'")
+        s.assertEqual(s.dev.config["flight"]["main_altitude_m"], 140)
+        places.append(place())
+        s.main("Arm…")
+        s.dialog("Arm code", lambda words: words.split()[-1])
+        s.state("ARMED")
+        s.main("Next: Flight")
+        places.append(place())
+        s.p.wait_for_function("document.querySelector('#main-btn').textContent === 'Disarm…'")
+        fs = flight(boot=s.boot())
+        s.feed(fs)
+        s.dev.state = "LANDED"
+        s.now(fs[-1])
+        s.main("Landed: go to Post-flight")
+        places.append(place())
+        s.main("Ready for next flight")
+        s.dialog("Ready for next flight?")
+        s.p.wait_for_function("tab === 'config'")
+        s.assertEqual(len(set(map(tuple, places))), 1)
+
+    def test_a_double_click_does_one_step(s):
+        s.pyros(p0="drogue")
+        s.connect()
+        s.p.wait_for_function("(() => { const b = document.querySelector('#main-btn'); return b.textContent === 'Next: Arming' && !b.disabled; })()")
+        s.p.dblclick("#main-btn")                                            # the second click falls on "Arm…"
+        s.p.wait_for_timeout(300)
+        s.assertEqual(s.p.evaluate("[tab, dlg.open, !!arming]"), ["arm", False, False])
+        s.assertEqual(s.dev.posts, [])
+
+    def test_lost_in_the_air_then_found(s):
+        s.pyros(p0="drogue")
+        s.connect()
+        s.dev.state = "ARMED"
+        s.state("ARMED")
+        fs = flight(boot=s.boot())
+        s.feed(fs[:60])
+        s.dev.silent = True
+        s.p.evaluate("lastGoodAt -= 60000; statusAt -= 60")
+        s.p.click("#tab-flight")
+        s.main("I found the rocket")
+        s.dialog("You found the rocket", button="no")
+        s.assertEqual(s.p.evaluate("tab"), "post")
+        s.assertFalse(s.p.locator("#conn-panel").is_hidden())
+
+    def test_a_craft_log_over_wifi(s):
+        import test_skybean_flights as real
+        s.dev.files["flight_002.bin"] = dict(max_height_m=31.2, landed=False)
+        s.dev.data["flight_002.bin"] = real.load("flight2")
+        s.connect()
+        s.p.click("#tab-post")
+        s.p.wait_for_function("!document.querySelector('#log-open').disabled", timeout=8000)
+        s.p.click("#log-open")
+        s.p.wait_for_function("view !== live && view.log && Math.abs(view.log.summary.max_height_m - 31.2) < 1")
+
+    # ---- control over the radio (B41)
+    def dongle(s, dev=None, ready=True):
+        """A dongle that carries the questions to the web server of the craft, as tel_control.c does. radio_off: out of range"""
+        import urllib.error, urllib.request
+        s.asked, s.radio_off, s.slow = [], False, None
+        def ask(line):
+            _, number, text = line.split(" ")
+            method, path, rest = bytes.fromhex(text).decode().split(" ", 1)[0], *bytes.fromhex(text).decode().split(" ", 1)[1].split("\n", 1)
+            session, body = rest.split("\n", 1)
+            s.asked.append((method, path))
+            if s.radio_off: return [f"A {number} error no answer from the craft"]
+            if s.slow == path: return []
+            q = urllib.request.Request(f"http://127.0.0.1:{s.srv.server_port}{path}", method=method, data=body.encode() if method == "POST" else None, headers={"X-Bean-Session": session} if session else {})
+            try:
+                with urllib.request.urlopen(q, timeout=5) as a: status, out = a.status, a.read()
+            except urllib.error.HTTPError as e: status, out = e.code, e.read()
+            out = status.to_bytes(2, "little") + out
+            parts = [out[i:i + 226] for i in range(0, len(out), 226)]
+            return [f"A {number} {i} {int(i == len(parts) - 1)} {p.hex()}" for i, p in enumerate(parts)]
+        s.p.expose_function("askCraft", ask)
+        s.p.evaluate("""(ready) => {
+          port = { writable: { locked: false, getWriter: () => ({ releaseLock() {}, write: async (b) => {
+            const line = new TextDecoder().decode(b).trim();
+            if (line.startsWith('R ')) askCraft(line).then((lines) => feedText(lines.join('\\n') + '\\n'));
+          } }) } };
+          feedText('# control ' + (ready ? 'ready' : 'off, it needs a key') + '\\n# channel 1, key set, sender filter fixed\\n');
+        }""", ready)
+
+    def test_the_whole_flight_over_the_radio(s):                            # B41: no WiFi at all
+        s.pyros(p0="drogue")
+        s.p.goto("file://" + PAGE)
+        s.dongle()
+        s.p.wait_for_function("document.querySelector('#b-wifi').textContent.includes('over the radio') && cfg", timeout=8000)
+        s.p.evaluate("""() => { const f = fields.get('flight.main_altitude_m').box.querySelector('input'); f.value = '145'; f.dispatchEvent(new Event('input', { bubbles: true })); f.dispatchEvent(new Event('change', { bubbles: true })); }""")
+        s.main("Save and continue")
+        s.dialog("Log in to the craft", s.password)
+        s.p.wait_for_function("tab === 'arm' || dlg.open")
+        if s.p.evaluate("dlg.open"): s.p.click("#dlg-yes")
+        s.p.wait_for_function("tab === 'arm'")
+        s.assertEqual(s.dev.config["flight"]["main_altitude_m"], 145)
+        s.p.wait_for_function("document.querySelector('#go-list').textContent.includes('answers over the radio') && document.querySelector('#go-list').textContent.includes('1° from vertical')")
+        s.main("Arm…")
+        s.dialog("Arm code", lambda words: words.split()[-1])
+        s.state("ARMED")
+        fs = flight(boot=s.boot())
+        up = next(i for i, f in enumerate(fs) if f.state == gslib.ASCENT) + 2
+        s.feed(fs[:up])
+        s.dev.state = "ASCENT"
+        n = len(s.asked)
+        s.p.wait_for_timeout(1600)
+        s.assertLessEqual(len(s.asked) - n, 1)                               # TEL-09: no questions in flight
+        s.feed(fs[up:])
+        s.dev.state = "LANDED"
+        s.now(fs[-1])
+        s.main("Landed: go to Post-flight")
+        s.main("Ready for next flight")
+        s.dialog("Ready for next flight?")
+        s.state("PRELAUNCH")
+
+    def test_after_a_disarm_the_radio_is_not_lost(s):                       # TEL-15, seen by David on 2026-12-29
+        s.pyros(p0="drogue")
+        s.p.goto("file://" + PAGE)
+        s.dongle()
+        s.p.wait_for_function("viaRadio && cfg", timeout=8000)
+        s.arm()
+        s.feed(flight(boot=s.boot())[:10])
+        s.p.wait_for_function("document.querySelector('#b-radio').textContent.includes('✓')")
+        s.p.click("#bar-disarm")
+        s.p.click("#dlg-yes")
+        s.state("PRELAUNCH")
+        s.p.evaluate("lastGoodAt -= 180000")                                 # three minutes later
+        s.p.click("#tab-flight")
+        s.p.wait_for_timeout(1500)
+        s.assertIn("✓", s.p.locator("#b-radio").inner_text())
+        s.assertIn("answers, not armed", s.p.locator("#age-word").inner_text())
+        s.assertIn("NOT ARMED", s.p.locator("#verdict-word").inner_text())
+        s.radio_off = True                                                   # and now it is really gone
+        s.p.evaluate("radioHeard -= 30000")
+        s.p.wait_for_function("document.querySelector('#b-radio').textContent.includes('no answer')")
+
+    def test_without_a_key_silence_after_a_disarm_is_normal(s):
+        s.pyros(p0="drogue")
+        s.connect()
+        s.dongle(ready=False)
+        s.arm()
+        s.feed(flight(boot=s.boot())[:10])
+        s.p.click("#bar-disarm")
+        s.p.click("#dlg-yes")
+        s.state("PRELAUNCH")
+        s.p.evaluate("lastGoodAt -= 180000")
+        s.p.wait_for_function("document.querySelector('#b-radio').textContent.includes('quiet, not armed')")
+
+    def test_lights_and_buzzer_off_is_a_warning(s):                         # B44
+        s.pyros(p0="drogue")
+        s.connect()
+        s.p.click("#tab-arm")
+        s.p.wait_for_timeout(350)
+        s.assertNotIn("Signals", s.p.locator("#go-list").inner_text())
+        s.p.click("#tab-config")
+        s.p.click("#tabgroup-Signals")
+        s.p.uncheck("#c-signals-leds")
+        s.p.uncheck("#c-signals-buzzer")
+        s.main("Save and continue")
+        s.dialog("Log in to the craft", s.password)
+        s.dialog("These settings change.")
+        s.p.wait_for_function("tab === 'arm' && document.querySelector('#go-list').textContent.includes('It still beeps after landing')")
+        s.assertEqual(s.dev.config["signals"], {"leds": False, "buzzer": False})
+        s.assertIn("! WARN", s.p.locator("#go-list li:has-text('Signals')").inner_text())
+        s.assertNotIn("signals", s.p.locator("#go-text").inner_text().split("warning")[0])      # it blocks nothing
+
+    def test_the_arm_step(s):                                               # the first arrow
+        s.pyros(p0="drogue", p1="main")
+        s.connect()
+        s.p.click("#tab-flight")
+        first = lambda: s.p.locator("#phases .step").first.inner_text().split("\n")
+        s.p.wait_for_timeout(400)
+        s.assertEqual(first(), ["Arm", "not armed"])
+        s.arm()                                                              # over WiFi, before the first frame
+        s.p.click("#tab-flight")
+        s.p.wait_for_function("document.querySelector('#phases .step').className === 'step done'")
+        s.assertEqual(first(), ["✓ Arm", "armed"])
+        s.assertEqual(s.p.locator("#phases .step").nth(1).inner_text().split("\n")[0], "Launch")
+        s.p.click("#bar-disarm")
+        s.p.click("#dlg-yes")
+        s.p.wait_for_function("document.querySelector('#phases .step').className === 'step wait'")
+
+    def test_a_low_main_is_red(s):                                          # B43
+        s.connect()
+        q, w = s.p.locator("#c-flight-main_altitude_m"), s.p.get_by_text("Lower than 40 m")
+        for v, low in (("40", False), ("39", True), ("15", True), ("150", False)):
+            q.fill(v)
+            s.assertEqual(w.is_visible(), low, v)
+
+    def test_from_wifi_to_the_radio_and_back(s):
+        s.pyros(p0="drogue")
+        s.connect()
+        s.dongle()
+        s.arm()
+        s.p.route("http://127.0.0.1:*/**", lambda r: r.abort())             # out of range of WiFi
+        s.p.wait_for_function("viaRadio && document.querySelector('#conn-state').textContent === 'connected over the radio'", timeout=9000)
+        s.p.click("#tab-flight")
+        s.main("Disarm…")
+        s.dialog("Disarm the craft?")
+        s.state("PRELAUNCH")
+        s.assertEqual(s.dev.state, "PRELAUNCH")
+        s.assertIn(("POST", "/api/disarm"), s.asked)
+        s.p.unroute("http://127.0.0.1:*/**")
+        s.p.evaluate("wifiTried = -99")
+        s.p.wait_for_function("!viaRadio && statusFresh()", timeout=9000)
+
+    def test_the_radio_of_another_craft_is_never_this_one(s):               # it could say "not armed" for a craft that is armed
+        s.pyros(p0="drogue")
+        s.connect()
+        s.arm()
+        s.dongle()
+        s.p.route("http://127.0.0.1:*/**", lambda r: r.abort())
+        s.dev.mac, s.dev.state = "11:22:33:44:55:66", "PRELAUNCH"
+        s.p.wait_for_function("document.querySelector('#conn-state').textContent.includes('ANOTHER craft')", timeout=9000)
+        s.assertEqual(s.p.evaluate("viaRadio"), False)
+        s.assertIn("may be ARMED", s.p.locator("#p-armed").inner_text())
+
+    def test_a_disarm_waits_for_no_other_question(s):                       # SAF-05
+        s.p.goto("file://" + PAGE)
+        s.dongle()
+        s.dev.state = "ARMED"
+        s.state("ARMED")
+        s.slow = "/api/logs"
+        s.p.evaluate("() => { window.said = ''; call('/api/logs').catch((e) => { said = e.message; }); call('/api/config').catch(() => {}); }")
+        s.p.wait_for_function("radioNow && radioNow.text.includes('/api/logs')")
+        s.p.click("#bar-disarm")
+        s.dialog("Disarm the craft?")
+        s.state("PRELAUNCH")
+        s.assertEqual(s.p.evaluate("said"), "A disarm went first.")
+
+    def test_what_the_radio_cannot_do(s):
+        s.p.goto("file://" + PAGE)
+        s.dongle(ready=False)                                                # no key: only listening, as before
+        s.p.wait_for_timeout(300)
+        s.assertEqual((s.p.evaluate("host"), s.asked), ("", []))
+        s.p.click("#b-wifi")
+        s.assertIn("needs the key", s.p.locator("#control-note").inner_text())
+        s.p.evaluate("feedText('# control ready\\n')")
+        s.p.wait_for_function("statusFresh()")
+        got = s.p.evaluate("""async () => { const out = []; for (const [path, init] of [['/api/ota', { method: 'POST', body: 'x' }], ['/api/logs/download?name=a.bin', {}], ['/api/config', { method: 'POST', body: 'x'.repeat(7000) }]]) { const a = await call(path, init); out.push([a.status, (await a.json()).error]); } return out; }""")
+        s.assertEqual([g[0] for g in got], [403, 403, 413])
+        s.assertTrue(all("WiFi" in g[1] for g in got))
+        s.radio_off = True
+        s.p.wait_for_function("document.querySelector('#p-armed').textContent === 'may be ARMED'", timeout=9000)
+        s.p.evaluate("radioReady() && feedText('A 999999 0 1 c800\\nA x\\nA 3 0 1 zz\\n')")      # answers to nothing
+        s.p.click("#disconnect-btn")
+        s.p.evaluate("feedText('# control ready\\n')")
+        s.assertEqual(s.p.evaluate("host"), "")                              # Disconnect stays Disconnect
 
     def test_a_refusal_says_why(s):
         s.connect()
         s.p.click("#tab-arm")
-        s.p.click("#arm-btn")
+        s.main("Arm…")
         s.dialog("Log in to the craft", "wrong")
         s.assertEqual(s.dialog("Login refused", button="no"), "wrong password")
         s.assertEqual(s.dev.state, "PRELAUNCH")
@@ -444,7 +928,7 @@ class PageAndCraft(unittest.TestCase):
         s.connect()
         s.p.click("#tab-arm")
         s.hold("/api/arm")
-        s.p.click("#arm-btn")
+        s.main("Arm…")
         s.dialog("Log in to the craft", s.password)
         s.p.wait_for_function("arming !== null")
         s.p.wait_for_timeout(300)
@@ -482,9 +966,8 @@ class PageAndCraft(unittest.TestCase):
         s.pyros(p0="drogue")
         s.connect()
         s.p.click("#tab-arm")
-        s.p.click("#arm-btn")
+        s.main("Arm…")
         s.dialog("Log in to the craft", s.password)
-        s.dialog("Arm the pyros?")
         s.dialog("Arm code", lambda words: "1000" if words.endswith("9999") else str(int(words.split()[-1]) + 1))
         s.assertEqual(s.dialog("Not armed", button="no"), "arm code wrong or expired")
         s.assertEqual(s.dev.state, "PRELAUNCH")
@@ -595,7 +1078,7 @@ class PageAndCraft(unittest.TestCase):
         s.pyros(p0="drogue", p1="main")
         s.connect()
         s.p.click("#tab-arm")
-        s.assertEqual({k for k, v in s.go().items() if "NO" in v}, {"Dongle", "Recording"})
+        s.assertEqual({k for k, v in s.go().items() if "NO" in v}, {"Dongle"})
         s.assertIn("NO-GO", s.p.locator("#go-word").inner_text())
         s.p.evaluate("port = {}")                                           # a port, but nothing says that it is the dongle
         s.assertIn("NO", s.go()["Dongle"])
@@ -604,8 +1087,9 @@ class PageAndCraft(unittest.TestCase):
         s.assertTrue(s.p.locator("#go-list button:has-text('Set channel 1')").is_visible())
         s.p.evaluate("feedText('# ok, listening on channel 1\\n')")
         s.assertIn("OK", s.go()["Dongle"])
-        s.p.evaluate("window.showSaveFilePicker = async () => ({ name: 'f.bin', createWritable: async () => ({ write: async () => {}, close: async () => {}, abort: async () => {} }) })")
-        s.p.click("#go-list button:has-text('Record')")
+        s.assertIn("! WARN", s.go()["Recording"])                              # only in memory
+        s.p.evaluate(PagePlaywright.FOLDER)
+        s.assertIn("✓ OK", s.go()["Recording"])
         s.p.wait_for_function("document.querySelector('#go-word').textContent === '✓ GO'")
         s.arm()
         s.p.wait_for_function("document.querySelector('#radio-proof').textContent.includes('NOT proven')")
@@ -662,10 +1146,11 @@ class PageAndCraft(unittest.TestCase):
         s.p.wait_for_function("document.querySelector('#log-head').textContent === 'flight_010.bin'", timeout=8000)
         s.assertIn("850.4 m", s.p.locator("#results").inner_text())
         s.assertIn("stops the radio", s.p.locator("#next-why").inner_text())
-        s.p.click("#next-btn")
-        s.dialog("Ready for next flight?")
+        s.main("Ready for next flight")
+        s.assertIn("also restarts", s.dialog("Ready for next flight?"))      # P0 fired: without a restart it cannot be armed again
+        s.p.wait_for_function("tab === 'config'")
         s.state("PRELAUNCH")
-        s.p.wait_for_function("document.querySelector('#next-why').textContent.startsWith('Not needed')")
+        s.assertEqual(s.dev.reboots, 1)
         # The settings change after the flight: what flew stays as it was
         s.pyros(p0="drogue")
         s.p.evaluate("loadSettings()")
@@ -674,12 +1159,22 @@ class PageAndCraft(unittest.TestCase):
 
     def test_the_plan_of_this_craft_only(s):
         s.pyros(p0="drogue", p1="main")
+        s.dev.mac = ""                                                       # firmware without the address in its status: the clock tells
         s.connect()
         s.feed(flight(boot=5_000_000)[:3])                                   # the clock says: not the craft on WiFi
         s.assertIsNone(s.p.evaluate("live.tr.plan"))
         s.p.reload()
         s.feed(flight()[:3])                                                # after a reload without WiFi the last settings count
         s.assertEqual(s.p.evaluate("live.tr.plan.main"), P1)
+
+    def test_the_address_tells_which_craft_it_is(s):
+        s.pyros(p0="drogue", p1="main")
+        s.connect()
+        s.feed(flight(boot=s.boot())[:3], mac="112233445566")                 # the clock is right by chance
+        s.assertEqual(s.p.evaluate("[sameCraft(), live.tr.plan]"), [False, None])
+        s.p.evaluate("$('sender-release').click()")
+        s.feed(flight(boot=s.boot())[:3])
+        s.assertEqual(s.p.evaluate("[sameCraft(), live.tr.plan.main]"), [True, P1])
 
     # ---- the review of 2026-12-26
     def charge_words(s):
@@ -843,10 +1338,9 @@ class PageAndCraft(unittest.TestCase):
         s.assertIn("Connect to the craft", why())
         s.connect()
         s.p.click("#tab-post")
-        for state, words in (("PRELAUNCH", "Not needed"), ("ARMED", "Use Disarm"), ("LAUNCH", "after the landing"), ("LANDED", "stops the radio")):
+        for state, words, label, off in (("PRELAUNCH", "is ready", "Next: Configuration", False), ("ARMED", "Use Disarm", "Disarm…", False), ("LAUNCH", "after the landing", "Ready for next flight", True), ("LANDED", "stops the radio", "Ready for next flight", False)):
             s.dev.state = state
-            s.p.wait_for_function("(w) => document.querySelector('#next-why').textContent.includes(w)", arg=words, timeout=5000)
-            s.assertEqual(s.p.locator("#next-btn").is_disabled(), state != "LANDED")
+            s.p.wait_for_function("([w, t, off]) => document.querySelector('#next-why').textContent.includes(w) && $('main-btn').textContent === t && $('main-btn').disabled === off", arg=[words, label, off], timeout=5000)
 
     def test_the_screen_is_a_setting(s):
         s.p.goto("file://" + PAGE)
@@ -977,6 +1471,29 @@ class PageAndCraft(unittest.TestCase):
         s.p.evaluate("lastGoodAt -= 60000")
         s.p.wait_for_function("shown.old")
 
+    def test_the_rocket_follows_the_mouse_on_a_chart(s):
+        s.p.goto("file://" + PAGE)
+        s.p.click("#tab-flight")
+        fs = flight()
+        half = math.sqrt(.5)
+        for x in fs:                                                         # climbs straight, hangs to the left from the highest point
+            x.flags |= telib.FLAG_ATTITUDE
+            x.turn = telib.pack_turn([1, 0, 0, 0] if x.state <= gslib.ASCENT else [half, 0, -half, 0])
+            x.tilt_deg = 0 if x.state <= gslib.ASCENT else 90
+        s.feed(fs)
+        s.p.wait_for_function("shown && shown.nose[0] < -.999")
+        at = lambda t, id="chart-h": s.p.hover("#" + id, position=s.p.evaluate("([id, t]) => { const p = $(id).span; return { x: p.l + (t + view.tr.steps.launch.t - p.x0) / (p.x1 - p.x0) * p.w, y: 20 }; }", [id, t]))
+        for id in ("chart-h", "chart-v"):
+            at(3, id)
+            s.p.wait_for_function("shown.nose[2] > .999")
+            s.assertRegex(s.p.locator("#attitude-note").inner_text(), r"^At (2\.9|3\.0|3\.1) s: 0° from vertical")
+            at(20, id)
+            s.p.wait_for_function("shown.nose[0] < -.999")
+        at(3)
+        s.p.wait_for_function("shown.nose[2] > .999")
+        s.p.hover("#verdict")                                                # off the chart: back to now
+        s.p.wait_for_function("shown.nose[0] < -.999 && !document.querySelector('#attitude-note').textContent.startsWith('At')")
+
     def test_an_older_craft_does_not_know_the_tilt_in_the_descent(s):
         s.p.goto("file://" + PAGE)
         s.p.click("#tab-flight")
@@ -1000,10 +1517,13 @@ class PageAndCraft(unittest.TestCase):
 
     def every_tab_fits(s):
         with open(os.path.join(os.path.dirname(PAGE), "..", "components", "bean_flight", "bean_flight.c"), encoding="utf-8") as f:
-            texts = re.findall(r'\{ BEAN_(?:FAULT|WARN)_\w+, "([^"]+)" \}', f.read())
-        s.assertGreater(len(texts), 8)
+            texts = [re.sub(r'"\s+"', "", t) for t in re.findall(r'\{ BEAN_(?:FAULT|WARN)_\w+,\s*"((?:[^"]|"\s+")+)" \}', f.read())]
+        s.assertGreater(len(texts), 10)
+        s.p.add_init_script("indexedDB.deleteDatabase('skybean_gs')")          # no question about the flight of the size before
         longest = "; ".join(texts)
         s.pyros(p0="drogue", p1="main", p2="backup:drogue", p3="backup:main", s0="free", s1="free")
+        s.dev.config["signals"] = {"leds": False, "buzzer": False}
+        s.dev.config["flight"]["main_altitude_m"] = 20
         s.dev.files = {f"flight_{i:03d}.bin": dict(max_height_m=3276.7, max_accel_ms2=235.4, accel_limited=True, landed=True, duration_s=1296., landing_speed_ms=13.1) for i in range(1, 30)}
         real = s.dev.status
         for size in ((1366, 650), (1366, 950), (1600, 780), (1920, 650), (1920, 950)):
@@ -1017,7 +1537,7 @@ class PageAndCraft(unittest.TestCase):
             s.p.click("#b-wifi")
             s.check(size, "connections panel")
             s.p.click("#conn-close")
-            for g in ("Recovery", "Channels", "Logging", "Radio", "WiFi", "Maintenance"):
+            for g in ("Recovery", "Channels", "Logging", "Radio", "WiFi", "Signals", "Maintenance"):
                 s.p.click("#tabgroup-" + g)
                 s.p.evaluate("(g) => { for (const f of fields.values()) if (f.group === g) { f.error.textContent = 'must be a number from 1.5 to 5'; f.error.hidden = false; f.box.classList.add('wrong'); } }", g)
                 s.check(size, g)
@@ -1056,7 +1576,7 @@ class PageAndCraft(unittest.TestCase):
             for tab in ("config", "arm", "flight", "post", "logs"):
                 s.p.click("#tab-" + tab)
                 s.check(size, "playback " + tab)
-            s.p.evaluate("unsaved = 0")                                      # otherwise the page asks if it may close
+            s.p.evaluate("unsaved = 0; rec = lastRec = null")                                      # otherwise the page asks if it may close
 
     def check(s, size, what):
         s.p.wait_for_timeout(120)
@@ -1154,12 +1674,12 @@ class PageFlight(unittest.TestCase):
     def test_a_late_recording_has_the_whole_flight(s):
         fs = flight()
         s.feed(fs[:100])
-        s.p.evaluate("""() => { window.disk = { data: [] }; window.showSaveFilePicker = async () => ({ name: 'f.bin', createWritable: async (o) => { const copy = o ? [...disk.data] : [];
-          return { write: async (w) => { w.data.forEach((b, i) => { copy[w.position + i] = b; }); }, close: async () => { disk.data = copy; }, abort: async () => {} }; } }); }""")
+        s.p.evaluate("rec = lastRec = null")
+        s.p.evaluate(PagePlaywright.FOLDER)
         s.p.evaluate("startRecording()")
-        s.p.wait_for_function("recording")
+        s.p.wait_for_function("rec.handle")
         s.feed(fs[100:150])
-        s.p.wait_for_function("disk.data.length === 150 * 29", timeout=8000)
+        s.p.wait_for_function("disk.last().length === 150 * 29", timeout=8000)
 
     def test_a_reference_and_an_expected_height(s):
         with tempfile.NamedTemporaryFile(suffix=".bin") as f:
@@ -1248,12 +1768,23 @@ class PageFlight(unittest.TestCase):
         s.p.evaluate("""() => { window.sent = ''; let out;
           window.fake = { open: async () => {}, close: async () => {}, readable: new ReadableStream({ start(c) { out = c; } }),
             writable: new WritableStream({ write(b) { const t = new TextDecoder().decode(b); sent += t; if (sent.split('stats').length === 3 && t.includes('stats'))   // still starting at the first question
-              out.enqueue(new TextEncoder().encode('# rx ok 0, bad length 0, bad crc 0, filtered 0, dropped 0, open refused 0\\r\\n# channel 1, key set, sender filter fixed\\r\\n')); } }) };
+              out.enqueue(new TextEncoder().encode('# rx ok 0, bad length 0, bad crc 0, filtered 0, dropped 0, open refused 0\\r\\n# channel 1, key set, sender filter fixed\\r\\n# control off, it needs a key and the address of the craft (key, mac)\\r\\n')); } }) };
           Object.defineProperty(navigator, 'serial', { value: { requestPort: async (o) => { window.asked = o; return fake; } }, configurable: true }); }""")
         s.p.evaluate("connectSerial()")
         s.p.wait_for_function("dongleInfo && dongleInfo.channel === 1")
         s.p.wait_for_timeout(1300)
         s.assertEqual(s.p.evaluate("[asked, sent]"), [{"filters": [{"usbVendorId": 0x303a}]}, "\nstats\n" * 2])           # and then it is quiet
+
+    def test_half_a_line_of_before_does_not_hide_the_control(s):            # B41, seen on the real dongle on 2026-12-29
+        s.p.evaluate("""() => { window.asks = 0; let out;
+          window.fake = { open: async () => {}, close: async () => {}, readable: new ReadableStream({ start(c) { out = c; } }),
+            writable: new WritableStream({ write(b) { if (new TextDecoder().decode(b).includes('stats'))
+              out.enqueue(new TextEncoder().encode((asks++ ? '' : 'T d0cf1309b5c0 a22405') + '# control ready\\n# channel 11, key set, sender filter fixed\\n')); } }) };
+          Object.defineProperty(navigator, 'serial', { value: { requestPort: async () => fake }, configurable: true }); }""")
+        s.p.evaluate("connectSerial()")
+        s.p.wait_for_function("radioReady()")
+        s.p.wait_for_timeout(1300)
+        s.assertEqual(s.p.evaluate("[asks, dongleInfo.channel]"), [2, 11])
 
     def test_a_small_window_is_filled(s):
         for size in ((1280, 720), (1366, 640)):
@@ -1749,8 +2280,8 @@ class Rules(unittest.TestCase):
                  (dict(battery_mv=3400), {}, ["battery"]), (dict(battery_mv=-1), {}, ["battery"]), (dict(usb_powered=True, battery_mv=4550), {}, ["battery"]),
                  (dict(free_kb=100), {}, ["memory"]), (dict(slow_only=True), {}, ["memory"]), (dict(restart_needed=True), {}, ["settings"]), (dict(config_needs_review=True), {}, ["settings"]),
                  (dict(config_warnings="x"), {}, ["settings"]), ({}, dict(unsaved=True), ["settings"]), ({}, dict(telemetry=dict(enabled=False, hz=5)), ["telemetry"]),
-                 (dict(telemetry_problem="wrong channel"), {}, ["telemetry"]), ({}, dict(dongle=False), ["dongle"]), ({}, dict(dongle=None), ["dongle"]), ({}, dict(dongle=dict(channel=6)), ["dongle"]), ({}, dict(dongle={}), []), ({}, dict(recording=""), ["recording"]),
-                 ({}, dict(recording="memory"), ["recording"]), ({}, dict(recording="error"), ["recording"]), (dict(free_kb=1000, problems="less than 1.2 MB free"), {}, [])]
+                 (dict(telemetry_problem="wrong channel"), {}, ["telemetry"]), ({}, dict(dongle=False), ["dongle"]), ({}, dict(dongle=None), ["dongle"]), ({}, dict(dongle=dict(channel=6)), ["dongle"]), ({}, dict(dongle={}), []), ({}, dict(recording=""), []),
+                 ({}, dict(recording="auto", folder="Flights"), []), ({}, dict(recording="memory"), []), ({}, dict(recording="error"), ["recording"]), (dict(free_kb=1000, problems="less than 1.2 MB free"), {}, [])]
         for (a, b, want), got in zip(cases, s.jobs([dict(go={**good, "status": {**st, **a}, **b}) for a, b, _ in cases])):
             s.assertEqual([x["key"] for x in got if x["level"] == "no"], want, (a, b))
             s.assertTrue(all(x["text"] for x in got))

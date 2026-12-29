@@ -387,13 +387,11 @@ $('arm-btn').addEventListener('click', async () => {
     // flight has no pyros, so the first post already succeeds and we are done.
     if (first.res.ok) { applyStatus(first.body); return; }
     if (first.body.error !== 'arm code required') { alert(first.body.error); refreshStatus(); return; }
-    // SAF-09 (FSD 483): before arming the pyros, confirm the mechanical safety switch is in place.
-    if (!confirmSwitchPresent()) { refreshStatus(); return; }
     // A code works once and only a few attempts are allowed, so every attempt starts with a fresh code
     for (;;) {
       const code = await askArmCode();
       if (code === null) { refreshStatus(); return; }
-      const second = await postPriv('/api/arm', { code, switch_confirmed: true });
+      const second = await postPriv('/api/arm', { code });
       if (!second.res) { refreshStatus(); return; }
       if (second.res.ok) { applyStatus(second.body); return; }
       alert(second.body.error);
@@ -440,18 +438,12 @@ async function askArmCode() {
     let body = {};
     try { body = await res.json(); } catch (e) {}
     if (!res.ok || !body.code) { alert(body.error || 'Could not read the arm code from the craft.'); return null; }
-    const typed = prompt('Type the 4-digit arm code shown by the craft:\n' + body.code);
+    const typed = prompt((configWarnings ? 'Warning about the settings: ' + configWarnings + '\n\n' : '') + 'Type the 4-digit arm code shown by the craft:\n' + body.code);
     if (typed === null) return null;
     const n = Number(typed.trim());
     if (Number.isInteger(n) && n >= 1000 && n <= 9999) return n;
     alert('That is not a 4-digit code. You get a fresh one.');
   }
-}
-
-// SAF-09 (FSD 483): the operator confirms the mechanical safety switch is in place. Software or
-// WiFi alone is not enough, so arming the pyros needs this confirmation.
-function confirmSwitchPresent() {
-  return confirm((configWarnings ? 'Warning about the settings: ' + configWarnings + '\n\n' : '') + 'Arm the pyros?\n\nConfirm the mechanical safety switch (fire cut-off or battery disconnect) is in place. Software or WiFi alone is not enough.');
 }
 
 /* ---------- SAF-11 (FSD 485): login for the commands that change the craft ---------- */
@@ -555,6 +547,8 @@ const BASIC = [
   ['act.s0.function', 'S0 function', '', 'The servo: off, or a free action.', SERVOS],
   ['act.s1.function', 'S1 function', '', 'The servo: off, or a free action.', SERVOS],
   ['flight.main_altitude_m', 'Main parachute height', 'm', 'The main parachute opens below this height.'],
+  ['signals.leds', 'Lights', '', 'Off saves the battery. Then the lights do not show either that it is armed or that something is wrong.'],
+  ['signals.buzzer', 'Buzzer', '', 'Off: no beeps when armed, for a fault, at the start or after saving. The battery warnings and the sounds after landing always stay on.'],
   ['bean_webui.wifi.mode', 'WiFi', '', 'The own network always works at the field. Joining a network is handy at home.',
    { ap: 'Own network', apsta: 'Own network + join', sta: 'Join, own as backup' }],
   ['bean_webui.wifi.sta.ssid', 'Network to join', '', 'Name of your network. Empty: join nothing.'],
@@ -670,11 +664,14 @@ function addField(parent, rule, [path, label, unit, help, names]) {
   input.id = id;
   input.addEventListener('input', changed);
   field.append(input);
+  const low = path === 'flight.main_altitude_m' ? el('p', { className: 'bad', hidden: true, textContent: 'Lower than 40 m: the main parachute may not open in time.' }) : null;
+  if (low) input.addEventListener('input', low.show = () => { const v = read(); low.hidden = !(typeof v === 'number' && v < 40); input.style.color = low.hidden ? '' : 'var(--bad, #ff6b6b)'; });
   if (unit) field.append(el('span', { className: 'unit', textContent: unit }));
   box.append(el('div', { className: 'row' }, el('label', { htmlFor: id, textContent: label }), field));
   if (box.clearRow) box.append(box.clearRow);
   const text = [help, hint(rule, unit)].filter(Boolean).join(' ');
   if (text) box.append(el('p', { textContent: text }));
+  if (low) { box.append(low); low.show(); }
   box.append(error);
   parent.append(box);
   fields.set(path, { read, rule, box, error, input });

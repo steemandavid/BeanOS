@@ -122,7 +122,11 @@ The web server is one task, so one slow request would hold up a disarm. All hand
 
 `components/bean_ota` writes an update to the other firmware slot. `app_main` calls `bean_ota_boot_check()` at the first start of a new firmware: sensors, storage and settings must work, otherwise the old firmware comes back. Automatic arming stays off until the settings are saved once (B32).
 
-The dongle (`dongle/`) is a separate project that shares `tel_logic.c` and `tel_sha256.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi. It has five tabs (Configuration, Arming, Flight, Post-flight, Logs) under a fixed bar. Everything in it that decides something (the decoder, the judgement of the flight, the GO list, the charges that can be live, the simulation of OpenRocket and its band) is pure code in the script block `gs-core`, so the PC tests run it with `node`. The judgement only informs: nothing of it goes to the device.
+The dongle (`dongle/`) is a separate project that shares `tel_logic.c`, `tel_sha256.c` and `tel_link.c`. `tools/groundstation.html` reads the dongle, records the frames, and controls the device over WiFi or over the radio.
+
+Control over the radio (B41) is a tunnel: `tel_control.c` takes a question from the dongle and gives it to the web server of the device itself, over the loopback address. So the login, the arm code and every lock are the same code as over WiFi. `tel_link.c` has the messages: parts of 226 bytes, an HMAC on each, and a counter that is accepted once. In a confirmed flight the task drops everything unread. It has a lower priority than the web server.
+
+The ground station has five tabs (Configuration, Arming, Flight, Post-flight, Logs) under a fixed bar. Everything in it that decides something (the decoder, the judgement of the flight, the GO list, the charges that can be live, the simulation of OpenRocket and its band) is pure code in the script block `gs-core`, so the PC tests run it with `node`. The judgement only informs: nothing of it goes to the device.
 
 ## Settings
 

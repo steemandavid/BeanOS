@@ -7,7 +7,7 @@ no SkyBean is connected; the way to run them is at the end of this file.
 
 | Requirement | What is tested now | Result |
 |---|---|---|
-| FL-08 | The main below the set altitude for 300 ms. Altitude a setting, 50 to 500 m, default 150 m | PC: fires after 300 ms below, resets when it climbs back above. The altitude is read from the setting and clamped to the range |
+| FL-08 | The main below the set altitude for 300 ms. Altitude a setting, 15 to 500 m (50 until B43), default 150 m | PC: fires after 300 ms below, resets when it climbs back above. The altitude is read from the setting and clamped to the range |
 | FL-09 | The main at least 2 s after the drogue, even with the top point below the set altitude | PC: refused at 1.9 s, due at 2.0 s. The drogue fire is the gate, without it the main never fires |
 | FL-17 | Falling faster than 50 m/s, 3 s after the drogue, the main fires. Default off | PC: off by default; refused before 3 s and at exactly 50 m/s; fires at 80 m/s even above the set altitude (the drogue never opened) |
 | FL-17 | The `flight.fl17` setting | PC: default false, true accepted, 0 / 1 / "true" / null / "false" all refused, no restart. Known in the page, the defaults and the help |

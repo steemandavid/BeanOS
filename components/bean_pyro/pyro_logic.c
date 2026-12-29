@@ -118,14 +118,6 @@ bool pyro_web_arm_refused_password(const char *ap_password)
     return strcmp(ap_password, PYRO_AP_PASSWORD_DEFAULT) == 0;
 }
 
-bool pyro_web_arm_refused_switch(bool recovery_single, bool switch_confirmed)
-{
-    // SAF-09 (FSD 483): a pyro flight must be armed with the operator's confirmation that the
-    // mechanical safety switch (fire cut-off or battery disconnect) is in place. "Wapenen zonder
-    // bevestiging wordt geweigerd." A logger flight has no pyros, so no confirmation is needed.
-    return recovery_single && !switch_confirmed;
-}
-
 static uint32_t arm_code_rng;
 
 void pyro_arm_code_seed(uint32_t seed)
@@ -337,7 +329,7 @@ bool pyro_web_session_valid(const char *stored, const char *presented, int64_t n
 
 void pyro_dual_init(pyro_dual_t *d, float main_alt_m, bool fl17)
 {
-    // FSD 461: the set altitude is clamped to 50..500 m; 150 m is the default the config layer uses.
+    // FSD 461: the set altitude is clamped to 15..500 m; 150 m is the default the config layer uses.
     if (main_alt_m < PYRO_DUAL_MAIN_ALT_MIN_M)
     {
         main_alt_m = PYRO_DUAL_MAIN_ALT_MIN_M;

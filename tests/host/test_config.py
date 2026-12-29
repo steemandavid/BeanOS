@@ -83,8 +83,10 @@ class Rules(unittest.TestCase):
         u = update({"config_version": 4, "act": {"p0": {"function": "drogue"}, "p2": {"function": "backup", "backup_of": "both"}}}, fix=True); s.assertTrue(u["ok"], u["errors"]); s.assertTrue(u["review"]); s.assertEqual(u["config"]["act"]["p2"]["backup_of"], "drogue")
         s.assertEqual(update({**V, "act": {"p2": {"function": "backup", "backup_of": "main"}}}, fix=True)["config"]["act"]["p2"]["backup_of"], "drogue")
     def test_main_parachute_settings(s):                                  # FSD 256-265, CFG-05
-        s.assertTrue(update({**V, "flight": {"main_altitude_m": 50}})["ok"]); s.assertTrue(update({**V, "flight": {"main_altitude_m": 500}})["ok"])
-        s.assertEqual(paths(update({**V, "flight": {"main_altitude_m": 49}})), ["flight.main_altitude_m"])
+        s.assertTrue(update({**V, "flight": {"main_altitude_m": 15}})["ok"]); s.assertTrue(update({**V, "flight": {"main_altitude_m": 500}})["ok"])
+        s.assertEqual(paths(update({**V, "flight": {"main_altitude_m": 14}})), ["flight.main_altitude_m"])
+        for alt, fn, warned in ((39, "main", True), (40, "main", False), (15, "off", False)):    # B43
+            u = update({**V, "flight": {"main_altitude_m": alt}, "act": {"p0": {"function": "drogue"}, "p1": {"function": fn}}}); s.assertTrue(u["ok"]); s.assertEqual(any("below 40 m" in w for w in u["warnings"]), warned, (alt, fn, u["warnings"]))
         s.assertTrue(update({**V, "flight": {"main_altitude_m": 150}, "act": {"p1": {"function": "main"}}})["ok"])
     def test_fl17_fallback(s):                                           # FSD 265, CFG-05
         s.assertFalse(DEFAULTS["flight"]["fl17"])                        # default off
