@@ -82,7 +82,7 @@ class Numbers(unittest.TestCase):                                            # B
     def setUpClass(c):
         from firmwarelib import C, HERE
         c.exe = os.path.join(tempfile.mkdtemp(), "recorder"); inc = [os.path.join(HERE, "firmware", "stub")] + [os.path.join(C, i, "include") for i in ("bean_flight", "bean_storage")] + [os.path.join(C, "bean_flight")]
-        subprocess.check_call(["gcc", "-std=gnu11", "-O1", "-ffunction-sections", "-Wl,--gc-sections", "-w", *("-I" + i for i in inc), os.path.join(HERE, "firmware", "recorder.c"), os.path.join(C, "bean_flight", "flight_log.c"), "-lm", "-o", c.exe])
+        subprocess.check_call(["gcc", "-std=gnu11", "-O1", "-ffunction-sections", "-Wl,--gc-sections", "-Werror=implicit-function-declaration", "-Werror=int-conversion", "-Werror=incompatible-pointer-types", *("-I" + i for i in inc), os.path.join(HERE, "firmware", "recorder.c"), os.path.join(C, "bean_flight", "flight_log.c"), "-lm", "-o", c.exe])
     def setUp(s): s.dir = tempfile.mkdtemp(); s.kept = os.path.join(tempfile.mkdtemp(), "nvs")
     def next(s): return int(subprocess.run([s.exe, s.dir, s.kept], capture_output=True, text=True, check=True).stdout)
     def put(s, name, text=""):

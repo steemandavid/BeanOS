@@ -7,6 +7,10 @@ static const char *folder;
 #include <dirent.h>
 #include "stub.h"
 const char *esp_err_to_name(esp_err_t e);
+// Only declared: next_number() does not use them
+int uxQueueMessagesWaiting(QueueHandle_t q);
+int xQueuePeek(QueueHandle_t q, void *item, TickType_t wait);
+esp_err_t storage_delete_file(const char *name);
 static const char *real_path(const char *path)
 {
     static char out[512];
